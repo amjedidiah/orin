@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     modal_model: str = "meta-models/muse-spark-open-1026"
     open_weights_order: str = "baseten,modal"
 
+    # Bring your own key: any OpenAI-compatible chat completions API; used only when all 3 are set.
+    byok_base_url: str | None = None
+    byok_api_key: SecretStr | None = None
+    byok_model: str | None = None
+
     # "spark": best fit → Muse Spark → Muse Spark Open. "free": best fit → Muse Spark Open.
     orin_route_fallback: Literal["spark", "free"] = "spark"
 

@@ -10,9 +10,9 @@ from orin.chat import Orchestrator
 from orin.config import Settings
 from orin.db import SQLiteStore
 from orin.gateway import HealthStatus, ProviderError, TextStream
-from orin.registry import MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
+from orin.registry import BYOK, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 
-SERVED_BY = {MUSE_SPARK: "Meta Model API", MUSE_SPARK_OPEN: "Baseten"}
+SERVED_BY = {MUSE_SPARK: "Meta Model API", MUSE_SPARK_OPEN: "Baseten", BYOK: "byok.example"}
 
 # A text reply: chunks to stream, or a ProviderError raised before (or during) streaming.
 Reply = list[str | ProviderError] | ProviderError
@@ -36,6 +36,7 @@ class FakeGateway:
         self.text_replies: dict[str, Reply] = {
             MUSE_SPARK: ["Hello", " from Spark"],
             MUSE_SPARK_OPEN: ["Hello", " from Spark Open"],
+            BYOK: ["Hello", " from your model"],
         }
         self.image_reply: bytes | ProviderError = b"\x89PNG fake"
         self.route_prompts: list[str] = []

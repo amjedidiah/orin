@@ -6,6 +6,7 @@ from typing import Literal
 MUSE_SPARK = "muse-spark"
 MUSE_IMAGE = "muse-image"
 MUSE_SPARK_OPEN = "muse-spark-open"
+BYOK = "byok"
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,8 @@ class ModelTarget:
     output: Literal["text", "image"]
     cost: Literal["paid", "free"]
     strengths: tuple[str, ...]
+    # Optional targets are left out of the API and the router entirely until configured.
+    optional: bool = False
 
 
 MODELS: dict[str, ModelTarget] = {
@@ -51,6 +54,14 @@ MODELS: dict[str, ModelTarget] = {
             output="image",
             cost="paid",
             strengths=("image generation", "banners and illustrations"),
+        ),
+        ModelTarget(
+            id=BYOK,
+            name="Your own model",
+            output="text",
+            cost="paid",
+            strengths=("general questions and writing, on the user's own provider key",),
+            optional=True,
         ),
     )
 }

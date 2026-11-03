@@ -232,6 +232,8 @@ class TargetStatus(BaseModel):
 async def targets(orchestrator: OrchestratorDep) -> list[TargetStatus]:
     result = []
     for model in MODELS.values():
+        if model.optional and not orchestrator.gateway.configured(model.id):
+            continue
         status = orchestrator.availability.status(model.id)
         result.append(
             TargetStatus(

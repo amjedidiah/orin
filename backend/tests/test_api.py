@@ -9,7 +9,7 @@ from pydantic import SecretStr
 
 from orin.chat import Orchestrator
 from orin.main import app
-from orin.registry import MUSE_SPARK_OPEN
+from orin.registry import BYOK, MUSE_SPARK_OPEN
 from orin.security import SECURITY_HEADERS, SESSION_SECONDS, session_is_valid
 
 
@@ -78,6 +78,16 @@ async def test_targets_report_availability(client: AsyncClient, gateway):
     assert targets[MUSE_SPARK_OPEN]["available"] is False
     assert targets[MUSE_SPARK_OPEN]["reason"] == "not configured"
     assert targets["muse-spark"]["available"] is True
+
+
+async def test_byok_target_is_listed_only_once_configured(client: AsyncClient, gateway):
+    before = [t["id"] for t in (await client.get("/api/targets")).json()]
+    gateway.configured_ids.add(BYOK)
+    after = {t["id"]: t for t in (await client.get("/api/targets")).json()}
+
+    assert BYOK not in before
+    assert after[BYOK]["available"] is True
+    assert after[BYOK]["cost"] == "paid"
 
 
 @pytest.mark.parametrize("name", ["missing.png", "..%2Forin.db", "0" * 32 + ".png"])

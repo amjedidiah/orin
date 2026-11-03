@@ -4,13 +4,18 @@ import base64
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import urlparse
 
 import openai
 from openai import AsyncOpenAI
+from pydantic import SecretStr
 
 from orin.config import Settings
-from orin.registry import MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
+from orin.registry import BYOK, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
+
+if TYPE_CHECKING:
+    import httpx2  # the HTTP client the openai SDK is built on
 
 ErrorKind = Literal[
     "not_configured", "rate_limited", "payment_required", "auth", "server", "timeout", "bad_request"
@@ -58,8 +63,11 @@ class TextStream:
 
 
 @dataclass(frozen=True)
-class OpenWeightsHost:
+class ChatHost:
+    """An OpenAI-compatible chat completions endpoint: an open-weights host or a BYOK vendor."""
+
     name: str
+    served_by: str
     client: AsyncOpenAI
     model: str
 
@@ -87,23 +95,35 @@ class Gateway(Protocol):
 
 
 class ModelGateway:
-    """Real provider calls: the Meta Model API and open-weights hosts."""
+    """Real provider calls: the Meta Model API, open-weights hosts and an optional BYOK vendor."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, http_client: "httpx2.AsyncClient | None" = None) -> None:
+        # `http_client` lets tests point every provider at a fake server.
         self.settings = settings
+        self.http_client = http_client
         self.meta = (
-            AsyncOpenAI(
-                base_url=settings.meta_api_base_url,
-                api_key=settings.model_api_key.get_secret_value(),
-            )
+            self._client(settings.meta_api_base_url, settings.model_api_key)
             if settings.model_api_key
             else None
         )
         self.open_weights_hosts = self._build_hosts(settings)
+        self.byok = self._build_byok(settings)
         self._meta_status: tuple[float, HealthStatus] | None = None
 
-    @staticmethod
-    def _build_hosts(settings: Settings) -> Sequence[OpenWeightsHost]:
+    def _client(self, base_url: str, key: SecretStr) -> AsyncOpenAI:
+        return AsyncOpenAI(
+            base_url=base_url, api_key=key.get_secret_value(), http_client=self.http_client
+        )
+
+    def _build_byok(self, settings: Settings) -> ChatHost | None:
+        if not (settings.byok_base_url and settings.byok_api_key and settings.byok_model):
+            return None
+        # Labelled by the vendor's host (e.g. "ollama.com"), so answers say where they came from.
+        label = urlparse(settings.byok_base_url).hostname or "your provider"
+        client = self._client(settings.byok_base_url, settings.byok_api_key)
+        return ChatHost("byok", label, client, settings.byok_model)
+
+    def _build_hosts(self, settings: Settings) -> Sequence[ChatHost]:
         available = {
             "baseten": (
                 settings.baseten_base_url,
@@ -116,8 +136,8 @@ class ModelGateway:
         for name in (part.strip() for part in settings.open_weights_order.split(",")):
             base_url, key, model = available.get(name, (None, None, ""))
             if base_url and key:
-                client = AsyncOpenAI(base_url=base_url, api_key=key.get_secret_value())
-                hosts.append(OpenWeightsHost(name, client, model))
+                client = self._client(base_url, key)
+                hosts.append(ChatHost(name, name.capitalize(), client, model))
         return hosts
 
     def configured(self, target_id: str) -> bool:
@@ -125,6 +145,8 @@ class ModelGateway:
             return self.meta is not None
         if target_id == MUSE_SPARK_OPEN:
             return bool(self.open_weights_hosts)
+        if target_id == BYOK:
+            return self.byok is not None
         return False
 
     def open_weights_host_names(self) -> list[str]:
@@ -153,12 +175,14 @@ class ModelGateway:
     async def route_json(
         self, instructions: str, prompt: str, schema: dict[str, Any], name: str
     ) -> str:
+        # store=False on every Responses call: Orin keeps its own history, so Meta needn't.
         try:
             response = await self._meta().responses.create(
                 model=self.settings.router_model,
                 instructions=instructions,
                 input=prompt,
                 reasoning={"effort": self.settings.router_reasoning_effort},
+                store=False,
                 text={
                     "format": {
                         "type": "json_schema",
@@ -176,7 +200,15 @@ class ModelGateway:
         if target_id == MUSE_SPARK:
             return await self._spark_stream(instructions, prompt)
         if target_id == MUSE_SPARK_OPEN:
-            return await self._open_weights_stream(instructions, prompt)
+            if not self.open_weights_hosts:
+                raise ProviderError("not_configured", "no open-weights host is configured")
+            return await self._chat_stream(self.open_weights_hosts, instructions, prompt)
+        if target_id == BYOK:
+            if self.byok is None:
+                raise ProviderError(
+                    "not_configured", "BYOK_BASE_URL, BYOK_API_KEY or BYOK_MODEL is not set"
+                )
+            return await self._chat_stream([self.byok], instructions, prompt)
         raise ProviderError("bad_request", f"{target_id} does not produce text")
 
     async def _spark_stream(self, instructions: str, prompt: str) -> TextStream:
@@ -186,6 +218,7 @@ class ModelGateway:
                 instructions=instructions,
                 input=prompt,
                 stream=True,
+                store=False,
             )
         except Exception as exc:
             raise classify(exc) from exc
@@ -200,11 +233,12 @@ class ModelGateway:
 
         return TextStream(served_by="Meta Model API", chunks=chunks())
 
-    async def _open_weights_stream(self, instructions: str, prompt: str) -> TextStream:
-        if not self.open_weights_hosts:
-            raise ProviderError("not_configured", "no open-weights host is configured")
+    async def _chat_stream(
+        self, hosts: Sequence[ChatHost], instructions: str, prompt: str
+    ) -> TextStream:
+        """Try each host in order; the first that accepts the request streams the answer."""
         last_error: ProviderError | None = None
-        for host in self.open_weights_hosts:
+        for host in hosts:
             try:
                 stream = await host.client.chat.completions.create(
                     model=host.model,
@@ -217,7 +251,7 @@ class ModelGateway:
             except Exception as exc:
                 last_error = classify(exc)
                 continue
-            return TextStream(served_by=host.name.capitalize(), chunks=_chat_chunks(stream))
+            return TextStream(served_by=host.served_by, chunks=_chat_chunks(stream))
         assert last_error is not None
         raise last_error
 

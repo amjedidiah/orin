@@ -4,7 +4,7 @@ from conftest import Clock, FakeGateway, collect, of_type, route_json
 
 from orin.chat import Orchestrator, fallback_chain
 from orin.gateway import ProviderError
-from orin.registry import MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
+from orin.registry import BYOK, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 
 PAYMENT = ProviderError("payment_required", "HTTP 402", 402)
 
@@ -153,3 +153,41 @@ async def test_public_demo_keeps_visitors_out_of_each_others_context(
 
     assert "a private note" not in gateway.route_prompts[1]
     assert "a private note" not in gateway.text_calls[1][2]
+
+
+async def test_byok_target_answers_through_orin(orchestrator: Orchestrator, gateway: FakeGateway):
+    gateway.configured_ids.add(BYOK)
+    gateway.route_reply = route_json(BYOK, [(BYOK, "answer")])
+
+    events = await collect(orchestrator, "hi")
+
+    [start] = of_type(events, "step_start")
+    assert (start["target"], start["served_by"]) == (BYOK, "byok.example")
+    [stored] = await orchestrator.store.recent_conversations(1)
+    assert stored.response == "Hello from your model"
+
+
+async def test_byok_rejected_key_falls_back_to_muse_spark(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    gateway.configured_ids.add(BYOK)
+    gateway.route_reply = route_json(BYOK, [(BYOK, "answer")])
+    gateway.text_replies[BYOK] = ProviderError("auth", "HTTP 401", 401)
+
+    events = await collect(orchestrator, "hi")
+
+    [fallback] = of_type(events, "fallback")
+    assert (fallback["from"], fallback["to"], fallback["reason"]) == (
+        BYOK,
+        MUSE_SPARK,
+        "key rejected",
+    )
+    assert of_type(events, "step_start")[0]["target"] == MUSE_SPARK
+
+
+async def test_byok_is_not_offered_to_the_router_until_configured(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    assert BYOK not in orchestrator.availability.available_ids()
+    gateway.configured_ids.add(BYOK)
+    assert BYOK in orchestrator.availability.available_ids()

@@ -1,9 +1,14 @@
 import { render, screen } from '@testing-library/react'
-import { expect, it } from 'vitest'
-import type { Turn } from '../types'
+import userEvent from '@testing-library/user-event'
+import { expect, it, vi } from 'vitest'
+import type { HandoffView, Turn } from '../types'
 import { CallSlip } from './CallSlip'
 
-function turnWith(step: { text?: string; imageUrl?: string | null }): Turn {
+function turnWith(step: {
+  text?: string
+  imageUrl?: string | null
+  handoff?: HandoffView | null
+}): Turn {
   return {
     key: 'turn',
     number: 1,
@@ -19,6 +24,7 @@ function turnWith(step: { text?: string; imageUrl?: string | null }): Turn {
         imageUrl: step.imageUrl ?? null,
         fallbacks: [],
         error: null,
+        handoff: step.handoff ?? null,
       },
     ],
   } as Turn
@@ -39,4 +45,34 @@ it("still shows the image Orin generated", () => {
   render(<CallSlip turn={turnWith({ imageUrl })} names={new Map()} />)
 
   expect(screen.getByRole('img')).toHaveAttribute('src', imageUrl)
+})
+
+const HANDOFF: HandoffView = {
+  id: 'h1',
+  agentId: 'codex',
+  name: 'Codex',
+  status: 'open',
+  result: null,
+}
+
+it('says who has a handed-off task and lets the owner cancel it', async () => {
+  const onCancel = vi.fn()
+
+  render(
+    <CallSlip turn={turnWith({ handoff: HANDOFF })} names={new Map()} onCancelHandoff={onCancel} />,
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+  expect(screen.getByRole('status')).toHaveTextContent('Handed to Codex.')
+  expect(onCancel).toHaveBeenCalledWith('h1')
+})
+
+it("shows the agent's result once it finishes, with nothing left to cancel", () => {
+  const handoff: HandoffView = { ...HANDOFF, status: 'done', result: 'Approved with **two** notes' }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onCancelHandoff={vi.fn()} />)
+
+  expect(screen.getByRole('status')).toHaveTextContent('Codex finished.')
+  expect(screen.getByText('two').tagName).toBe('STRONG')
+  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
 })

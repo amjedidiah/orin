@@ -1,7 +1,19 @@
-import type { ChatEvent, StepView, StoredConversation, Turn } from './types'
+import type { ChatEvent, HandoffDetail, HandoffStatus, StepView, StoredConversation, Turn } from './types'
+
+export const AGENT_PREFIX = 'agent:'
+const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting']
 
 function emptyStep(target: string): StepView {
-  return { id: crypto.randomUUID(), target, servedBy: null, text: '', imageUrl: null, fallbacks: [], error: null }
+  return {
+    id: crypto.randomUUID(),
+    target,
+    servedBy: null,
+    text: '',
+    imageUrl: null,
+    fallbacks: [],
+    error: null,
+    handoff: null,
+  }
 }
 
 function updateStep(turn: Turn, index: number, change: (step: StepView) => StepView): Turn {
@@ -40,6 +52,19 @@ export function applyEvent(turn: Turn, event: ChatEvent): Turn {
       }))
     case 'step_error':
       return updateStep(turn, event.index, (step) => ({ ...step, error: event.reason }))
+    case 'handoff':
+      return updateStep(turn, event.index, (step) => ({
+        ...step,
+        target: `${AGENT_PREFIX}${event.agent_id}`,
+        servedBy: event.name,
+        handoff: {
+          id: event.handoff_id,
+          agentId: event.agent_id,
+          name: event.name,
+          status: event.status,
+          result: null,
+        },
+      }))
     case 'done':
       return { ...turn, number: event.number, status: 'done' }
   }
@@ -59,9 +84,65 @@ export function turnFromHistory(conversation: StoredConversation): Turn {
       imageUrl: step.image_url,
       fallbacks: step.fallbacks,
       error: step.error,
+      // The stored text only said "handed to"; the live status comes from polling.
+      ...(step.handoff_id
+        ? {
+            text: '',
+            handoff: {
+              id: step.handoff_id,
+              agentId: step.target.slice(AGENT_PREFIX.length),
+              name: step.served_by ?? step.target.slice(AGENT_PREFIX.length),
+              status: 'open' as const,
+              result: null,
+            },
+          }
+        : { handoff: null }),
     })),
     status: 'done',
   }
+}
+
+/** Handoffs still waiting for an agent's answer, oldest turn first. */
+export function unfinishedHandoffIds(turns: Turn[]): string[] {
+  return turns.flatMap((turn) =>
+    turn.steps.flatMap((step) =>
+      step.handoff && UNFINISHED.includes(step.handoff.status) ? [step.handoff.id] : [],
+    ),
+  )
+}
+
+/** Fold a handoff's latest state into the turns; unchanged turns keep their identity. */
+export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
+  let changed = false
+  const next = turns.map((turn) => {
+    const index = turn.steps.findIndex((step) => step.handoff?.id === detail.id)
+    const handoff = turn.steps[index]?.handoff
+    if (!handoff) return turn
+    if (
+      handoff.status === detail.status &&
+      handoff.result === detail.result &&
+      handoff.agentId === detail.agent_id
+    ) {
+      return turn
+    }
+    changed = true
+    // A move to another agent leaves the old name stale; the id stands in until the board
+    // looks the new agent up among its targets.
+    const moved = handoff.agentId !== detail.agent_id
+    return updateStep(turn, index, (step) => ({
+      ...step,
+      target: `${AGENT_PREFIX}${detail.agent_id}`,
+      servedBy: moved ? detail.agent_id : step.servedBy,
+      handoff: {
+        ...handoff,
+        agentId: detail.agent_id,
+        name: moved ? detail.agent_id : handoff.name,
+        status: detail.status,
+        result: detail.result,
+      },
+    }))
+  })
+  return changed ? next : turns
 }
 
 export function newTurn(prompt: string): Turn {

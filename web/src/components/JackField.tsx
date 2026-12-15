@@ -42,7 +42,11 @@ export function JackField({ targets, liveTarget, registerSocket, onLock, lockDis
               <span className="jack-plate">
                 <span className="jack-name">{target.name}</span>
                 <span className="jack-meta">
-                  {target.cost === 'free' ? 'Free · open weights' : 'Paid'}
+                  {target.output === 'agent'
+                    ? 'Agent · your subscription'
+                    : target.cost === 'free'
+                      ? 'Free · open weights'
+                      : 'Paid'}
                   <span className="visually-hidden">
                     {target.available ? ', available' : `, unavailable: ${target.reason}`}
                     {live ? ', answering now' : ''}

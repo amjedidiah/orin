@@ -1,4 +1,4 @@
-import type { ChatEvent, StoredConversation, Target } from './types'
+import type { ChatEvent, HandoffDetail, StoredConversation, Target } from './types'
 
 const LEGACY_TOKEN_KEY = 'orin.ownerToken'
 const LEGACY_TOKEN_COOKIE = 'orin_owner_token'
@@ -51,6 +51,19 @@ export async function fetchTargets(): Promise<Target[]> {
 
 export async function fetchHistory(limit = 50): Promise<StoredConversation[]> {
   return (await request(`/history?limit=${limit}`)).json()
+}
+
+export async function fetchHandoff(id: string): Promise<HandoffDetail> {
+  return (await request(`/handoffs/${encodeURIComponent(id)}`)).json()
+}
+
+export async function cancelHandoff(id: string): Promise<HandoffDetail> {
+  const response = await request(`/handoffs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ action: 'cancel' }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
 }
 
 /** POST a message and yield each server-sent event as it arrives. */

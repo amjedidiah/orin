@@ -3,15 +3,24 @@ import {
   NotConfigured,
   RateLimited,
   Unauthorized,
+  cancelHandoff,
   createSession,
   endSession,
+  fetchHandoff,
   fetchHistory,
   fetchSessionRequired,
   fetchTargets,
   forgetLegacyToken,
   streamChat,
 } from './api'
-import { applyEvent, newTurn, patchedTarget, turnFromHistory } from './board'
+import {
+  applyEvent,
+  applyHandoff,
+  newTurn,
+  patchedTarget,
+  turnFromHistory,
+  unfinishedHandoffIds,
+} from './board'
 import { CallSlip } from './components/CallSlip'
 import { Composer } from './components/Composer'
 import { Cord } from './components/Cord'
@@ -34,6 +43,9 @@ const LIVE_LINE: Line = { fetchTargets, fetchHistory, streamChat }
 
 // Dev only: `?replay=<name>` swaps the server for a labelled synthetic call (see replay.ts).
 const REPLAY_NAME = import.meta.env.DEV ? new URLSearchParams(location.search).get('replay') : null
+
+// How often the board asks about handoffs an agent hasn't finished yet.
+const HANDOFF_POLL_MS = 5000
 
 const UNREACHABLE = 'Orin is unreachable right now. Check that the server is running, then reload.'
 
@@ -93,6 +105,57 @@ function App() {
     // oxlint-disable-next-line react/set-state-in-effect
     void load()
   }, [load])
+
+  // An agent answers a handoff whenever it next checks Orin, so the board asks until it does.
+  const pendingHandoffs = useMemo(() => unfinishedHandoffIds(turns).join(' '), [turns])
+  useEffect(() => {
+    if (!pendingHandoffs || lock !== 'open' || line.current !== LIVE_LINE) return
+    const ids = pendingHandoffs.split(' ')
+    let stopped = false
+    let polling = false
+    const poll = async () => {
+      // One poll at a time, so a slow answer can never overwrite a newer one.
+      if (polling) return
+      polling = true
+      try {
+        const found = await Promise.all(
+          ids.map((id) =>
+            fetchHandoff(id).catch((error: unknown) => {
+              if (error instanceof Unauthorized) throw error
+              return null // a network blip: the next poll tries again
+            }),
+          ),
+        )
+        if (stopped) return
+        setTurns((all) => found.reduce((acc, detail) => (detail ? applyHandoff(acc, detail) : acc), all))
+      } catch {
+        if (!stopped) setLock('locked') // the session ended; polling stops with the lock
+      } finally {
+        polling = false
+      }
+    }
+    void poll()
+    const timer = setInterval(() => void poll(), HANDOFF_POLL_MS)
+    return () => {
+      stopped = true
+      clearInterval(timer)
+    }
+  }, [pendingHandoffs, lock])
+
+  async function cancel(id: string) {
+    try {
+      const detail = await cancelHandoff(id)
+      setTurns((all) => applyHandoff(all, detail))
+      setAnnouncement('Handoff cancelled.')
+    } catch (error) {
+      if (error instanceof Unauthorized) {
+        setLock('locked')
+        return
+      }
+      // Usually the agent finished or another change won; the next poll shows which.
+      setAnnouncement("Couldn't cancel: the agent may already have finished it.")
+    }
+  }
 
   // Ref callbacks fire on every render; only a genuinely new node updates state.
   const registerSocket = useCallback((id: string, node: HTMLElement | null) => {
@@ -164,6 +227,8 @@ function App() {
         update((t) => applyEvent(t, event))
         if (event.type === 'step_start') {
           setAnnouncement(`Put through to ${event.name}.`)
+        } else if (event.type === 'handoff') {
+          setAnnouncement(`Handed to ${event.name}.`)
         } else if (event.type === 'done') {
           setAnnouncement('Answer complete.')
         }
@@ -190,6 +255,7 @@ function App() {
             imageUrl: null,
             fallbacks: [],
             error: reason,
+            handoff: null,
           },
         ],
       }))
@@ -265,6 +331,7 @@ function App() {
               turn={turn}
               names={names}
               registerPlug={index === turns.length - 1 ? setPlug : undefined}
+              onCancelHandoff={replay ? undefined : (id) => void cancel(id)}
             />
           ))}
         </div>

@@ -568,6 +568,46 @@ details[open] > summary .summary-chevron {
   border: 1px solid var(--slip-rule);
 }
 
+.handoff {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.handoff-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: baseline;
+  margin: 0;
+}
+
+.handoff-line svg {
+  flex: none;
+  align-self: center;
+  color: var(--cord);
+}
+
+.handoff[data-status='cancelled'] .handoff-line {
+  color: var(--slip-dim);
+}
+
+.handoff-cancel {
+  margin-left: auto;
+  padding: 0.15rem 0.6rem;
+  font: inherit;
+  font-size: 0.85rem;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--slip-rule);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.handoff-cancel:focus-visible {
+  outline: 2px solid var(--cord);
+  outline-offset: 2px;
+}
+
 .ringing {
   margin: 0;
   font-style: italic;

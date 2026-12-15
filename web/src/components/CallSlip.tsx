@@ -1,9 +1,9 @@
-import { ChevronRight, CircleAlert, Plug, Repeat2 } from 'lucide-react'
+import { Bot, ChevronRight, CircleAlert, Plug, Repeat2 } from 'lucide-react'
 import { Fragment, useId } from 'react'
 import Markdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
-import { activeStepIndex } from '../board'
-import type { Target, Turn } from '../types'
+import { AGENT_PREFIX, activeStepIndex } from '../board'
+import type { HandoffView, Target, Turn } from '../types'
 
 // Models often separate lines with single newlines; keep them as line breaks.
 const REMARK_PLUGINS = [remarkBreaks]
@@ -15,13 +15,61 @@ type Props = {
   turn: Turn
   names: Map<string, Target>
   registerPlug?: (node: HTMLElement | null) => void
+  onCancelHandoff?: (id: string) => void
 }
 
 function nameOf(names: Map<string, Target>, id: string) {
-  return names.get(id)?.name ?? id
+  return names.get(id)?.name ?? (id.startsWith(AGENT_PREFIX) ? id.slice(AGENT_PREFIX.length) : id)
 }
 
-export function CallSlip({ turn, names, registerPlug }: Props) {
+function handoffLine(handoff: HandoffView, name: string): string {
+  switch (handoff.status) {
+    case 'waiting':
+      return 'No agent is free right now. Orin hands this to the first one that frees up.'
+    case 'open':
+      return `Handed to ${name}. It picks this up the next time it checks Orin.`
+    case 'picked_up':
+      return `${name} is working on it.`
+    case 'done':
+      return `${name} finished.`
+    case 'cancelled':
+      return 'Cancelled. No agent will pick this up.'
+  }
+}
+
+function HandoffNote({
+  handoff,
+  name,
+  onCancel,
+}: {
+  handoff: HandoffView
+  name: string
+  onCancel?: (id: string) => void
+}) {
+  const unfinished = handoff.status !== 'done' && handoff.status !== 'cancelled'
+  return (
+    <div className="handoff" data-status={handoff.status}>
+      <p className="handoff-line">
+        <Bot aria-hidden="true" size={16} />
+        <span role="status">{handoffLine(handoff, name)}</span>
+        {unfinished && onCancel && (
+          <button type="button" className="handoff-cancel" onClick={() => onCancel(handoff.id)}>
+            Cancel
+          </button>
+        )}
+      </p>
+      {handoff.result && (
+        <div className="answer-text">
+          <Markdown remarkPlugins={REMARK_PLUGINS} disallowedElements={BLOCKED_MARKDOWN}>
+            {handoff.result}
+          </Markdown>
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) {
   const headingId = useId()
   const route = turn.route
   const activeIndex = activeStepIndex(turn)
@@ -59,7 +107,9 @@ export function CallSlip({ turn, names, registerPlug }: Props) {
                   )}
                 </Fragment>
               ))}
-              {active?.servedBy && <span className="served-by"> · {active.servedBy}</span>}
+              {active?.servedBy && !active.handoff && (
+                <span className="served-by"> · {active.servedBy}</span>
+              )}
               {free && <span className="free-tag">Free</span>}
             </span>
           ) : (
@@ -128,6 +178,13 @@ export function CallSlip({ turn, names, registerPlug }: Props) {
                   </Markdown>
                 </div>
               )}
+              {step.handoff && (
+                <HandoffNote
+                  handoff={step.handoff}
+                  name={names.get(step.target)?.name ?? step.handoff.name}
+                  onCancel={onCancelHandoff}
+                />
+              )}
               {step.imageUrl && (
                 <img
                   className="answer-image"
@@ -144,7 +201,7 @@ export function CallSlip({ turn, names, registerPlug }: Props) {
             </section>
           )
         })}
-        {turn.status === 'answering' && !turn.steps.some((s) => s.text || s.imageUrl) && (
+        {turn.status === 'answering' && !turn.steps.some((s) => s.text || s.imageUrl || s.handoff) && (
           <p className="ringing">Ringing…</p>
         )}
       </div>

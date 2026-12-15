@@ -1,8 +1,8 @@
 export type Target = {
   id: string
   name: string
-  output: 'text' | 'image'
-  cost: 'paid' | 'free'
+  output: 'text' | 'image' | 'agent'
+  cost: 'paid' | 'free' | 'subscription'
   strengths: string[]
   available: boolean
   reason: string | null
@@ -18,6 +18,25 @@ export type Route = {
   routed_by: 'router' | 'default'
 }
 
+export type HandoffStatus = 'open' | 'picked_up' | 'done' | 'cancelled' | 'waiting'
+
+/** A step Orin handed to one of the owner's agents; its answer arrives later. */
+export type HandoffView = {
+  id: string
+  agentId: string
+  name: string
+  status: HandoffStatus
+  result: string | null
+}
+
+/** GET /api/handoffs/{id}, the fields the board uses. */
+export type HandoffDetail = {
+  id: string
+  agent_id: string
+  status: HandoffStatus
+  result: string | null
+}
+
 export type StepView = {
   id: string
   target: string
@@ -26,6 +45,7 @@ export type StepView = {
   imageUrl: string | null
   fallbacks: Fallback[]
   error: string | null
+  handoff: HandoffView | null
 }
 
 export type Turn = {
@@ -51,6 +71,14 @@ export type ChatEvent =
   | { type: 'image'; index: number; url: string }
   | ({ type: 'fallback'; index: number } & Fallback)
   | { type: 'step_error'; index: number; reason: string }
+  | {
+      type: 'handoff'
+      index: number
+      handoff_id: string
+      agent_id: string
+      name: string
+      status: HandoffStatus
+    }
   | { type: 'done'; conversation_id: string; number: number }
 
 export type StoredConversation = {
@@ -66,6 +94,7 @@ export type StoredConversation = {
     image_url: string | null
     fallbacks: Fallback[]
     error: string | null
+    handoff_id?: string | null
   }[]
   created_at: string
 }

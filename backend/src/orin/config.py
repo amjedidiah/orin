@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +38,12 @@ class Settings(BaseSettings):
     orin_route_fallback: Literal["spark", "free"] = "spark"
 
     orin_owner_token: SecretStr | None = None
+    # MCP hub at /mcp. The public URL is the OAuth issuer later; hosts are checked on every call
+    # (DNS-rebinding protection). Localhost and Vercel's own URLs are always allowed.
+    orin_public_url: str | None = None
+    orin_mcp_allowed_hosts: str = ""
+    vercel_url: str | None = None
+    vercel_project_production_url: str | None = None
     # Without an owner token the API stays locked, so an empty or missing value can't open it by
     # accident. ORIN_PUBLIC_DEMO=true opens it on purpose; ORIN_LOCAL_OPEN=true opens it for local
     # development and is ignored on Vercel (which sets VERCEL=1).
@@ -52,6 +59,15 @@ class Settings(BaseSettings):
     @property
     def database_path(self) -> Path:
         return self.orin_data_dir / "orin.db"
+
+    @property
+    def mcp_allowed_hosts(self) -> list[str]:
+        hosts = ["localhost:*", "127.0.0.1:*", "[::1]:*"]
+        hosts += [h for h in (self.vercel_project_production_url, self.vercel_url) if h]
+        if self.orin_public_url:
+            hosts.append(urlparse(self.orin_public_url).netloc)
+        hosts += [h.strip() for h in self.orin_mcp_allowed_hosts.split(",") if h.strip()]
+        return list(dict.fromkeys(hosts))
 
 
 @lru_cache

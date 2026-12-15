@@ -11,7 +11,8 @@ Stack:
 - `backend/`: Python 3.12 + FastAPI, managed with `uv`; package in `src/orin/`, tests in `tests/`
 - `web/`: React + Vite + TypeScript, managed with `bun`; `/api/*` is proxied to the backend in development
 - Models: Meta Model API (`https://api.meta.ai/v1`) through the `openai` SDK; Muse Spark Open on Baseten as the open-weights host
-- Planned: SQLite via `aiosqlite` for the context store; MCP server via the `mcp` SDK
+- Context store: SQLite via `aiosqlite` locally, Postgres (Neon) via `asyncpg` when `DATABASE_URL` is set
+- MCP hub: `mcp` SDK (v2 `MCPServer`), stateless streamable HTTP at `/mcp`, one bearer token per agent (`backend/scripts/agent.py`)
 
 ## Commands
 

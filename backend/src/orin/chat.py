@@ -46,10 +46,11 @@ class StepResult:
         }
 
 
-def format_context(conversations: list[Conversation]) -> str:
-    def clip(text: str) -> str:
-        return text if len(text) <= CONTEXT_CHARS else text[:CONTEXT_CHARS] + "…"
+def clip(text: str, limit: int = CONTEXT_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
 
+
+def format_context(conversations: list[Conversation]) -> str:
     # JSON keeps each turn's boundaries intact, whatever the stored text contains.
     turns = [
         {"source": c.source, "user": clip(c.prompt), "reply": clip(c.response)}

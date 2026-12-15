@@ -4,18 +4,24 @@ import json
 import re
 import secrets
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints
+from starlette.datastructures import State
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from orin.availability import Availability
 from orin.chat import Orchestrator
 from orin.config import Settings, get_settings
 from orin.db import Store, make_store
 from orin.gateway import HealthStatus, ModelGateway
+from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.registry import MODELS
 from orin.security import (
     MIN_OWNER_TOKEN_LENGTH,
@@ -38,8 +44,22 @@ DEMO_CALLS_PER_DAY = 300
 DAY_SECONDS = 24 * 60 * 60
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # The MCP hub's session manager can only start once, so each app run builds a fresh one.
+    settings = get_settings()
+
+    async def store() -> Store:
+        return (await orchestrator_for(app.state)).store
+
+    server = build_mcp_server(store, settings)
+    app.state.mcp = mcp_http_app(server, settings)
+    async with server.session_manager.run():
+        yield
+
+
 # The API docs are off: nothing uses them, and they'd map the API for anyone who finds them.
-app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.add_middleware(SecurityHeaders)
 
 
@@ -51,15 +71,18 @@ def build_orchestrator() -> Orchestrator:
     return Orchestrator(settings, gateway, store, Availability(gateway))
 
 
-async def get_orchestrator(request: Request) -> Orchestrator:
-    # Built on the first request rather than in a lifespan hook: serverless hosts such as
-    # Vercel don't guarantee ASGI startup events. Tests set `app.state.orchestrator` directly.
-    # Async so it runs on the event loop: with no await between the check and the assignment,
-    # overlapping first requests can't each build a store (and a connection pool).
-    state = request.app.state
+async def orchestrator_for(state: State) -> Orchestrator:
+    # Built on first use, shared by the API and the MCP hub (one store and pool per process).
+    # Tests set `app.state.orchestrator` directly. Async so it runs on the event loop: with no
+    # await between the check and the assignment, overlapping first requests can't each build
+    # a store (and a connection pool).
     if getattr(state, "orchestrator", None) is None:
         state.orchestrator = build_orchestrator()
     return state.orchestrator
+
+
+async def get_orchestrator(request: Request) -> Orchestrator:
+    return await orchestrator_for(request.app.state)
 
 
 OrchestratorDep = Annotated[Orchestrator, Depends(get_orchestrator)]
@@ -214,7 +237,8 @@ async def history(
     # Demo visitors share one store, so one visitor's prompts must never reach another.
     if orchestrator.settings.orin_public_demo:
         return []
-    conversations = await orchestrator.store.recent_conversations(limit)
+    # Orin's own calls only: agent-logged rows have no route card for the board to draw yet.
+    conversations = await orchestrator.store.recent_conversations(limit, source="orin")
     return [conversation.__dict__ for conversation in conversations]
 
 
@@ -267,6 +291,21 @@ async def image(name: str, request: Request, orchestrator: OrchestratorDep) -> R
 
 app.include_router(public)
 app.include_router(protected)
+
+
+class ForwardToMCP:
+    """`/mcp` → the hub built in `lifespan`. An ASGI app, so it sees every method unchanged."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        mcp = getattr(scope["app"].state, "mcp", None)
+        if mcp is None:
+            await PlainTextResponse("MCP hub not started", status_code=503)(scope, receive, send)
+            return
+        await mcp(scope, receive, send)
+
+
+# An exact route: a Mount at /mcp would answer POST /mcp with a redirect to /mcp/.
+app.router.routes.append(Route("/mcp", ForwardToMCP()))
 
 # In production the same process serves the built web app (`web/dist`) at `/`.
 _web_dist = get_settings().orin_web_dist

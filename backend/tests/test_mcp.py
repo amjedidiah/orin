@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from mcp.server.mcpserver import MCPServer
 from orin.chat import Orchestrator, format_context
 from orin.config import Settings
 from orin.db import SQLiteStore, Store
+from orin.handoffs import hand_off, mark_limited, reassign
 from orin.main import app
 from orin.mcp_server import (
     READ_SCOPE,
@@ -32,7 +34,13 @@ READ_TOOLS = {
     "get_recent_conversations",
     "whats_new",
 }
-WRITE_TOOLS = {"remember", "log_conversation", "get_handoffs", "complete_handoff"}
+WRITE_TOOLS = {
+    "remember",
+    "log_conversation",
+    "get_handoffs",
+    "report_progress",
+    "complete_handoff",
+}
 
 
 class Hub:
@@ -106,7 +114,13 @@ async def running(server: MCPServer) -> AsyncIterator[None]:
             await stop.wait()
 
     task = asyncio.create_task(serve())
-    await started.wait()
+    waiter = asyncio.create_task(started.wait())
+    # If the manager fails to start, raise its error instead of waiting forever.
+    await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    if not started.is_set():
+        waiter.cancel()
+        await task
+        raise RuntimeError("the MCP session manager stopped before it started")
     try:
         yield
     finally:
@@ -192,7 +206,7 @@ async def test_one_agents_note_reaches_the_others_and_the_cursor_moves(hub: Hub)
 
     await hub.call(muse, "remember", note="Ada launches her side project on Friday")
     first = await hub.call(cursor, "whats_new")
-    again = await hub.call(cursor, "whats_new")
+    again = await hub.call(cursor, "whats_new", ack=first["cursor"])
     own = await hub.call(muse, "whats_new")
 
     [item] = first["items"]
@@ -215,10 +229,112 @@ async def test_whats_new_pages_past_twenty_items(hub: Hub):
         await hub.call(muse, "remember", note=f"note {n}")
 
     page = await hub.call(cursor, "whats_new")
-    rest = await hub.call(cursor, "whats_new")
+    rest = await hub.call(cursor, "whats_new", ack=page["cursor"])
 
     assert (len(page["items"]), page["more"]) == (20, True)
     assert ([i["note"] for i in rest["items"]], rest["more"]) == (["note 20"], False)
+
+
+async def test_a_page_whose_response_was_lost_is_sent_again(hub: Hub):
+    muse = await hub.agent("muse-code")
+    cursor = await hub.agent("cursor")
+    await hub.call(muse, "remember", note="Ada launches on Friday")
+
+    lost = await hub.call(cursor, "whats_new")  # pretend this response never arrived
+    retry = await hub.call(cursor, "whats_new")
+
+    assert [i["note"] for i in retry["items"]] == ["Ada launches on Friday"]
+    assert retry["cursor"] == lost["cursor"]
+    agent = await hub.store.agent("cursor")
+    assert agent is not None and agent.last_read_cursor == 0
+
+
+async def test_any_other_call_acknowledges_the_last_page(hub: Hub):
+    muse = await hub.agent("muse-code")
+    cursor = await hub.agent("cursor")
+    await hub.call(muse, "remember", note="Ada launches on Friday")
+
+    page = await hub.call(cursor, "whats_new")
+    await hub.call(cursor, "search_memory", query="launch")
+    after = await hub.call(cursor, "whats_new")
+
+    assert after["items"] == [] and after["cursor"] == page["cursor"]
+
+
+async def test_an_unacknowledged_page_counts_as_read_after_the_lease(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+):
+    muse = await hub.agent("muse-code")
+    cursor = await hub.agent("cursor")
+    await hub.call(muse, "remember", note="Ada launches on Friday")
+    await hub.call(cursor, "whats_new")
+
+    later = datetime.now(UTC) + timedelta(minutes=6)
+    monkeypatch.setattr("orin.mcp_server.clock", lambda: later)
+    next_session = await hub.call(cursor, "whats_new")
+
+    assert next_session["items"] == []
+
+
+async def test_a_reread_never_moves_the_position_even_after_the_lease(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+):
+    muse = await hub.agent("muse-code")
+    cursor = await hub.agent("cursor")
+    await hub.call(muse, "remember", note="Ada launches on Friday")
+    await hub.call(cursor, "whats_new")
+
+    later = datetime.now(UTC) + timedelta(minutes=6)
+    monkeypatch.setattr("orin.mcp_server.clock", lambda: later)
+    await hub.call(cursor, "whats_new", since=0)
+
+    agent = await hub.store.agent("cursor")
+    assert agent is not None and agent.last_read_cursor == 0
+
+
+async def test_since_and_ack_together_are_refused(hub: Hub):
+    cursor = await hub.agent("cursor")
+
+    with pytest.raises(ToolRefused, match="not both"):
+        await hub.call(cursor, "whats_new", since=0, ack=0)
+
+
+async def test_a_page_is_acknowledged_only_by_a_call_that_started_after_it(hub: Hub):
+    muse = await hub.agent("muse-code")
+    await hub.agent("cursor")
+    await hub.call(muse, "remember", note="Ada launches on Friday")
+    await hub.store.set_pending("cursor", 5)
+    agent = await hub.store.agent("cursor")
+    assert agent is not None and agent.pending_at is not None
+
+    # A call running alongside the page (started before it was sent) proves nothing.
+    await hub.store.promote_pending("cursor", sent_before="2000-01-01T00:00:00+00:00")
+    alongside = await hub.store.agent("cursor")
+    # A lease promotion for a different page leaves this one pending.
+    await hub.store.promote_pending("cursor", pending=4)
+    other = await hub.store.agent("cursor")
+
+    assert alongside is not None and alongside.pending_cursor == 5
+    assert other is not None and (other.pending_cursor, other.last_read_cursor) == (5, 0)
+
+
+async def test_waiting_work_goes_to_an_agent_whose_limit_ran_out(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    handoff = await hand_off(store, "Review PR #446", "needs the repo")
+    await mark_limited(store, "codex", until=datetime.now(UTC) + timedelta(hours=1))
+    await store.set_agent_limit("codex", past, "usage limit")  # it ran out; nobody cleared it
+
+    [taken] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+
+    assert (taken["id"], taken["status"]) == (handoff.id, "picked_up")
+
+
+async def test_an_ack_past_what_was_sent_is_refused(hub: Hub):
+    cursor = await hub.agent("cursor")
+
+    with pytest.raises(ToolRefused, match="ack is past"):
+        await hub.call(cursor, "whats_new", ack=50)
 
 
 async def test_whats_new_since_rereads_from_a_cursor(hub: Hub):
@@ -258,6 +374,15 @@ async def test_search_memory_matches_literally_and_ignores_case(hub: Hub):
     assert [r["note"] for r in by_case["results"]] == ["Landing page is 100% done"]
 
 
+async def test_search_memory_ignores_case_beyond_ascii(hub: Hub):
+    muse = await hub.agent("muse-code")
+    await hub.call(muse, "remember", note="Æther launches on Friday")
+
+    found = await hub.call(muse, "search_memory", query="æTHER")
+
+    assert [r["note"] for r in found["results"]] == ["Æther launches on Friday"]
+
+
 async def test_every_call_is_logged_without_its_text(hub: Hub, store: Store):
     muse = await hub.agent("muse-code")
 
@@ -280,10 +405,12 @@ async def test_handoff_lifecycle(hub: Hub, store: Store):
     listed = await hub.call(muse, "whats_new")
     taken = await hub.call(muse, "get_handoffs")
     with pytest.raises(ToolRefused, match="no open handoff"):
-        await hub.call(cursor, "complete_handoff", handoff_id="h1", result="not mine")
-    done = await hub.call(muse, "complete_handoff", handoff_id="h1", result="Changed index.html")
+        await hub.call(cursor, "complete_handoff", handoff_id="h1", assignment=1, result="not mine")
+    done = await hub.call(
+        muse, "complete_handoff", handoff_id="h1", assignment=1, result="Changed index.html"
+    )
     with pytest.raises(ToolRefused, match="no open handoff"):
-        await hub.call(muse, "complete_handoff", handoff_id="h1", result="again")
+        await hub.call(muse, "complete_handoff", handoff_id="h1", assignment=1, result="again")
 
     assert [h["status"] for h in listed["open_handoffs"]] == ["open"]
     assert [h["status"] for h in taken["handoffs"]] == ["picked_up"]
@@ -295,6 +422,134 @@ async def test_handoff_lifecycle(hub: Hub, store: Store):
         "Changed index.html",
     )
     assert (await hub.call(muse, "whats_new"))["open_handoffs"] == []
+
+
+async def test_progress_follows_a_handoff_to_the_next_agent(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    claude = await hub.agent("claude")
+    handoff = await hand_off(store, "Review PR #446", "needs the repo")
+
+    [taken] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+    await hub.call(
+        codex,
+        "report_progress",
+        handoff_id=handoff.id,
+        assignment=taken["assignment"],
+        note="Step 1 of 3 done",
+    )
+    await mark_limited(store, "codex", reason="usage limit")
+    [resumed] = (await hub.call(claude, "get_handoffs"))["handoffs"]
+    with pytest.raises(ToolRefused, match="no open handoff"):
+        await hub.call(
+            codex,
+            "report_progress",
+            handoff_id=handoff.id,
+            assignment=taken["assignment"],
+            note="still here",
+        )
+    done = await hub.call(
+        claude,
+        "complete_handoff",
+        handoff_id=handoff.id,
+        assignment=resumed["assignment"],
+        result="Reviewed",
+    )
+
+    assert taken["progress"] == []
+    assert resumed["status"] == "picked_up"
+    assert resumed["assignment"] == taken["assignment"] + 1
+    assert [(n["source"], n["note"]) for n in resumed["progress"]] == [
+        ("codex", "Step 1 of 3 done")
+    ]
+    assert done["handoff"]["status"] == "done"
+
+
+async def test_a_run_moved_off_a_handoff_cannot_write_after_it_comes_back(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    await hub.agent("claude")
+    handoff = await hand_off(store, "Review PR #446", "needs the repo")
+    [first] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+    await reassign(store, handoff.id, "claude", "owner moved it")
+    await reassign(store, handoff.id, "codex", "owner moved it back")
+    [second] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+
+    with pytest.raises(ToolRefused, match="stop working on it"):
+        await hub.call(
+            codex,
+            "complete_handoff",
+            handoff_id=handoff.id,
+            assignment=first["assignment"],
+            result="late result from the first run",
+        )
+    done = await hub.call(
+        codex,
+        "complete_handoff",
+        handoff_id=handoff.id,
+        assignment=second["assignment"],
+        result="Reviewed",
+    )
+
+    assert (first["assignment"], second["assignment"]) == (1, 3)
+    assert done["handoff"]["status"] == "done"
+
+
+async def test_progress_notes_stay_out_of_the_shared_feed(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    claude = await hub.agent("claude")
+    handoff = await hand_off(store, "Review PR #446", "needs the repo")
+    await hub.call(codex, "get_handoffs")
+
+    await hub.call(
+        codex, "report_progress", handoff_id=handoff.id, assignment=1, note="Step 1 of 3 done"
+    )
+
+    assert (await hub.call(claude, "whats_new"))["items"] == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("remember", {"note": "   "}),
+        ("log_conversation", {"summary": "\n\t "}),
+        ("report_progress", {"handoff_id": "h1", "assignment": 1, "note": "  "}),
+        ("complete_handoff", {"handoff_id": "h1", "assignment": 1, "result": "  "}),
+    ],
+)
+async def test_blank_text_is_refused(hub: Hub, store: Store, tool: str, arguments: dict[str, Any]):
+    codex = await hub.agent("codex")
+    await store.create_handoff("h1", "codex", "Review PR #446", "needs the repo", [])
+    await hub.call(codex, "get_handoffs")
+
+    with pytest.raises(ToolRefused):
+        await hub.call(codex, tool, **arguments)
+    handoff = await store.handoff("h1")
+    assert handoff is not None and handoff.status == "picked_up"
+
+
+async def test_reading_from_an_explicit_cursor_keeps_the_saved_position(hub: Hub):
+    muse = await hub.agent("muse-code")
+    cursor = await hub.agent("cursor")
+
+    ahead = await hub.call(cursor, "whats_new", since=1000)
+    await hub.call(muse, "remember", note="Ada launches on Friday")
+    default = await hub.call(cursor, "whats_new")
+
+    assert ahead["items"] == []
+    assert [i["note"] for i in default["items"]] == ["Ada launches on Friday"]
+
+
+async def test_a_failed_call_log_does_not_fail_a_saved_write(
+    hub: Hub, store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    muse = await hub.agent("muse-code")
+
+    async def broken(*args: Any, **kwargs: Any) -> int:
+        raise RuntimeError("database hiccup")
+
+    monkeypatch.setattr(store, "append_event", broken)
+
+    assert (await hub.call(muse, "remember", note="Ada launches on Friday"))["saved"] is True
+    assert [f.text for f in await store.facts("note", 5)] == ["Ada launches on Friday"]
 
 
 # --- app wiring
@@ -331,6 +586,7 @@ def test_allowed_hosts_include_vercel_and_configured_hosts():
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         vercel_url="orin-abc123.vercel.app",
+        vercel_branch_url="orin-git-feature-ada.vercel.app",
         vercel_project_production_url="orin-topaz.vercel.app",
         orin_public_url="https://orin.example",
         orin_mcp_allowed_hosts="extra.example, ",
@@ -338,8 +594,10 @@ def test_allowed_hosts_include_vercel_and_configured_hosts():
 
     hosts = settings.mcp_allowed_hosts
 
-    assert {"localhost:*", "orin-topaz.vercel.app", "orin-abc123.vercel.app"} <= set(hosts)
-    assert {"orin.example", "extra.example"} <= set(hosts)
+    assert {"localhost", "localhost:*", "orin-topaz.vercel.app", "orin-abc123.vercel.app"} <= set(
+        hosts
+    )
+    assert {"orin.example", "extra.example", "orin-git-feature-ada.vercel.app"} <= set(hosts)
 
 
 async def test_empty_source_filter_is_refused(hub: Hub):

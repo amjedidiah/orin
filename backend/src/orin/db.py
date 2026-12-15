@@ -9,7 +9,7 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +18,16 @@ from typing import Any, Protocol
 
 import aiosqlite
 import asyncpg
+
+# Columns added after their table first shipped. `CREATE TABLE IF NOT EXISTS` leaves an
+# existing table alone, so each store adds these where they are missing.
+ADDED_COLUMNS = (
+    ("agents", "limited_until", "TEXT"),
+    ("agents", "limited_reason", "TEXT"),
+    ("agents", "pending_cursor", "BIGINT"),
+    ("agents", "pending_at", "TEXT"),
+    ("handoffs", "assignment", "INTEGER NOT NULL DEFAULT 1"),
+)
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -79,7 +89,11 @@ CREATE TABLE IF NOT EXISTS agents (
     revoked_at TEXT,
     last_read_cursor INTEGER NOT NULL DEFAULT 0,
     last_write_at TEXT,
-    last_seen_at TEXT
+    last_seen_at TEXT,
+    limited_until TEXT,
+    limited_reason TEXT,
+    pending_cursor BIGINT,
+    pending_at TEXT
 );
 CREATE TABLE IF NOT EXISTS handoffs (
     id TEXT PRIMARY KEY,
@@ -91,9 +105,18 @@ CREATE TABLE IF NOT EXISTS handoffs (
     result_event_cursor INTEGER REFERENCES events(cursor),
     created_at TEXT NOT NULL,
     picked_up_at TEXT,
-    done_at TEXT
+    done_at TEXT,
+    assignment INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS handoffs_agent_status ON handoffs (agent_id, status);
+CREATE TABLE IF NOT EXISTS handoff_progress (
+    event_cursor INTEGER PRIMARY KEY REFERENCES events(cursor),
+    handoff_id TEXT NOT NULL REFERENCES handoffs(id),
+    agent_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handoff_progress_handoff ON handoff_progress (handoff_id, event_cursor);
 """
 
 POSTGRES_SCHEMA = """
@@ -156,7 +179,11 @@ CREATE TABLE IF NOT EXISTS agents (
     revoked_at TEXT,
     last_read_cursor BIGINT NOT NULL DEFAULT 0,
     last_write_at TEXT,
-    last_seen_at TEXT
+    last_seen_at TEXT,
+    limited_until TEXT,
+    limited_reason TEXT,
+    pending_cursor BIGINT,
+    pending_at TEXT
 );
 CREATE TABLE IF NOT EXISTS handoffs (
     id TEXT PRIMARY KEY,
@@ -168,10 +195,27 @@ CREATE TABLE IF NOT EXISTS handoffs (
     result_event_cursor BIGINT REFERENCES events(cursor),
     created_at TEXT NOT NULL,
     picked_up_at TEXT,
-    done_at TEXT
+    done_at TEXT,
+    assignment INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS handoffs_agent_status ON handoffs (agent_id, status);
-"""
+CREATE TABLE IF NOT EXISTS handoff_progress (
+    event_cursor BIGINT PRIMARY KEY REFERENCES events(cursor),
+    handoff_id TEXT NOT NULL REFERENCES handoffs(id),
+    agent_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handoff_progress_handoff ON handoff_progress (handoff_id, event_cursor);
+""" + "".join(
+    # ALTER TABLE locks the table even when the column exists, so a cold start could block
+    # (or deadlock with) live requests: alter only when the column is missing.
+    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns"
+    f" WHERE table_schema = current_schema() AND table_name = '{table}'"
+    f" AND column_name = '{column}') THEN"
+    f" ALTER TABLE {table} ADD COLUMN {column} {sql_type}; END IF; END $$;\n"
+    for table, column, sql_type in ADDED_COLUMNS
+)
 
 
 @dataclass(frozen=True)
@@ -216,6 +260,11 @@ class Agent:
     last_read_cursor: int
     last_write_at: str | None
     last_seen_at: str | None
+    limited_until: str | None = None
+    limited_reason: str | None = None
+    # The end of the last `whats_new` page sent and not yet acknowledged, and when it was sent.
+    pending_cursor: int | None = None
+    pending_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +279,20 @@ class Handoff:
     created_at: str
     picked_up_at: str | None
     done_at: str | None
+    # Goes up each time the handoff is given to an agent. A run quotes the number it was given,
+    # so a run that was moved off can't write into a later assignment, even of the same agent.
+    assignment: int = 1
+
+
+@dataclass(frozen=True)
+class ProgressNote:
+    """A step an agent finished on a handoff, kept so another agent can take over."""
+
+    cursor: int
+    handoff_id: str
+    agent_id: str
+    note: str
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -254,6 +317,9 @@ class FeedItem:
 
 # Handoffs an agent still has to finish.
 ACTIVE_HANDOFF = ("open", "picked_up")
+# No agent was available when it last needed one; the next dispatch assigns it.
+WAITING = "waiting"
+UNFINISHED_HANDOFF = (*ACTIVE_HANDOFF, WAITING)
 
 
 def _agent(row: Any) -> Agent:
@@ -268,6 +334,10 @@ def _agent(row: Any) -> Agent:
         last_read_cursor=int(row["last_read_cursor"]),
         last_write_at=row["last_write_at"],
         last_seen_at=row["last_seen_at"],
+        limited_until=row["limited_until"],
+        limited_reason=row["limited_reason"],
+        pending_cursor=row["pending_cursor"],
+        pending_at=row["pending_at"],
     )
 
 
@@ -283,6 +353,13 @@ def _handoff(row: Any) -> Handoff:
         created_at=row["created_at"],
         picked_up_at=row["picked_up_at"],
         done_at=row["done_at"],
+        assignment=row["assignment"],
+    )
+
+
+def _progress(row: Any) -> ProgressNote:
+    return ProgressNote(
+        row["event_cursor"], row["handoff_id"], row["agent_id"], row["note"], row["created_at"]
     )
 
 
@@ -297,6 +374,16 @@ def _feed_item(row: Any) -> FeedItem:
     else:
         body = {"prompt": row["prompt"] or "", "response": row["response"] or ""}
     return FeedItem(row["cursor"], row["type"], row["source"], row["created_at"], body)
+
+
+def fold(text: object) -> object:
+    """Unicode case folding for SQLite search (`Æther` matches `æther`); non-text passes."""
+    return text.casefold() if isinstance(text, str) else text
+
+
+def placeholders(count: int) -> str:
+    """`?, ?, …` for a SQLite IN list."""
+    return ", ".join("?" * count)
 
 
 def like_pattern(query: str) -> str:
@@ -316,6 +403,14 @@ def handoff_route(handoff: Handoff) -> dict[str, Any]:
         "routed_by": "handoff",
     }
 
+
+# Agent token scopes: read the shared memory; write to it and work on handoffs.
+READ_SCOPE = "read"
+WRITE_SCOPE = "write"
+
+# Event types `whats_new` delivers, and the advisory lock their Postgres writers share.
+FEED_TYPES = ("conversation", "note")
+FEED_LOCK = 0x6F72696E  # "orin"
 
 FEED_SELECT = (
     "SELECT e.cursor, e.type, e.source, e.payload, e.created_at, c.prompt, c.response"
@@ -366,10 +461,30 @@ class Store(Protocol):
         """True if the agent existed and wasn't already revoked."""
         ...
 
+    async def update_agent_strengths(self, agent_id: str, strengths: list[str]) -> bool:
+        """What the router reads to decide when a task suits this agent; False if unknown."""
+        ...
+
     async def touch_agent(
         self, agent_id: str, read_cursor: int | None = None, wrote: bool = False
     ) -> None:
         """Record a call: last seen always, the read cursor (never moves back), the write time."""
+        ...
+
+    async def set_pending(self, agent_id: str, cursor: int | None) -> None:
+        """Record the end of a `whats_new` page just sent (None: nothing outstanding)."""
+        ...
+
+    async def promote_pending(
+        self,
+        agent_id: str,
+        upto: int | None = None,
+        sent_before: str | None = None,
+        pending: int | None = None,
+    ) -> None:
+        """Acknowledge the sent page: the saved position moves to its end (or to `upto`, if
+        lower) and never back. With `sent_before`, only a page sent before then; with
+        `pending`, only that page. Otherwise nothing changes."""
         ...
 
     async def append_event(self, type: str, source: str, payload: dict[str, Any]) -> int: ...
@@ -392,20 +507,76 @@ class Store(Protocol):
         """Notes and conversations containing `query` (case-insensitive), newest first."""
         ...
 
+    async def set_agent_limit(self, agent_id: str, until: str | None, reason: str | None) -> bool:
+        """Mark the agent at its usage limit until `until` (None clears it); False if unknown."""
+        ...
+
     async def create_handoff(
-        self, handoff_id: str, agent_id: str, task: str, reason: str, context_refs: list[str]
+        self,
+        handoff_id: str,
+        agent_id: str,
+        task: str,
+        reason: str,
+        context_refs: list[str],
+        status: str = "open",
     ) -> Handoff: ...
+
+    async def handoff(self, handoff_id: str) -> Handoff | None: ...
+
+    async def list_handoffs(
+        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+    ) -> list[Handoff]:
+        """Newest first (or oldest first), optionally only those in `statuses`."""
+        ...
+
+    async def assign_handoff(
+        self,
+        handoff_id: str,
+        agent_id: str | None,
+        reason: str,
+        expect_statuses: Sequence[str] = UNFINISHED_HANDOFF,
+        expect_agent: str | None = None,
+        expect_assignment: int | None = None,
+    ) -> Handoff | None:
+        """Give the handoff to `agent_id` (open again), or with None leave it waiting for any
+        agent. Logs a `handoff_assigned` event. None, changing nothing, unless the handoff is
+        still in one of `expect_statuses` and, if given, still with `expect_agent` in
+        `expect_assignment` (so a decision made on a stale read never applies)."""
+        ...
+
+    async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
+        """Cancel an unfinished handoff; None if it is already finished or unknown."""
+        ...
+
+    async def add_handoff_progress(
+        self, agent_id: str, handoff_id: str, note: str, assignment: int | None = None
+    ) -> int | None:
+        """Record a finished step on the agent's active handoff (in `assignment`, if given);
+        None if it isn't theirs."""
+        ...
+
+    async def handoff_result(self, handoff_id: str) -> str | None:
+        """What the agent reported when it finished the handoff; None until then."""
+        ...
+
+    async def handoff_progress(self, handoff_id: str) -> list[ProgressNote]:
+        """Every agent's progress notes on the handoff, oldest first."""
+        ...
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
         """The agent's open and picked-up handoffs, oldest first."""
         ...
 
     async def take_handoffs(self, agent_id: str) -> list[Handoff]:
-        """Mark the agent's open handoffs picked up; returns every active one."""
+        """Mark the agent's open handoffs picked up; returns every active one, as of that same
+        change."""
         ...
 
-    async def complete_handoff(self, agent_id: str, handoff_id: str, result: str) -> Handoff | None:
-        """Finish an active handoff of this agent; the result joins the prompt history."""
+    async def complete_handoff(
+        self, agent_id: str, handoff_id: str, result: str, assignment: int | None = None
+    ) -> Handoff | None:
+        """Finish an active handoff of this agent (in `assignment`, if given); the result joins
+        the prompt history."""
         ...
 
 
@@ -420,12 +591,21 @@ class SQLiteStore:
             await self.init()
         async with aiosqlite.connect(self.path) as db:
             await db.execute("PRAGMA foreign_keys = ON")
+            # SQLite's LIKE ignores case only for ASCII; search folds both sides with this.
+            await db.create_function("orin_fold", 1, fold, deterministic=True)
             yield db
 
     async def init(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.path) as db:
             await db.executescript(SQLITE_SCHEMA)
+            # Hold the write lock from inspection to ALTER, so a concurrent first start sees
+            # the columns this one adds instead of adding them again.
+            await db.execute("BEGIN IMMEDIATE")
+            for table, column, sql_type in ADDED_COLUMNS:
+                existing = await db.execute_fetchall(f"PRAGMA table_info({table})")
+                if column not in {row[1] for row in existing}:
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
             await db.commit()
         self._ready = True
 
@@ -562,6 +742,14 @@ class SQLiteStore:
             _agent(row) for row in await self._fetch("SELECT * FROM agents ORDER BY created_at")
         ]
 
+    async def update_agent_strengths(self, agent_id: str, strengths: list[str]) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE agents SET strengths = ? WHERE id = ?", (json.dumps(strengths), agent_id)
+            )
+            await db.commit()
+        return cursor.rowcount == 1
+
     async def revoke_agent(self, agent_id: str) -> bool:
         async with self._connect() as db:
             cursor = await db.execute(
@@ -582,6 +770,32 @@ class SQLiteStore:
                 " last_write_at = CASE WHEN ? THEN ? ELSE last_write_at END"
                 " WHERE id = ?",
                 (stamp, read_cursor, wrote, stamp, agent_id),
+            )
+            await db.commit()
+
+    async def set_pending(self, agent_id: str, cursor: int | None) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE agents SET pending_cursor = ?, pending_at = ? WHERE id = ?",
+                (cursor, now() if cursor is not None else None, agent_id),
+            )
+            await db.commit()
+
+    async def promote_pending(
+        self,
+        agent_id: str,
+        upto: int | None = None,
+        sent_before: str | None = None,
+        pending: int | None = None,
+    ) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE agents SET last_read_cursor = MAX(last_read_cursor,"
+                " MIN(pending_cursor, COALESCE(?, pending_cursor))),"
+                " pending_cursor = NULL, pending_at = NULL"
+                " WHERE id = ? AND pending_cursor IS NOT NULL"
+                " AND (? IS NULL OR pending_at < ?) AND (? IS NULL OR pending_cursor = ?)",
+                (upto, agent_id, sent_before, sent_before, pending, pending),
             )
             await db.commit()
 
@@ -622,34 +836,190 @@ class SQLiteStore:
         return [_feed_item(row) for row in rows]
 
     async def search_memory(self, query: str, limit: int) -> list[FeedItem]:
-        pattern = like_pattern(query)
+        pattern = like_pattern(query.casefold())
         rows = await self._fetch(
             f"{FEED_SELECT} WHERE (e.type = 'note' AND e.cursor IN ("
             "  SELECT value FROM facts, json_each(facts.source_event_cursors)"
-            "  WHERE facts.deleted = 0 AND facts.text LIKE ? ESCAPE '\\'))"
+            "  WHERE facts.deleted = 0 AND orin_fold(facts.text) LIKE ? ESCAPE '\\'))"
             " OR (e.type = 'conversation'"
-            "  AND (c.prompt LIKE ? ESCAPE '\\' OR c.response LIKE ? ESCAPE '\\'))"
+            "  AND (orin_fold(c.prompt) LIKE ? ESCAPE '\\'"
+            "   OR orin_fold(c.response) LIKE ? ESCAPE '\\'))"
             " ORDER BY e.cursor DESC LIMIT ?",
             (pattern, pattern, pattern, limit),
         )
         return [_feed_item(row) for row in rows]
 
+    async def set_agent_limit(self, agent_id: str, until: str | None, reason: str | None) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE agents SET limited_until = ?, limited_reason = ? WHERE id = ?",
+                (until, reason if until else None, agent_id),
+            )
+            await db.commit()
+        return cursor.rowcount == 1
+
     async def create_handoff(
-        self, handoff_id: str, agent_id: str, task: str, reason: str, context_refs: list[str]
+        self,
+        handoff_id: str,
+        agent_id: str,
+        task: str,
+        reason: str,
+        context_refs: list[str],
+        status: str = "open",
     ) -> Handoff:
         async with self._connect() as db:
             await db.execute(
                 "INSERT INTO handoffs"
                 " (id, agent_id, task, context_refs, reason, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, 'open', ?)",
-                (handoff_id, agent_id, task, json.dumps(context_refs), reason, now()),
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (handoff_id, agent_id, task, json.dumps(context_refs), reason, status, now()),
             )
             await db.commit()
-        [handoff] = [
-            _handoff(row)
-            for row in await self._fetch("SELECT * FROM handoffs WHERE id = ?", (handoff_id,))
-        ]
+        handoff = await self.handoff(handoff_id)
+        assert handoff is not None
         return handoff
+
+    async def handoff(self, handoff_id: str) -> Handoff | None:
+        rows = await self._fetch("SELECT * FROM handoffs WHERE id = ?", (handoff_id,))
+        return _handoff(rows[0]) if rows else None
+
+    async def list_handoffs(
+        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+    ) -> list[Handoff]:
+        where, params = "", ()
+        if statuses is not None:
+            where = f"WHERE status IN ({placeholders(len(statuses))})"
+            params = tuple(statuses)
+        order = "created_at, id" if oldest_first else "created_at DESC, id"
+        rows = await self._fetch(
+            f"SELECT * FROM handoffs {where} ORDER BY {order} LIMIT ?", (*params, limit)
+        )
+        return [_handoff(row) for row in rows]
+
+    async def _change_unfinished(
+        self,
+        handoff_id: str,
+        set_sql: str,
+        params: tuple[Any, ...],
+        event: dict[str, Any],
+        statuses: Sequence[str] = UNFINISHED_HANDOFF,
+        expect_agent: str | None = None,
+        expect_assignment: int | None = None,
+    ) -> Handoff | None:
+        """Apply `set_sql` to the handoff if it is in `statuses` (and with `expect_agent`, if
+        given), and log `event` with its previous agent. Returns the changed row."""
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            # Take the write lock before reading, so the state checked and logged is current.
+            await db.execute("BEGIN IMMEDIATE")
+            in_statuses = placeholders(len(statuses))
+            rows = list(
+                await db.execute_fetchall(
+                    f"SELECT * FROM handoffs WHERE id = ? AND status IN ({in_statuses})"
+                    " AND (? IS NULL OR agent_id = ?) AND (? IS NULL OR assignment = ?)",
+                    (
+                        handoff_id,
+                        *statuses,
+                        expect_agent,
+                        expect_agent,
+                        expect_assignment,
+                        expect_assignment,
+                    ),
+                )
+            )
+            if not rows:
+                await db.rollback()
+                return None
+            before = _handoff(rows[0])
+            await db.execute(f"UPDATE handoffs SET {set_sql} WHERE id = ?", (*params, handoff_id))
+            await self._insert_event(
+                db,
+                event.pop("type"),
+                "orin",
+                {"handoff_id": handoff_id, "from": before.agent_id, **event},
+            )
+            # Read the result under the same lock, so it is the state this change produced.
+            rows = list(
+                await db.execute_fetchall("SELECT * FROM handoffs WHERE id = ?", (handoff_id,))
+            )
+            await db.commit()
+        return _handoff(rows[0])
+
+    async def assign_handoff(
+        self,
+        handoff_id: str,
+        agent_id: str | None,
+        reason: str,
+        expect_statuses: Sequence[str] = UNFINISHED_HANDOFF,
+        expect_agent: str | None = None,
+        expect_assignment: int | None = None,
+    ) -> Handoff | None:
+        if agent_id is None:
+            set_sql, params = "status = ?, picked_up_at = NULL", (WAITING,)
+        else:
+            set_sql = (
+                "agent_id = ?, status = 'open', picked_up_at = NULL, assignment = assignment + 1"
+            )
+            params = (agent_id,)
+        event = {"type": "handoff_assigned", "to": agent_id, "reason": reason}
+        return await self._change_unfinished(
+            handoff_id, set_sql, params, event, expect_statuses, expect_agent, expect_assignment
+        )
+
+    async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id, "status = 'cancelled', done_at = ?", (now(),), {"type": "handoff_cancelled"}
+        )
+
+    async def add_handoff_progress(
+        self, agent_id: str, handoff_id: str, note: str, assignment: int | None = None
+    ) -> int | None:
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT 1 FROM handoffs WHERE id = ? AND agent_id = ? AND status IN (?, ?)"
+                    " AND (? IS NULL OR assignment = ?)",
+                    (handoff_id, agent_id, *ACTIVE_HANDOFF, assignment, assignment),
+                )
+            )
+            if not rows:
+                await db.rollback()
+                return None
+            created_at = now()
+            cursor = await self._insert_event(
+                db,
+                "handoff_progress",
+                agent_id,
+                {"handoff_id": handoff_id, "note": note},
+                created_at,
+            )
+            await db.execute(
+                "INSERT INTO handoff_progress"
+                " (event_cursor, handoff_id, agent_id, note, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (cursor, handoff_id, agent_id, note, created_at),
+            )
+            await db.commit()
+        return cursor
+
+    async def handoff_result(self, handoff_id: str) -> str | None:
+        async with self._connect() as db:
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT c.response FROM handoffs h JOIN conversations c"
+                    " ON c.event_cursor = h.result_event_cursor WHERE h.id = ?",
+                    (handoff_id,),
+                )
+            )
+        return rows[0][0] if rows else None
+
+    async def handoff_progress(self, handoff_id: str) -> list[ProgressNote]:
+        rows = await self._fetch(
+            "SELECT * FROM handoff_progress WHERE handoff_id = ? ORDER BY event_cursor",
+            (handoff_id,),
+        )
+        return [_progress(row) for row in rows]
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
         rows = await self._fetch(
@@ -660,23 +1030,37 @@ class SQLiteStore:
 
     async def take_handoffs(self, agent_id: str) -> list[Handoff]:
         async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
             await db.execute(
                 "UPDATE handoffs SET status = 'picked_up', picked_up_at = ?"
                 " WHERE agent_id = ? AND status = 'open'",
                 (now(), agent_id),
             )
+            # Read under the same lock: a handoff assigned after this pickup isn't returned
+            # as open; the next call picks it up.
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT * FROM handoffs WHERE agent_id = ? AND status = 'picked_up'"
+                    " ORDER BY created_at",
+                    (agent_id,),
+                )
+            )
             await db.commit()
-        return await self.active_handoffs(agent_id)
+        return [_handoff(row) for row in rows]
 
-    async def complete_handoff(self, agent_id: str, handoff_id: str, result: str) -> Handoff | None:
+    async def complete_handoff(
+        self, agent_id: str, handoff_id: str, result: str, assignment: int | None = None
+    ) -> Handoff | None:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             # Claim it first: the guarded UPDATE takes SQLite's write lock, so a concurrent
             # completion waits, then finds the handoff already done and changes nothing.
             claimed = await db.execute(
                 "UPDATE handoffs SET status = 'done', done_at = ?"
-                " WHERE id = ? AND agent_id = ? AND status IN (?, ?)",
-                (now(), handoff_id, agent_id, *ACTIVE_HANDOFF),
+                " WHERE id = ? AND agent_id = ? AND status IN (?, ?)"
+                " AND (? IS NULL OR assignment = ?)",
+                (now(), handoff_id, agent_id, *ACTIVE_HANDOFF, assignment, assignment),
             )
             if claimed.rowcount != 1:
                 await db.rollback()
@@ -760,6 +1144,10 @@ class PostgresStore:
         payload: dict[str, Any],
         created_at: str | None = None,
     ) -> int:
+        if type in FEED_TYPES:
+            # Feed writers take turns until commit, so feed cursors become visible in order: a
+            # reader never sees cursor 42 while 41 is still uncommitted, and so never skips it.
+            await connection.execute("SELECT pg_advisory_xact_lock($1)", FEED_LOCK)
         cursor = await connection.fetchval(
             "INSERT INTO events (type, source, payload, created_at)"
             " VALUES ($1, $2, $3, $4) RETURNING cursor",
@@ -866,6 +1254,13 @@ class PostgresStore:
         pool = await self._get_pool()
         return [_agent(row) for row in await pool.fetch("SELECT * FROM agents ORDER BY created_at")]
 
+    async def update_agent_strengths(self, agent_id: str, strengths: list[str]) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute(
+            "UPDATE agents SET strengths = $1 WHERE id = $2", json.dumps(strengths), agent_id
+        )
+        return status == "UPDATE 1"
+
     async def revoke_agent(self, agent_id: str) -> bool:
         pool = await self._get_pool()
         status = await pool.execute(
@@ -891,9 +1286,39 @@ class PostgresStore:
             agent_id,
         )
 
+    async def set_pending(self, agent_id: str, cursor: int | None) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "UPDATE agents SET pending_cursor = $1, pending_at = $2 WHERE id = $3",
+            cursor,
+            now() if cursor is not None else None,
+            agent_id,
+        )
+
+    async def promote_pending(
+        self,
+        agent_id: str,
+        upto: int | None = None,
+        sent_before: str | None = None,
+        pending: int | None = None,
+    ) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "UPDATE agents SET last_read_cursor = GREATEST(last_read_cursor,"
+            " LEAST(pending_cursor, COALESCE($1::bigint, pending_cursor))),"
+            " pending_cursor = NULL, pending_at = NULL"
+            " WHERE id = $2 AND pending_cursor IS NOT NULL"
+            " AND ($3::text IS NULL OR pending_at < $3)"
+            " AND ($4::bigint IS NULL OR pending_cursor = $4)",
+            upto,
+            agent_id,
+            sent_before,
+            pending,
+        )
+
     async def append_event(self, type: str, source: str, payload: dict[str, Any]) -> int:
         pool = await self._get_pool()
-        async with pool.acquire() as connection:
+        async with pool.acquire() as connection, connection.transaction():
             return await self._insert_event(connection, type, source, payload)
 
     async def add_note(self, source: str, text: str) -> int:
@@ -951,22 +1376,176 @@ class PostgresStore:
         )
         return [_feed_item(row) for row in rows]
 
+    async def set_agent_limit(self, agent_id: str, until: str | None, reason: str | None) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute(
+            "UPDATE agents SET limited_until = $1, limited_reason = $2 WHERE id = $3",
+            until,
+            reason if until else None,
+            agent_id,
+        )
+        return status == "UPDATE 1"
+
     async def create_handoff(
-        self, handoff_id: str, agent_id: str, task: str, reason: str, context_refs: list[str]
+        self,
+        handoff_id: str,
+        agent_id: str,
+        task: str,
+        reason: str,
+        context_refs: list[str],
+        status: str = "open",
     ) -> Handoff:
         pool = await self._get_pool()
         row = await pool.fetchrow(
             "INSERT INTO handoffs"
             " (id, agent_id, task, context_refs, reason, status, created_at)"
-            " VALUES ($1, $2, $3, $4, $5, 'open', $6) RETURNING *",
+            " VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
             handoff_id,
             agent_id,
             task,
             json.dumps(context_refs),
             reason,
+            status,
             now(),
         )
         return _handoff(row)
+
+    async def handoff(self, handoff_id: str) -> Handoff | None:
+        pool = await self._get_pool()
+        row = await pool.fetchrow("SELECT * FROM handoffs WHERE id = $1", handoff_id)
+        return _handoff(row) if row else None
+
+    async def list_handoffs(
+        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+    ) -> list[Handoff]:
+        pool = await self._get_pool()
+        order = "created_at, id" if oldest_first else "created_at DESC, id"
+        rows = await pool.fetch(
+            "SELECT * FROM handoffs WHERE ($1::text[] IS NULL OR status = ANY($1::text[]))"
+            f" ORDER BY {order} LIMIT $2",
+            list(statuses) if statuses is not None else None,
+            limit,
+        )
+        return [_handoff(row) for row in rows]
+
+    async def _change_unfinished(
+        self,
+        handoff_id: str,
+        set_sql: str,
+        params: tuple[Any, ...],
+        event: dict[str, Any],
+        statuses: Sequence[str] = UNFINISHED_HANDOFF,
+        expect_agent: str | None = None,
+        expect_assignment: int | None = None,
+    ) -> Handoff | None:
+        """Apply `set_sql` ($1… are `params`) to the handoff if it is in `statuses` (and with
+        `expect_agent`, if given), and log `event` with its previous agent."""
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "SELECT * FROM handoffs WHERE id = $1 AND status = ANY($2::text[])"
+                " AND ($3::text IS NULL OR agent_id = $3)"
+                " AND ($4::int IS NULL OR assignment = $4) FOR UPDATE",
+                handoff_id,
+                list(statuses),
+                expect_agent,
+                expect_assignment,
+            )
+            if row is None:
+                return None
+            before = _handoff(row)
+            after = await connection.fetchrow(
+                f"UPDATE handoffs SET {set_sql} WHERE id = ${len(params) + 1} RETURNING *",
+                *params,
+                handoff_id,
+            )
+            await self._insert_event(
+                connection,
+                event.pop("type"),
+                "orin",
+                {"handoff_id": handoff_id, "from": before.agent_id, **event},
+            )
+        return _handoff(after)
+
+    async def assign_handoff(
+        self,
+        handoff_id: str,
+        agent_id: str | None,
+        reason: str,
+        expect_statuses: Sequence[str] = UNFINISHED_HANDOFF,
+        expect_agent: str | None = None,
+        expect_assignment: int | None = None,
+    ) -> Handoff | None:
+        if agent_id is None:
+            set_sql, params = "status = $1, picked_up_at = NULL", (WAITING,)
+        else:
+            set_sql = (
+                "agent_id = $1, status = 'open', picked_up_at = NULL, assignment = assignment + 1"
+            )
+            params = (agent_id,)
+        event = {"type": "handoff_assigned", "to": agent_id, "reason": reason}
+        return await self._change_unfinished(
+            handoff_id, set_sql, params, event, expect_statuses, expect_agent, expect_assignment
+        )
+
+    async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = 'cancelled', done_at = $1",
+            (now(),),
+            {"type": "handoff_cancelled"},
+        )
+
+    async def add_handoff_progress(
+        self, agent_id: str, handoff_id: str, note: str, assignment: int | None = None
+    ) -> int | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "SELECT 1 FROM handoffs WHERE id = $1 AND agent_id = $2"
+                " AND status = ANY($3::text[]) AND ($4::int IS NULL OR assignment = $4) FOR UPDATE",
+                handoff_id,
+                agent_id,
+                list(ACTIVE_HANDOFF),
+                assignment,
+            )
+            if row is None:
+                return None
+            created_at = now()
+            cursor = await self._insert_event(
+                connection,
+                "handoff_progress",
+                agent_id,
+                {"handoff_id": handoff_id, "note": note},
+                created_at,
+            )
+            await connection.execute(
+                "INSERT INTO handoff_progress"
+                " (event_cursor, handoff_id, agent_id, note, created_at)"
+                " VALUES ($1, $2, $3, $4, $5)",
+                cursor,
+                handoff_id,
+                agent_id,
+                note,
+                created_at,
+            )
+        return cursor
+
+    async def handoff_result(self, handoff_id: str) -> str | None:
+        pool = await self._get_pool()
+        return await pool.fetchval(
+            "SELECT c.response FROM handoffs h JOIN conversations c"
+            " ON c.event_cursor = h.result_event_cursor WHERE h.id = $1",
+            handoff_id,
+        )
+
+    async def handoff_progress(self, handoff_id: str) -> list[ProgressNote]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM handoff_progress WHERE handoff_id = $1 ORDER BY event_cursor",
+            handoff_id,
+        )
+        return [_progress(row) for row in rows]
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
         pool = await self._get_pool()
@@ -980,23 +1559,42 @@ class PostgresStore:
 
     async def take_handoffs(self, agent_id: str) -> list[Handoff]:
         pool = await self._get_pool()
-        await pool.execute(
-            "UPDATE handoffs SET status = 'picked_up', picked_up_at = $1"
-            " WHERE agent_id = $2 AND status = 'open'",
+        async with pool.acquire() as connection, connection.transaction():
+            # Pickups by the same agent take turns, so an overlapping poll's snapshot starts
+            # after the other pickup commits and still returns what that pickup took.
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('orin-pickup:' || $1))", agent_id
+            )
+            rows = await self._pick_up(connection, agent_id)
+        return [_handoff(row) for row in rows]
+
+    @staticmethod
+    async def _pick_up(connection: Any, agent_id: str) -> list[Any]:
+        # One statement, one snapshot: the rows this call picked up plus those it already had,
+        # never a handoff assigned after the pickup.
+        return await connection.fetch(
+            "WITH taken AS ("
+            " UPDATE handoffs SET status = 'picked_up', picked_up_at = $1"
+            " WHERE agent_id = $2 AND status = 'open' RETURNING *)"
+            " SELECT * FROM taken UNION ALL"
+            " SELECT * FROM handoffs WHERE agent_id = $2 AND status = 'picked_up'"
+            " ORDER BY created_at",
             now(),
             agent_id,
         )
-        return await self.active_handoffs(agent_id)
 
-    async def complete_handoff(self, agent_id: str, handoff_id: str, result: str) -> Handoff | None:
+    async def complete_handoff(
+        self, agent_id: str, handoff_id: str, result: str, assignment: int | None = None
+    ) -> Handoff | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
                 "SELECT * FROM handoffs WHERE id = $1 AND agent_id = $2"
-                " AND status = ANY($3::text[]) FOR UPDATE",
+                " AND status = ANY($3::text[]) AND ($4::int IS NULL OR assignment = $4) FOR UPDATE",
                 handoff_id,
                 agent_id,
                 list(ACTIVE_HANDOFF),
+                assignment,
             )
             if row is None:
                 return None

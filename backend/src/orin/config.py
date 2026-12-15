@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     orin_mcp_allowed_hosts: str = ""
     vercel_url: str | None = None
     vercel_project_production_url: str | None = None
+    vercel_branch_url: str | None = None
     # Without an owner token the API stays locked, so an empty or missing value can't open it by
     # accident. ORIN_PUBLIC_DEMO=true opens it on purpose; ORIN_LOCAL_OPEN=true opens it for local
     # development and is ignored on Vercel (which sets VERCEL=1).
@@ -62,8 +63,10 @@ class Settings(BaseSettings):
 
     @property
     def mcp_allowed_hosts(self) -> list[str]:
-        hosts = ["localhost:*", "127.0.0.1:*", "[::1]:*"]
-        hosts += [h for h in (self.vercel_project_production_url, self.vercel_url) if h]
+        # Bare names too: a client on the default port sends `Host: localhost`.
+        hosts = ["localhost", "127.0.0.1", "[::1]", "localhost:*", "127.0.0.1:*", "[::1]:*"]
+        vercel = (self.vercel_project_production_url, self.vercel_branch_url, self.vercel_url)
+        hosts += [h for h in vercel if h]
         if self.orin_public_url:
             hosts.append(urlparse(self.orin_public_url).netloc)
         hosts += [h.strip() for h in self.orin_mcp_allowed_hosts.split(",") if h.strip()]

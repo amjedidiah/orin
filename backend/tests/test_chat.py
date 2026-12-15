@@ -1,9 +1,12 @@
 import json
+from datetime import timedelta
+from typing import Any
 
 from conftest import Clock, FakeGateway, collect, of_type, route_json
 
 from orin.chat import Orchestrator, fallback_chain
 from orin.gateway import ProviderError
+from orin.handoffs import utcnow
 from orin.registry import BYOK, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 
 PAYMENT = ProviderError("payment_required", "HTTP 402", 402)
@@ -191,3 +194,109 @@ async def test_byok_is_not_offered_to_the_router_until_configured(
     assert BYOK not in orchestrator.availability.available_ids()
     gateway.configured_ids.add(BYOK)
     assert BYOK in orchestrator.availability.available_ids()
+
+
+async def add_agent(
+    orchestrator: Orchestrator, agent_id: str, scopes: tuple[str, ...] = ("read", "write")
+):
+    return await orchestrator.store.create_agent(
+        agent_id, agent_id.title(), f"hash-{agent_id}", list(scopes), [f"{agent_id} strengths"]
+    )
+
+
+async def test_the_router_is_offered_only_agents_that_can_take_a_task(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    await add_agent(orchestrator, "codex")
+    await add_agent(orchestrator, "claude")
+    await add_agent(orchestrator, "reader", scopes=("read",))
+    until = (utcnow() + timedelta(hours=1)).isoformat()
+    await orchestrator.store.set_agent_limit("claude", until, "usage limit")
+
+    await collect(orchestrator, "fix the failing test in vestry")
+
+    [(instructions, schema)] = gateway.route_requests
+    assert "agent:codex" in schema["properties"]["target"]["enum"]
+    assert "agent:claude" not in schema["properties"]["target"]["enum"]
+    assert "agent:reader" not in schema["properties"]["target"]["enum"]
+    assert "- agent:codex (Codex): codex strengths" in instructions
+
+
+async def test_an_agent_step_becomes_a_handoff(orchestrator: Orchestrator, gateway: FakeGateway):
+    await add_agent(orchestrator, "codex")
+    gateway.route_reply = route_json(
+        "agent:codex", [("agent:codex", "Fix the failing test in vestry")], "needs the repo"
+    )
+
+    events = await collect(orchestrator, "fix the failing test in vestry")
+
+    assert [e["type"] for e in events] == ["route", "handoff", "done"]
+    [event] = of_type(events, "handoff")
+    handoff = await orchestrator.store.handoff(event["handoff_id"])
+    assert handoff is not None
+    assert (handoff.agent_id, handoff.task, handoff.reason, handoff.status) == (
+        "codex",
+        "Fix the failing test in vestry",
+        "needs the repo",
+        "open",
+    )
+    assert (event["agent_id"], event["name"], event["status"]) == ("codex", "Codex", "open")
+    [stored] = await orchestrator.store.recent_conversations(10)
+    assert stored.steps[0]["handoff_id"] == handoff.id
+    assert stored.response.startswith("Handed to Codex.")
+    assert gateway.text_calls == []
+
+
+async def test_an_agent_that_became_unavailable_after_routing_falls_back_to_spark(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    await add_agent(orchestrator, "codex")
+    gateway.route_reply = route_json("agent:codex", [("agent:codex", "Fix the test")])
+    route_json_once = gateway.route_json
+
+    async def route_then_revoke(*args: Any) -> str:
+        decision = await route_json_once(*args)
+        await orchestrator.store.revoke_agent("codex")  # between routing and the handoff
+        return decision
+
+    gateway.route_json = route_then_revoke  # type: ignore[method-assign]
+
+    events = await collect(orchestrator, "fix the test")
+
+    [fallback] = of_type(events, "fallback")
+    assert (fallback["from"], fallback["to"]) == ("agent:codex", MUSE_SPARK)
+    assert of_type(events, "step_start")[0]["target"] == MUSE_SPARK
+    assert of_type(events, "handoff") == []
+
+
+async def test_public_demo_visitors_never_reach_the_owners_agents(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    orchestrator.settings.orin_public_demo = True
+    await add_agent(orchestrator, "codex")
+
+    await collect(orchestrator, "fix the test")
+
+    [(_, schema)] = gateway.route_requests
+    assert not any(t.startswith("agent:") for t in schema["properties"]["target"]["enum"])
+
+
+async def test_free_mode_falls_back_from_a_lost_agent_to_the_free_model(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    orchestrator.settings.orin_route_fallback = "free"
+    await add_agent(orchestrator, "codex")
+    gateway.route_reply = route_json("agent:codex", [("agent:codex", "Fix the test")])
+    route_json_once = gateway.route_json
+
+    async def route_then_revoke(*args: Any) -> str:
+        decision = await route_json_once(*args)
+        await orchestrator.store.revoke_agent("codex")
+        return decision
+
+    gateway.route_json = route_then_revoke  # type: ignore[method-assign]
+
+    events = await collect(orchestrator, "fix the test")
+
+    assert of_type(events, "fallback")[0]["to"] == MUSE_SPARK_OPEN
+    assert of_type(events, "step_start")[0]["target"] == MUSE_SPARK_OPEN

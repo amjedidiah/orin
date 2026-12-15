@@ -118,6 +118,14 @@ async def log_in(client: AsyncClient, token: str = OWNER_TOKEN):
         ("GET", "/api/history"),
         ("GET", "/api/targets"),
         ("GET", f"/api/images/{'0' * 32}.png"),
+        ("GET", "/api/agents"),
+        ("POST", "/api/agents/codex/limit"),
+        ("DELETE", "/api/agents/codex/limit"),
+        ("GET", "/api/handoffs"),
+        ("POST", "/api/handoffs"),
+        ("POST", "/api/handoffs/dispatch"),
+        ("GET", "/api/handoffs/h1"),
+        ("PATCH", "/api/handoffs/h1"),
     ],
 )
 async def test_owner_session_guards_data_routes(
@@ -390,3 +398,151 @@ def test_vercel_serves_the_web_app_the_same_security_headers():
 @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
 async def test_api_docs_are_off(client: AsyncClient, path: str):
     assert (await client.get(path)).status_code == 404
+
+
+# --- agents and handoffs
+
+
+async def connect_agents(orchestrator: Orchestrator) -> None:
+    for agent_id in ("codex", "claude"):
+        await orchestrator.store.create_agent(
+            agent_id, agent_id.title(), f"hash-{agent_id}", ["read", "write"], []
+        )
+
+
+async def test_owner_hands_off_and_a_limit_moves_the_work(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    await connect_agents(orchestrator)
+
+    created = await client.post("/api/handoffs", json={"task": "Review PR #446"})
+    handoff_id = created.json()["id"]
+    await orchestrator.store.take_handoffs("codex")
+    await orchestrator.store.add_handoff_progress("codex", handoff_id, "Step 1 done")
+    limited = await client.post("/api/agents/codex/limit", json={"reason": "Codex plan"})
+    agents = {a["id"]: a for a in (await client.get("/api/agents")).json()}
+    detail = (await client.get(f"/api/handoffs/{handoff_id}")).json()
+
+    assert created.status_code == 201
+    assert (created.json()["agent_id"], created.json()["status"]) == ("codex", "open")
+    assert [(h["id"], h["agent_id"]) for h in limited.json()["moved"]] == [(handoff_id, "claude")]
+    assert agents["codex"]["available"] is False
+    assert "Codex plan" in agents["codex"]["reason"]
+    assert agents["claude"]["available"] is True
+    assert (detail["agent_id"], [n["source"] for n in detail["progress"]]) == ("claude", ["codex"])
+
+    cleared = await client.delete("/api/agents/codex/limit")
+    assert cleared.json()["available"] is True and cleared.json()["limited_until"] is None
+
+
+async def test_handoffs_wait_until_an_agent_is_back(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    await connect_agents(orchestrator)
+    for agent_id in ("codex", "claude"):
+        await client.post(f"/api/agents/{agent_id}/limit", json={})
+
+    waiting = (await client.post("/api/handoffs", json={"task": "Review PR #446"})).json()
+    nothing = (await client.post("/api/handoffs/dispatch")).json()
+    await client.delete("/api/agents/claude/limit")
+    listed = (await client.get("/api/handoffs", params={"status": "open"})).json()
+
+    assert waiting["status"] == "waiting"
+    assert nothing == []
+    assert [(h["id"], h["agent_id"]) for h in listed] == [(waiting["id"], "claude")]
+
+
+async def test_owner_cancels_or_reassigns_a_handoff(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    await connect_agents(orchestrator)
+    handoff_id = (await client.post("/api/handoffs", json={"task": "Review PR #446"})).json()["id"]
+
+    moved = await client.patch(
+        f"/api/handoffs/{handoff_id}", json={"action": "reassign", "agent_id": "claude"}
+    )
+    cancelled = await client.patch(f"/api/handoffs/{handoff_id}", json={"action": "cancel"})
+    again = await client.patch(f"/api/handoffs/{handoff_id}", json={"action": "cancel"})
+    missing = await client.patch("/api/handoffs/nope", json={"action": "cancel"})
+
+    assert moved.json()["agent_id"] == "claude"
+    assert cancelled.json()["status"] == "cancelled"
+    assert again.status_code == 409
+    assert missing.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ({"task": "Review", "agent_id": "nobody"}, 409),
+        ({"task": "   "}, 422),
+        ({"task": "x" * 8001}, 422),
+    ],
+)
+async def test_bad_handoffs_are_refused(
+    client: AsyncClient, orchestrator: Orchestrator, body: dict, status: int
+):
+    await connect_agents(orchestrator)
+
+    assert (await client.post("/api/handoffs", json=body)).status_code == status
+
+
+async def test_a_handoff_needs_a_connected_agent(client: AsyncClient):
+    response = await client.post("/api/handoffs", json={"task": "Review PR #446"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "no agents are connected"
+
+
+async def test_a_limit_must_end_in_the_future(client: AsyncClient, orchestrator: Orchestrator):
+    await connect_agents(orchestrator)
+    past = "2020-01-01T00:00:00+00:00"
+
+    assert (await client.post("/api/agents/codex/limit", json={"until": past})).status_code == 422
+    assert (
+        await client.post("/api/agents/codex/limit", json={"until": "2030-01-01T00:00:00"})
+    ).status_code == 422  # no time zone
+    assert (await client.post("/api/agents/nobody/limit", json={})).status_code == 404
+    assert (await client.delete("/api/agents/nobody/limit")).status_code == 404
+
+
+async def test_targets_list_the_owners_agents_after_the_models(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    await connect_agents(orchestrator)
+    await orchestrator.store.revoke_agent("claude")
+    await client.post("/api/agents/codex/limit", json={"reason": "Codex plan"})
+
+    targets = (await client.get("/api/targets")).json()
+    orchestrator.settings.orin_public_demo = True
+    demo = (await client.get("/api/targets")).json()
+
+    agents = [t for t in targets if t["output"] == "agent"]
+    assert targets[-len(agents) :] == agents
+    assert [(a["id"], a["name"], a["available"]) for a in agents] == [
+        ("agent:codex", "Codex", False)
+    ]
+    assert "Codex plan" in agents[0]["reason"]
+    assert not any(t["output"] == "agent" for t in demo)
+
+
+async def test_a_finished_handoff_shows_its_result(client: AsyncClient, orchestrator: Orchestrator):
+    await connect_agents(orchestrator)
+    handoff_id = (await client.post("/api/handoffs", json={"task": "Review PR #446"})).json()["id"]
+    before = (await client.get(f"/api/handoffs/{handoff_id}")).json()
+    await orchestrator.store.take_handoffs("codex")
+    await orchestrator.store.complete_handoff("codex", handoff_id, "Approved with two notes")
+
+    after = (await client.get(f"/api/handoffs/{handoff_id}")).json()
+
+    assert before["result"] is None
+    assert (after["status"], after["result"]) == ("done", "Approved with two notes")
+
+
+@pytest.mark.parametrize(("method", "path"), [("GET", "/api/agents"), ("GET", "/api/handoffs")])
+async def test_public_demo_hides_agents_and_handoffs(
+    client: AsyncClient, orchestrator: Orchestrator, method: str, path: str
+):
+    orchestrator.settings.orin_public_demo = True
+
+    assert (await client.request(method, path)).status_code == 404

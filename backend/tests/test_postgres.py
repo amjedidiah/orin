@@ -4,6 +4,7 @@ Each run works in its own throwaway schema, dropped afterwards, so it never touc
 tables a deployment uses.
 """
 
+import asyncio
 import os
 import uuid
 
@@ -108,3 +109,162 @@ async def test_handoff_lifecycle(store: PostgresStore):
     assert await store.complete_handoff("muse-code", "h1", "again") is None
     [conversation] = await store.recent_conversations(10, source="muse-code")
     assert conversation.route["routed_by"] == "handoff"
+
+
+async def test_limits_reassignment_and_progress(store: PostgresStore):
+    for agent_id in ("codex", "claude"):
+        await store.create_agent(
+            agent_id, agent_id.title(), f"hash-{agent_id}", ["read", "write"], []
+        )
+    await store.create_handoff("h1", "codex", "Review PR #446", "needs the repo", [])
+    await store.create_handoff("h2", "codex", "Review PR #449", "needs the repo", [], "waiting")
+    await store.take_handoffs("codex")
+
+    assert await store.set_agent_limit("codex", "2026-12-15T22:00:00+00:00", "plan")
+    assert not await store.set_agent_limit("nobody", None, None)
+    cursor = await store.add_handoff_progress("codex", "h1", "Step 1 done")
+    moved = await store.assign_handoff("h1", "claude", "codex hit its usage limit")
+    waiting = await store.assign_handoff("h2", None, "no agent free")
+    cancelled = await store.cancel_handoff("h2")
+
+    agent = await store.agent("codex")
+    assert agent is not None and agent.limited_reason == "plan"
+    assert cursor and await store.add_handoff_progress("codex", "h1", "late") is None
+    assert moved is not None and (moved.agent_id, moved.status) == ("claude", "open")
+    assert moved.picked_up_at is None
+    assert waiting is not None and waiting.status == "waiting"
+    assert cancelled is not None and cancelled.status == "cancelled"
+    assert await store.cancel_handoff("h2") is None
+    assert [n.note for n in await store.handoff_progress("h1")] == ["Step 1 done"]
+    assert [h.id for h in await store.list_handoffs(["cancelled"], 10)] == ["h2"]
+    assert {h.id for h in await store.list_handoffs(None, 10)} == {"h1", "h2"}
+    assert await store.set_agent_limit("codex", None, "ignored")
+    cleared = await store.agent("codex")
+    assert cleared is not None and (cleared.limited_until, cleared.limited_reason) == (None, None)
+
+
+async def test_an_existing_agents_table_gains_the_limit_columns(store: PostgresStore):
+    assert DSN
+    schema = store.server_settings["search_path"] if store.server_settings else ""
+    connection = await asyncpg.connect(DSN, server_settings={"search_path": schema})
+    await connection.execute(
+        "CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT NOT NULL,"
+        " token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL, strengths TEXT NOT NULL,"
+        " subscribed BOOLEAN NOT NULL DEFAULT TRUE, created_at TEXT NOT NULL, revoked_at TEXT,"
+        " last_read_cursor BIGINT NOT NULL DEFAULT 0, last_write_at TEXT, last_seen_at TEXT)"
+    )
+    await connection.close()
+
+    await store.init()
+
+    assert await store.set_agent_limit("codex", None, None) is False
+    agent = await store.create_agent("codex", "Codex", "h", ["read", "write"], [])
+    assert agent.limited_until is None
+
+
+async def test_guarded_moves_and_pickup_snapshot(store: PostgresStore):
+    for agent_id in ("codex", "claude"):
+        await store.create_agent(
+            agent_id, agent_id.title(), f"hash-{agent_id}", ["read", "write"], []
+        )
+    await store.create_handoff("h1", "codex", "Review PR #446", "needs the repo", [])
+    await store.create_handoff("h2", "codex", "Review PR #449", "needs the repo", [])
+
+    first = await store.take_handoffs("codex")
+    stale = await store.assign_handoff("h1", "claude", "x", expect_statuses=["waiting"])
+    wrong_agent = await store.assign_handoff("h1", "codex", "x", expect_agent="claude")
+    moved = await store.assign_handoff("h1", "claude", "limit", expect_agent="codex")
+    await store.create_handoff("h3", "codex", "Review PR #450", "needs the repo", [])
+    second = await store.take_handoffs("codex")
+
+    assert [(h.id, h.status) for h in first] == [("h1", "picked_up"), ("h2", "picked_up")]
+    assert stale is None and wrong_agent is None
+    assert moved is not None and (moved.agent_id, moved.status) == ("claude", "open")
+    assert [(h.id, h.status) for h in second] == [("h2", "picked_up"), ("h3", "picked_up")]
+    oldest = await store.list_handoffs(None, 1, oldest_first=True)
+    assert [h.id for h in oldest] == ["h1"]
+
+
+async def test_search_ignores_case_beyond_ascii(store: PostgresStore):
+    note = await store.add_note("muse-code", "Æther launches on Friday")
+
+    assert [i.cursor for i in await store.search_memory("æTHER", 10)] == [note]
+
+
+async def test_feed_writers_commit_in_cursor_order(store: PostgresStore):
+    pool = await store._get_pool()
+    async with pool.acquire() as connection:
+        first = connection.transaction()
+        await first.start()
+        held = await store._insert_event(connection, "note", "muse-code", {"text": "first"})
+        second = asyncio.create_task(store.add_note("cursor", "second"))
+        await asyncio.sleep(0.3)
+
+        # The later write waits for the earlier one, so a reader can't see it first.
+        assert not second.done()
+        assert await store.feed_after(0, exclude_source="", limit=10) == []
+        await first.commit()
+
+    later = await second
+    assert later > held
+    assert [i.cursor for i in await store.feed_after(0, exclude_source="", limit=10)] == [
+        held,
+        later,
+    ]
+
+
+async def test_pending_pages_and_assignment_numbers(store: PostgresStore):
+    for agent_id in ("codex", "claude"):
+        await store.create_agent(
+            agent_id, agent_id.title(), f"hash-{agent_id}", ["read", "write"], []
+        )
+    await store.set_pending("codex", 7)
+    sent = await store.agent("codex")
+    await store.promote_pending("codex", upto=5)
+    acked = await store.agent("codex")
+    await store.promote_pending("codex")  # nothing outstanding: no change
+
+    await store.create_handoff("h1", "codex", "Review PR #446", "needs the repo", [])
+    moved = await store.assign_handoff("h1", "claude", "owner")
+    back = await store.assign_handoff("h1", "codex", "owner")
+    await store.take_handoffs("codex")
+
+    assert sent is not None and (sent.pending_cursor, sent.pending_at is not None) == (7, True)
+    assert acked is not None and (acked.last_read_cursor, acked.pending_cursor) == (5, None)
+    assert (moved and moved.assignment, back and back.assignment) == (2, 3)
+    assert await store.add_handoff_progress("codex", "h1", "late", assignment=1) is None
+    assert await store.complete_handoff("codex", "h1", "late", assignment=2) is None
+    done = await store.complete_handoff("codex", "h1", "Reviewed", assignment=3)
+    assert done is not None and done.status == "done"
+
+
+async def test_agent_strengths_and_handoff_results(store: PostgresStore):
+    await store.create_agent("codex", "Codex", "hash-codex", ["read", "write"], [])
+    updated = await store.update_agent_strengths("codex", ["edit code", "run tests"])
+    missing = await store.update_agent_strengths("nobody", ["x"])
+    await store.create_handoff("h1", "codex", "Review PR #446", "needs the repo", [])
+    before = await store.handoff_result("h1")
+    await store.take_handoffs("codex")
+    await store.complete_handoff("codex", "h1", "Approved with two notes")
+
+    agent = await store.agent("codex")
+    assert (updated, missing) == (True, False)
+    assert agent is not None and agent.strengths == ["edit code", "run tests"]
+    assert (before, await store.handoff_result("h1")) == (None, "Approved with two notes")
+
+
+async def test_stale_assignments_and_overlapping_pickups(store: PostgresStore):
+    for agent_id in ("codex", "claude"):
+        await store.create_agent(
+            agent_id, agent_id.title(), f"hash-{agent_id}", ["read", "write"], []
+        )
+    await store.create_handoff("h1", "codex", "Review PR #446", "needs the repo", [])
+    stale = await store.assign_handoff("h1", "claude", "x", expect_assignment=2)
+    fresh = await store.assign_handoff("h1", "claude", "x", expect_assignment=1)
+    await store.assign_handoff("h1", "codex", "back")
+
+    both = await asyncio.gather(store.take_handoffs("codex"), store.take_handoffs("codex"))
+
+    assert stale is None and fresh is not None and fresh.assignment == 2
+    # Whichever poll ran second still sees what the first picked up.
+    assert [[h.id for h in taken] for taken in both] == [["h1"], ["h1"]]

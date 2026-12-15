@@ -101,6 +101,18 @@ async def test_byok_needs_all_three_settings(server: FakeChatServer, missing: st
     assert server.requests == []
 
 
+@pytest.mark.parametrize("url", ["not a url", "ftp://byok.example/v1", "https://", "byok.example"])
+async def test_a_malformed_byok_url_leaves_byok_off(server: FakeChatServer, url: str):
+    gateway = make_gateway(server, **byok_settings(byok_base_url=url))
+
+    # The gateway still builds (Orin starts); only BYOK is off.
+    assert not gateway.configured(BYOK)
+    with pytest.raises(ProviderError) as error:
+        await gateway.open_text_stream(BYOK, "be brief", "hi")
+    assert error.value.kind == "not_configured"
+    assert server.requests == []
+
+
 async def test_byok_rejected_key_is_reported_for_the_fallback_chain(server: FakeChatServer):
     server.failing_hosts["byok.example"] = 401
     gateway = make_gateway(server, **byok_settings())

@@ -11,8 +11,9 @@ from orin.availability import Availability, reason_for
 from orin.config import Settings
 from orin.db import Conversation, Store
 from orin.gateway import Gateway, ProviderError
+from orin.handoffs import NoAgent, agent_status, hand_off, utcnow
 from orin.registry import MODELS, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
-from orin.router import Step, context_block, route
+from orin.router import AgentOption, Step, agent_id_of, context_block, route
 
 Event = dict[str, Any]
 
@@ -34,6 +35,7 @@ class StepResult:
     image_url: str | None = None
     fallbacks: list[dict[str, str]] = field(default_factory=list)
     error: str | None = None
+    handoff_id: str | None = None
 
     def record(self) -> dict[str, Any]:
         return {
@@ -43,6 +45,7 @@ class StepResult:
             "image_url": self.image_url,
             "fallbacks": self.fallbacks,
             "error": self.error,
+            "handoff_id": self.handoff_id,
         }
 
 
@@ -84,7 +87,11 @@ class Orchestrator:
             else format_context(await self.store.recent_conversations(CONTEXT_TURNS))
         )
 
-        decision = await route(self.gateway, message, context, self.availability.available_ids())
+        # Demo visitors never reach the owner's agents.
+        agents = [] if self.settings.orin_public_demo else await self._agent_options()
+        decision = await route(
+            self.gateway, message, context, self.availability.available_ids(), agents
+        )
         yield {"type": "route", **decision.model_dump()}
 
         results: list[StepResult] = []
@@ -92,7 +99,12 @@ class Orchestrator:
         for index, step in enumerate(decision.steps):
             result = StepResult(target=step.target)
             results.append(result)
-            async for event in self._run_step(index, step, previous, context, result):
+            run = (
+                self._hand_off(index, step, decision.reason, context, result)
+                if agent_id_of(step.target)
+                else self._run_step(index, step, previous, context, result)
+            )
+            async for event in run:
                 yield event
             if result.error:
                 break
@@ -109,6 +121,54 @@ class Orchestrator:
             steps=[r.record() for r in results],
         )
         yield {"type": "done", "conversation_id": conversation_id, "number": number}
+
+    async def _agent_options(self) -> list[AgentOption]:
+        at = utcnow()
+        return [
+            AgentOption(agent.id, agent.name, tuple(agent.strengths))
+            for agent in await self.store.list_agents()
+            if agent_status(agent, at).available
+        ]
+
+    async def _hand_off(
+        self, index: int, step: Step, reason: str, context: str, result: StepResult
+    ) -> AsyncIterator[Event]:
+        """Give the step to an agent; its answer arrives later through `complete_handoff`."""
+        agent_id = agent_id_of(step.target)
+        assert agent_id is not None
+        try:
+            handoff = await hand_off(self.store, step.instruction, reason, agent_id=agent_id)
+        except NoAgent as error:
+            # The agent became unavailable after routing: answer with a model now instead,
+            # starting where the configured fallback chain starts.
+            model = MUSE_SPARK_OPEN if self.settings.orin_route_fallback == "free" else MUSE_SPARK
+            record = {"from": step.target, "to": model, "reason": str(error)}
+            result.fallbacks.append(record)
+            yield {"type": "fallback", "index": index, **record}
+            model_step = Step(target=model, instruction=step.instruction)
+            async for event in self._run_step(index, model_step, "", context, result):
+                yield event
+            return
+        agent = await self.store.agent(handoff.agent_id)
+        name = agent.name if agent else handoff.agent_id
+        result.target = f"agent:{handoff.agent_id}"
+        result.served_by = name
+        result.handoff_id = handoff.id
+        result.output = {
+            "open": f"Handed to {name}. It picks this up the next time it checks Orin.",
+            "picked_up": f"Handed to {name}, which has already picked it up.",
+            "waiting": "No agent is free right now; the first one to free up gets this.",
+            "done": f"Handed to {name}, which has already finished it.",
+            "cancelled": "Handed off, then cancelled before an agent worked on it.",
+        }.get(handoff.status, f"Handed to {name}.")
+        yield {
+            "type": "handoff",
+            "index": index,
+            "handoff_id": handoff.id,
+            "agent_id": handoff.agent_id,
+            "name": name,
+            "status": handoff.status,
+        }
 
     async def _run_step(
         self, index: int, step: Step, previous: str, context: str, result: StepResult

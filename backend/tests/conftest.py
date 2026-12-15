@@ -32,6 +32,7 @@ def route_json(target: str, steps: Iterable[tuple[str, str]], reason: str = "bes
 class FakeGateway:
     def __init__(self) -> None:
         self.configured_ids = {MUSE_SPARK, MUSE_SPARK_OPEN, MUSE_IMAGE}
+        self.route_requests: list[tuple[str, Any]] = []
         self.route_reply: str | ProviderError = route_json(MUSE_SPARK, [(MUSE_SPARK, "answer")])
         self.text_replies: dict[str, Reply] = {
             MUSE_SPARK: ["Hello", " from Spark"],
@@ -54,6 +55,7 @@ class FakeGateway:
 
     async def route_json(self, instructions: str, prompt: str, schema: Any, name: str) -> str:
         self.route_prompts.append(prompt)
+        self.route_requests.append((instructions, schema))
         if isinstance(self.route_reply, ProviderError):
             raise self.route_reply
         return self.route_reply

@@ -16,6 +16,7 @@ import secrets
 
 from orin.config import get_settings
 from orin.db import PostgresStore, make_store
+from orin.handoffs import release_agent
 from orin.mcp_server import READ_SCOPE, WRITE_SCOPE, hash_token, new_token
 
 
@@ -32,6 +33,11 @@ async def main() -> None:
     add.add_argument("--write", action="store_true", help="allow writes (default: read-only)")
     add.add_argument("--strength", action="append", default=[], help="repeatable")
     commands.add_parser("list", help="list agents")
+    strengths = commands.add_parser(
+        "strengths", help="set what an agent is good at (the router reads it)"
+    )
+    strengths.add_argument("agent_id")
+    strengths.add_argument("--strength", action="append", required=True, help="repeatable")
     revoke = commands.add_parser("revoke", help="revoke an agent's token")
     revoke.add_argument("agent_id")
     args = parser.parse_args()
@@ -52,9 +58,18 @@ async def main() -> None:
             for agent in await store.list_agents():
                 state = "revoked" if agent.revoked_at else " ".join(agent.scopes)
                 print(f"{agent.id}\t{agent.name}\t{state}\tlast seen {agent.last_seen_at or '-'}")
+        elif args.command == "strengths":
+            updated = await store.update_agent_strengths(args.agent_id, args.strength)
+            print("updated" if updated else "no agent with that id")
         elif args.command == "revoke":
-            revoked = await store.revoke_agent(args.agent_id)
-            print("revoked" if revoked else "no active agent with that id")
+            if await store.agent(args.agent_id) is None:
+                print("no agent with that id")
+            else:
+                revoked = await store.revoke_agent(args.agent_id)
+                print("revoked" if revoked else "already revoked")
+                # Also on a retry: whatever the last run didn't move on is moved now.
+                moved = await release_agent(store, args.agent_id)
+                print(f"moved {len(moved)} unfinished handoff(s) on")
     finally:
         if isinstance(store, PostgresStore):
             await store.close()

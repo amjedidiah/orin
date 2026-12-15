@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StringConstraints
+from pydantic import AwareDatetime, BaseModel, StringConstraints
 from starlette.datastructures import State
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -19,10 +19,21 @@ from starlette.types import Receive, Scope, Send
 from orin.availability import Availability
 from orin.chat import Orchestrator
 from orin.config import Settings, get_settings
-from orin.db import Store, make_store
+from orin.db import Agent, Handoff, Store, make_store
 from orin.gateway import HealthStatus, ModelGateway
+from orin.handoffs import (
+    NoAgent,
+    agent_status,
+    clear_limit,
+    dispatch_waiting,
+    hand_off,
+    mark_limited,
+    reassign,
+    utcnow,
+)
 from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.registry import MODELS
+from orin.router import AGENT_PREFIX
 from orin.security import (
     MIN_OWNER_TOKEN_LENGTH,
     SESSION_SECONDS,
@@ -138,8 +149,17 @@ async def limit_public_demo(request: Request, orchestrator: OrchestratorDep) -> 
     await enforce_limit(store, "demo:all", DEMO_CALLS_PER_DAY, DAY_SECONDS)
 
 
+def no_public_demo(orchestrator: OrchestratorDep) -> None:
+    # Demo visitors share one store; agents and handoffs are the owner's alone.
+    if orchestrator.settings.orin_public_demo:
+        raise HTTPException(status_code=404, detail="not found")
+
+
 public = APIRouter(prefix="/api")
 protected = APIRouter(prefix="/api", dependencies=[Depends(require_owner)])
+owner_only = APIRouter(
+    prefix="/api", dependencies=[Depends(require_owner), Depends(no_public_demo)]
+)
 
 
 class SessionStatus(BaseModel):
@@ -252,6 +272,30 @@ class TargetStatus(BaseModel):
     reason: str | None
 
 
+async def agent_targets(orchestrator: Orchestrator) -> list[TargetStatus]:
+    """The owner's connected agents, as the router sees them; none in the public demo."""
+    if orchestrator.settings.orin_public_demo:
+        return []
+    at = utcnow()
+    result = []
+    for agent in await orchestrator.store.list_agents():
+        if agent.revoked_at is not None:
+            continue
+        status = agent_status(agent, at)
+        result.append(
+            TargetStatus(
+                id=f"{AGENT_PREFIX}{agent.id}",
+                name=agent.name,
+                output="agent",
+                cost="subscription",
+                strengths=agent.strengths,
+                available=status.available,
+                reason=status.reason,
+            )
+        )
+    return result
+
+
 @protected.get("/targets")
 async def targets(orchestrator: OrchestratorDep) -> list[TargetStatus]:
     result = []
@@ -270,7 +314,185 @@ async def targets(orchestrator: OrchestratorDep) -> list[TargetStatus]:
                 reason=status.reason,
             )
         )
+    return result + await agent_targets(orchestrator)
+
+
+class AgentOut(BaseModel):
+    id: str
+    name: str
+    scopes: list[str]
+    subscribed: bool
+    revoked: bool
+    last_seen_at: str | None
+    limited_until: str | None
+    limited_reason: str | None
+    available: bool
+    reason: str | None
+
+
+def agent_out(agent: Agent) -> AgentOut:
+    status = agent_status(agent, utcnow())
+    return AgentOut(
+        id=agent.id,
+        name=agent.name,
+        scopes=agent.scopes,
+        subscribed=agent.subscribed,
+        revoked=agent.revoked_at is not None,
+        last_seen_at=agent.last_seen_at,
+        limited_until=agent.limited_until,
+        limited_reason=agent.limited_reason,
+        available=status.available,
+        reason=status.reason,
+    )
+
+
+class ProgressOut(BaseModel):
+    source: str
+    note: str
+    created_at: str
+
+
+class HandoffOut(BaseModel):
+    id: str
+    agent_id: str
+    task: str
+    reason: str
+    context_refs: list[str]
+    status: str
+    created_at: str
+    picked_up_at: str | None
+    done_at: str | None
+    assignment: int
+    progress: list[ProgressOut] | None = None
+    result: str | None = None
+
+
+def handoff_out(handoff: Handoff) -> HandoffOut:
+    return HandoffOut(**{k: v for k, v in handoff.__dict__.items() if k != "result_event_cursor"})
+
+
+async def agent_or_404(store: Store, agent_id: str) -> Agent:
+    agent = await store.agent(agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="no such agent")
+    return agent
+
+
+@owner_only.get("/agents")
+async def agents(orchestrator: OrchestratorDep) -> list[AgentOut]:
+    return [agent_out(agent) for agent in await orchestrator.store.list_agents()]
+
+
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class LimitRequest(BaseModel):
+    until: AwareDatetime | None = None
+    reason: Reason | None = None
+
+
+class LimitResult(BaseModel):
+    agent: AgentOut
+    moved: list[HandoffOut]
+
+
+@owner_only.post("/agents/{agent_id}/limit")
+async def limit_agent(
+    agent_id: str, body: LimitRequest, orchestrator: OrchestratorDep
+) -> LimitResult:
+    """The agent hit its usage limit: its unfinished handoffs move to the next agent."""
+    at = utcnow()
+    if body.until is not None and body.until <= at:
+        raise HTTPException(status_code=422, detail="until must be in the future")
+    store = orchestrator.store
+    moved = await mark_limited(store, agent_id, body.until, body.reason, at)
+    if moved is None:
+        raise HTTPException(status_code=404, detail="no such agent")
+    return LimitResult(
+        agent=agent_out(await agent_or_404(store, agent_id)),
+        moved=[handoff_out(h) for h in moved],
+    )
+
+
+@owner_only.delete("/agents/{agent_id}/limit")
+async def unlimit_agent(agent_id: str, orchestrator: OrchestratorDep) -> AgentOut:
+    """The agent is usable again; waiting handoffs are dispatched."""
+    store = orchestrator.store
+    if not await clear_limit(store, agent_id):
+        raise HTTPException(status_code=404, detail="no such agent")
+    return agent_out(await agent_or_404(store, agent_id))
+
+
+HandoffStatus = Literal["open", "picked_up", "waiting", "done", "cancelled"]
+
+
+@owner_only.get("/handoffs")
+async def handoffs(
+    orchestrator: OrchestratorDep,
+    status: Annotated[list[HandoffStatus] | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> list[HandoffOut]:
+    return [handoff_out(h) for h in await orchestrator.store.list_handoffs(status, limit)]
+
+
+class HandoffRequest(BaseModel):
+    task: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
+    reason: Reason = "handed off by the owner"
+    agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+
+
+@owner_only.post("/handoffs", status_code=201)
+async def create_handoff(body: HandoffRequest, orchestrator: OrchestratorDep) -> HandoffOut:
+    try:
+        handoff = await hand_off(orchestrator.store, body.task, body.reason, body.agent_id)
+    except NoAgent as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return handoff_out(handoff)
+
+
+@owner_only.post("/handoffs/dispatch")
+async def dispatch_handoffs(orchestrator: OrchestratorDep) -> list[HandoffOut]:
+    """Give waiting handoffs to agents that are available now (e.g. a limit ran out)."""
+    return [handoff_out(h) for h in await dispatch_waiting(orchestrator.store)]
+
+
+@owner_only.get("/handoffs/{handoff_id}")
+async def handoff(handoff_id: str, orchestrator: OrchestratorDep) -> HandoffOut:
+    store = orchestrator.store
+    found = await store.handoff(handoff_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="no such handoff")
+    result = handoff_out(found)
+    result.progress = [
+        ProgressOut(source=n.agent_id, note=n.note, created_at=n.created_at)
+        for n in await store.handoff_progress(handoff_id)
+    ]
+    result.result = await store.handoff_result(handoff_id)
     return result
+
+
+class HandoffChange(BaseModel):
+    action: Literal["cancel", "reassign"]
+    agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+
+
+@owner_only.patch("/handoffs/{handoff_id}")
+async def change_handoff(
+    handoff_id: str, body: HandoffChange, orchestrator: OrchestratorDep
+) -> HandoffOut:
+    store = orchestrator.store
+    if await store.handoff(handoff_id) is None:
+        raise HTTPException(status_code=404, detail="no such handoff")
+    try:
+        if body.action == "cancel":
+            changed = await store.cancel_handoff(handoff_id)
+        else:
+            changed = await reassign(store, handoff_id, body.agent_id, "reassigned by the owner")
+    except NoAgent as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if changed is None:
+        raise HTTPException(status_code=409, detail="the handoff is already finished")
+    return handoff_out(changed)
 
 
 @protected.get("/images/{name}")
@@ -291,6 +513,7 @@ async def image(name: str, request: Request, orchestrator: OrchestratorDep) -> R
 
 app.include_router(public)
 app.include_router(protected)
+app.include_router(owner_only)
 
 
 class ForwardToMCP:

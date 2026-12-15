@@ -1,0 +1,243 @@
+"""Which connected agent gets a handoff, and what happens when an agent hits its usage limit.
+
+Orin can't see an agent's quota: whoever runs the agent (the owner, or a launcher acting for
+them) reports the limit. A limited agent's unfinished handoffs move to the next available
+agent with their progress notes, or wait until one is free. Agents are tried in the order they
+were connected.
+"""
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from orin.db import ACTIVE_HANDOFF, UNFINISHED_HANDOFF, WAITING, WRITE_SCOPE, Agent, Handoff, Store
+
+# How long an agent stays limited when the report gives no reset time.
+DEFAULT_LIMIT = timedelta(hours=1)
+# Bounds on one call's work: re-routes of a single handoff, waiting handoffs dispatched.
+MAX_MOVES = 5
+DISPATCH_BATCH = 100
+
+
+class NoAgent(Exception):
+    """The handoff can't go to the requested agent, or there is no agent at all."""
+
+
+@dataclass(frozen=True)
+class AgentStatus:
+    available: bool
+    reason: str | None = None
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def agent_status(agent: Agent, at: datetime) -> AgentStatus:
+    if agent.revoked_at is not None:
+        return AgentStatus(False, "revoked")
+    if not agent.subscribed:
+        return AgentStatus(False, "not subscribed")
+    if WRITE_SCOPE not in agent.scopes:
+        return AgentStatus(False, "read-only, can't finish handoffs")
+    if agent.limited_until is not None and datetime.fromisoformat(agent.limited_until) > at:
+        reason = f"usage limit until {agent.limited_until}"
+        if agent.limited_reason:
+            reason += f" ({agent.limited_reason})"
+        return AgentStatus(False, reason)
+    return AgentStatus(True)
+
+
+async def pick_agent(
+    store: Store, at: datetime, exclude: frozenset[str] = frozenset()
+) -> Agent | None:
+    """The first connected agent that is available, skipping `exclude`."""
+    for agent in await store.list_agents():
+        if agent.id not in exclude and agent_status(agent, at).available:
+            return agent
+    return None
+
+
+async def settle(store: Store, handoff: Handoff, at: datetime) -> Handoff:
+    """Move an open handoff on if its agent became unavailable while it was being assigned.
+
+    A limit report sets the limit before it scans the agent's handoffs, and an assignment is
+    written before this check, so one of the two always sees the other.
+    """
+    for _ in range(MAX_MOVES):
+        if handoff.status != "open":
+            return handoff
+        agent = await store.agent(handoff.agent_id)
+        if agent is not None and agent_status(agent, at).available:
+            return handoff
+        held_by = handoff.agent_id
+        nxt = await pick_agent(store, at, exclude=frozenset({held_by}))
+        changed = await store.assign_handoff(
+            handoff.id,
+            nxt.id if nxt else None,
+            f"{held_by} became unavailable",
+            expect_statuses=ACTIVE_HANDOFF,
+            expect_agent=held_by,
+            expect_assignment=handoff.assignment,
+        )
+        if changed is None:  # someone else moved or finished it meanwhile
+            return await store.handoff(handoff.id) or handoff
+        handoff = changed
+    return handoff
+
+
+async def available_agent(store: Store, agent_id: str, at: datetime) -> Agent:
+    agent = await store.agent(agent_id)
+    if agent is None:
+        raise NoAgent(f"no agent {agent_id}")
+    status = agent_status(agent, at)
+    if not status.available:
+        raise NoAgent(f"{agent_id} is unavailable: {status.reason}")
+    return agent
+
+
+async def hand_off(
+    store: Store,
+    task: str,
+    reason: str,
+    agent_id: str | None = None,
+    context_refs: list[str] | None = None,
+    at: datetime | None = None,
+) -> Handoff:
+    """A new handoff for `agent_id` (must be available), else the first available agent.
+
+    With no agent available it is created waiting, assigned to the first connected agent that
+    isn't revoked, and the next dispatch gives it to whichever agent is free first.
+    """
+    at = at or utcnow()
+    handoff_id = uuid.uuid4().hex
+    refs = context_refs or []
+    if agent_id is not None:
+        agent = await available_agent(store, agent_id, at)
+    else:
+        agent = await pick_agent(store, at)
+    if agent is not None:
+        created = await store.create_handoff(handoff_id, agent.id, task, reason, refs)
+        return await settle(store, created, at)
+    holder = next((a for a in await store.list_agents() if a.revoked_at is None), None)
+    if holder is None:
+        raise NoAgent("no agents are connected")
+    return await store.create_handoff(handoff_id, holder.id, task, reason, refs, status=WAITING)
+
+
+async def reassign(
+    store: Store, handoff_id: str, agent_id: str | None, reason: str, at: datetime | None = None
+) -> Handoff | None:
+    """Move an unfinished handoff to `agent_id` (must be available) or the next available
+    agent (other than its current one, unless it is waiting); None if the handoff is finished,
+    unknown, or changed meanwhile."""
+    at = at or utcnow()
+    handoff = await store.handoff(handoff_id)
+    if handoff is None or handoff.status not in UNFINISHED_HANDOFF:
+        return None
+    if agent_id is not None:
+        agent = await available_agent(store, agent_id, at)
+    else:
+        # A waiting handoff only keeps its last agent's id; that agent may be free again.
+        skip = frozenset() if handoff.status == WAITING else frozenset({handoff.agent_id})
+        agent = await pick_agent(store, at, exclude=skip)
+    changed = await store.assign_handoff(
+        handoff_id,
+        agent.id if agent else None,
+        reason,
+        expect_statuses=(handoff.status,),
+        expect_agent=handoff.agent_id,
+        expect_assignment=handoff.assignment,
+    )
+    return await settle(store, changed, at) if changed else None
+
+
+async def mark_limited(
+    store: Store,
+    agent_id: str,
+    until: datetime | None = None,
+    reason: str | None = None,
+    at: datetime | None = None,
+) -> list[Handoff] | None:
+    """Record that the agent hit its usage limit and move its unfinished handoffs on.
+
+    Returns the moved handoffs (each open for another agent, or waiting), None if the agent
+    is unknown.
+    """
+    at = at or utcnow()
+    limit_end = until or at + DEFAULT_LIMIT
+    if not await store.set_agent_limit(agent_id, limit_end.isoformat(), reason):
+        return None
+    why = f"{agent_id} hit its usage limit"
+    moved = []
+    for handoff in await store.active_handoffs(agent_id):
+        # A limit cleared (or replaced) meanwhile means this report is stale: keep the rest.
+        current = await store.agent(agent_id)
+        if current is None or current.limited_until != limit_end.isoformat():
+            break
+        agent = await pick_agent(store, at, exclude=frozenset({agent_id}))
+        changed = await store.assign_handoff(
+            handoff.id,
+            agent.id if agent else None,
+            why,
+            expect_statuses=ACTIVE_HANDOFF,
+            expect_agent=agent_id,
+            expect_assignment=handoff.assignment,
+        )
+        if changed is not None:
+            moved.append(await settle(store, changed, at))
+    return moved
+
+
+async def release_agent(store: Store, agent_id: str, at: datetime | None = None) -> list[Handoff]:
+    """Move a revoked agent's unfinished work on, so nothing waits for it forever."""
+    at = at or utcnow()
+    moved = []
+    for handoff in await store.active_handoffs(agent_id):
+        agent = await pick_agent(store, at, exclude=frozenset({agent_id}))
+        # Only the assignment scanned here: if it moved meanwhile, it stays where it went.
+        changed = await store.assign_handoff(
+            handoff.id,
+            agent.id if agent else None,
+            f"{agent_id} was revoked",
+            expect_statuses=ACTIVE_HANDOFF,
+            expect_agent=agent_id,
+            expect_assignment=handoff.assignment,
+        )
+        if changed is not None:
+            moved.append(await settle(store, changed, at))
+    return moved
+
+
+async def clear_limit(store: Store, agent_id: str, at: datetime | None = None) -> bool:
+    """The agent is usable again; waiting handoffs are dispatched. False if it is unknown."""
+    if not await store.set_agent_limit(agent_id, None, None):
+        return False
+    await dispatch_waiting(store, at)
+    return True
+
+
+async def dispatch_waiting(store: Store, at: datetime | None = None) -> list[Handoff]:
+    """Give each waiting handoff, oldest first, to the first available agent."""
+    at = at or utcnow()
+    assigned = []
+    while True:
+        batch = await store.list_handoffs([WAITING], DISPATCH_BATCH, oldest_first=True)
+        moved_any = False
+        for handoff in batch:
+            agent = await pick_agent(store, at)
+            if agent is None:
+                return assigned
+            changed = await store.assign_handoff(
+                handoff.id,
+                agent.id,
+                "an agent became available",
+                expect_statuses=(WAITING,),
+                expect_assignment=handoff.assignment,
+            )
+            if changed is not None:
+                moved_any = True
+                assigned.append(await settle(store, changed, at))
+        # A short batch was the last one; a batch that moved nothing would repeat forever.
+        if len(batch) < DISPATCH_BATCH or not moved_any:
+            return assigned

@@ -1,6 +1,7 @@
 """Calls to model providers, behind one interface so tests can swap it out."""
 
 import base64
+import logging
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from pydantic import SecretStr
 
 from orin.config import Settings
 from orin.registry import BYOK, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import httpx2  # the HTTP client the openai SDK is built on
@@ -117,6 +120,11 @@ class ModelGateway:
 
     def _build_byok(self, settings: Settings) -> ChatHost | None:
         if not (settings.byok_base_url and settings.byok_api_key and settings.byok_model):
+            return None
+        url = urlparse(settings.byok_base_url)
+        if url.scheme not in ("http", "https") or not url.hostname:
+            # A typo here must not stop Orin from starting: BYOK just stays unconfigured.
+            logger.warning("BYOK_BASE_URL is not an http(s) URL; BYOK stays off")
             return None
         # Labelled by the vendor's host (e.g. "ollama.com"), so answers say where they came from.
         label = urlparse(settings.byok_base_url).hostname or "your provider"

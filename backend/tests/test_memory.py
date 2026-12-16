@@ -66,6 +66,36 @@ async def test_profile_is_replaced_whole(client: AsyncClient):
     assert response.json()["profile"] == {"name": "Sam Rivera"}
 
 
+async def test_memory_pages_through_every_fact(client: AsyncClient):
+    for n in range(5):
+        await client.post("/api/memory/facts", json={"text": f"fact {n}"})
+
+    seen: list[str] = []
+    page = (await client.get("/api/memory", params={"limit": 2})).json()
+    seen += [f["text"] for f in page["facts"]]
+    while page["next"]:
+        params = {"limit": 2, "after": page["next"]}
+        page = (await client.get("/api/memory", params=params)).json()
+        seen += [f["text"] for f in page["facts"]]
+
+    assert sorted(seen) == [f"fact {n}" for n in range(5)]
+    assert len(seen) == 5
+    bad = await client.get("/api/memory", params={"after": "not-a-token"})
+    assert bad.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [{"contact:work": "email"}, {"# note": "x"}, {"bio": "line one\nline two"}],
+    ids=["colon-in-key", "comment-key", "multiline-value"],
+)
+async def test_profile_only_takes_what_its_text_form_can_hold(
+    client: AsyncClient, profile: dict[str, str]
+):
+    response = await client.put("/api/memory/profile", json={"profile": profile})
+    assert response.status_code == 422
+
+
 async def test_profile_size_is_limited(client: AsyncClient):
     too_many = {f"k{i}": "v" for i in range(101)}
 

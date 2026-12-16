@@ -6,7 +6,9 @@ needs Claude Code, Codex or Ollama installed.
 
 import json
 import os
+import plistlib
 import stat
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -23,7 +25,7 @@ from typer.testing import CliRunner
 from orin.cli import agents as agents_cli
 from orin.cli import commands as cli
 from orin.cli import config as config_file
-from orin.cli import connections, discovery
+from orin.cli import connections, discovery, service
 from orin.cli.runner import (
     Agent,
     Runner,
@@ -199,6 +201,110 @@ def test_scan_asks_before_connecting(bin_dir: Path, orin: Orin, vault: MemoryKey
     assert result.exit_code == 0, result.output
     assert orin.requests == []
     assert vault.saved == {}
+
+
+def test_first_run_pairs_once_and_asks_before_starting_the_service(
+    bin_dir: Path, orin: Orin, vault: MemoryKeyring, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    fake_command(bin_dir, "claude", "sys.exit(0)")
+    monkeypatch.delenv("ORIN_TOKEN")
+    monkeypatch.delenv("ORIN_URL")
+    board_key = "synthetic-board-key-for-cli-test"
+    url = "https://orin.test"
+    issued = []
+    started = []
+
+    def api(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/cli/token":
+            assert json.loads(request.content)["token"] == board_key
+            issued.append(request)
+            return httpx.Response(201, json={"token": OWNER})
+        if request.method == "GET":
+            if request.headers.get("authorization") != f"Bearer {OWNER}":
+                return httpx.Response(401)
+            return httpx.Response(200, json=[])
+        return orin(request)
+
+    monkeypatch.setattr(cli, "transport", httpx.MockTransport(api))
+    monkeypatch.setattr(service, "supported", lambda: True)
+    monkeypatch.setattr(service, "start", lambda url, workdir: started.append((url, workdir)))
+    args = ["setup", "--url", url, "--workdir", str(tmp_path)]
+    declined = runner.invoke(cli.app, args, input=f"{board_key}\ny\nn\n")
+    assert declined.exit_code == 0, declined.output
+    assert board_key not in declined.output
+    assert board_key not in config_file.config_path().read_text()
+    assert config_file.load().token == OWNER
+    assert vault.saved == {("orin-agent", "claude-code-ab12"): AGENT_TOKEN}
+    assert len(issued) == 1
+    assert started == []
+
+    approved = runner.invoke(cli.app, args, input="y\n")
+    assert approved.exit_code == 0, approved.output
+    assert len(issued) == len(orin.requests) == 1
+    assert started == [(url, tmp_path.resolve())]
+
+
+def test_setup_rejects_plain_http_to_remote_hosts(orin: Orin):
+    result = runner.invoke(cli.app, ["setup", "--url", "http://orin.test"])
+
+    assert result.exit_code == 1
+    assert "Use HTTPS" in result.stderr
+    assert orin.requests == []
+
+
+def test_login_service_is_idempotent_and_keeps_tokens_out_of_the_plist(
+    orin: Orin, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    url = "http://orin.test"
+    plist = tmp_path / "LaunchAgents" / "orin.plist"
+    connections.save({"codex": connections.Connection("codex", "c1", "Codex", url)})
+    monkeypatch.setenv("ORIN_TOKEN", OWNER)
+    monkeypatch.setenv("PATH", "/opt/homebrew/bin:relative:/usr/bin")
+    monkeypatch.setattr(service, "_plist_path", lambda: plist)
+    domain = "gui/501"
+    monkeypatch.setattr(service, "_domain", lambda: domain)
+    loaded = False
+    calls: list[tuple[str, ...]] = []
+
+    def launchctl(*args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal loaded
+        calls.append(args)
+        if args[0] == "bootstrap":
+            assert plist.exists()
+            loaded = True
+        elif args[0] == "bootout":
+            loaded = False
+        return subprocess.CompletedProcess(args, int(args[0] == "print" and not loaded), "", "")
+
+    monkeypatch.setattr(service, "_launchctl", launchctl)
+    args = ["agents", "service", "start", "--workdir", str(tmp_path)]
+    for _ in range(2):
+        result = runner.invoke(cli.app, args)
+        assert result.exit_code == 0, result.output
+    data = plistlib.loads(plist.read_bytes())
+    assert data["KeepAlive"] is True
+    assert data["ProgramArguments"][1:] == [
+        "-m",
+        "orin",
+        "agents",
+        "run",
+        "--server",
+        url,
+        "--workdir",
+        str(tmp_path.resolve()),
+    ]
+    assert data["EnvironmentVariables"] == {
+        "PATH": "/opt/homebrew/bin:/usr/bin",
+        "ORIN_CONFIG": str(config_file.config_path().absolute()),
+    }
+    assert [args[0] for args in calls].count("bootstrap") == 1
+    assert OWNER not in plist.read_text()
+    assert "Registered" in runner.invoke(cli.app, ["agents", "service", "status"]).stdout
+
+    stopped = runner.invoke(cli.app, ["agents", "service", "stop"])
+    assert stopped.exit_code == 0, stopped.output
+    assert not plist.exists()
+    assert calls[-1] == ("bootout", f"{domain}/{service.LABEL}")
 
 
 def test_without_a_keychain_the_agent_is_revoked_not_written_to_disk(bin_dir: Path, orin: Orin):

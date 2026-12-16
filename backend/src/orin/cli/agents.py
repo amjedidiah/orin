@@ -1,6 +1,7 @@
 """`orin agents`: find the agents on this machine, connect them to Orin and run their work."""
 
 import shutil
+import signal
 import socket
 import time
 from dataclasses import replace
@@ -11,14 +12,19 @@ import typer
 from rich.table import Table
 
 from orin.cli import config as config_file
-from orin.cli import connections, discovery
+from orin.cli import connections, discovery, service
 from orin.cli.client import OrinError
+from orin.cli.config import Config
 from orin.cli.runner import Agent, Hub, Runner, RunnerError
 
 agents_app = typer.Typer(
     help="Find Claude Code, Codex and local models on this machine and connect them to Orin.",
     no_args_is_help=True,
 )
+service_app = typer.Typer(
+    help="Manage the macOS login service for the runner.", no_args_is_help=True
+)
+agents_app.add_typer(service_app, name="service")
 
 # Tests swap these for stubs.
 transport = None
@@ -53,8 +59,12 @@ def scan(
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Connect without asking")] = False,
 ) -> None:
     """List the agents and local models on this machine and offer to connect each one."""
+    scan_agents(config_file.load(), role, workdir, yes)
+
+
+def scan_agents(config: Config, role: str | None, workdir: Path | None, yes: bool) -> None:
     ui = _ui()
-    config = config_file.load()
+    config = replace(config, url=config.url.rstrip("/") if config.url else None)
     found = discovery.find_agents()
     saved = connections.load()
     table = Table("Agent", "Where", "State")
@@ -153,11 +163,13 @@ def disconnect(
         ui.err.print(f"Orin moved {len(moved)} unfinished task(s) to other agents.")
 
 
-def _agents(only: str | None, workdir: Path | None) -> list[Agent]:
+def _agents(only: str | None, workdir: Path | None, server: str | None) -> list[Agent]:
     ui = _ui()
     saved = connections.load()
     if only is not None:
         saved = {k: v for k, v in saved.items() if k == only}
+    if server is not None:
+        saved = {k: v for k, v in saved.items() if v.url == server}
     if not saved:
         raise ui.fail("No agents to run. Run `orin agents scan` first.")
     agents = []
@@ -186,13 +198,29 @@ def run_agents(
     workdir: Annotated[
         Path | None, typer.Option(help="Folder to work in, over the one set at scan")
     ] = None,
+    server: Annotated[
+        str | None, typer.Option(help="Run agents connected to this Orin URL")
+    ] = None,
 ) -> None:
     """Pick up Orin's tasks for the connected agents and run them, until you stop it."""
+    try:
+        with service.runner_lock():
+            _run_agents(once, only, workdir, server)
+    except OrinError as error:
+        raise _ui().fail(str(error)) from error
+
+
+def _interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
+def _run_agents(once: bool, only: str | None, workdir: Path | None, server: str | None) -> None:
     ui = _ui()
-    agents = _agents(only, workdir)
+    agents = _agents(only, workdir, server)
     runner = Runner(log=lambda line: ui.err.print(line))
     names = ", ".join(f"{a.name} in {a.workdir}" for a in agents)
     ui.err.print(f"Running {names}. Ctrl-C stops.")
+    previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
         while True:
             for agent in agents:
@@ -206,5 +234,44 @@ def run_agents(
     except KeyboardInterrupt:
         ui.err.print("Stopped. Orin moves unfinished tasks on at their deadline.")
     finally:
+        signal.signal(signal.SIGTERM, previous)
         for agent in agents:
             agent.hub.close()
+
+
+@service_app.command("start")
+def start_service(
+    workdir: Annotated[
+        Path | None, typer.Option(help="Folder for all of this server's agents")
+    ] = None,
+) -> None:
+    """Start the runner in the background and at every macOS login."""
+    ui = _ui()
+    config = config_file.load()
+    if not config.url:
+        raise ui.fail("Run `orin setup` to connect to Orin first.")
+    try:
+        service.start(config.url.rstrip("/"), workdir)
+    except OrinError as error:
+        raise ui.fail(str(error)) from error
+    ui.err.print("The runner is registered to start at login.")
+
+
+@service_app.command("stop")
+def stop_service() -> None:
+    """Stop the runner and remove it from macOS login."""
+    try:
+        service.stop()
+    except OrinError as error:
+        raise _ui().fail(str(error)) from error
+    _ui().err.print("The runner's login service is disabled.")
+
+
+@service_app.command("status")
+def service_status() -> None:
+    """Show whether the background runner is registered."""
+    try:
+        status = service.status()
+    except OrinError as error:
+        raise _ui().fail(str(error)) from error
+    _ui().out.print(status, markup=False)

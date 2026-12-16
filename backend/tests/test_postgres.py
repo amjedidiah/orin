@@ -347,6 +347,14 @@ async def test_kv_claims_once(store: PostgresStore):
     assert await store.kv_get("k") is None
 
 
+async def test_kv_swaps_only_from_the_value_read(store: PostgresStore):
+    assert await store.kv_swap("k", None, "one")
+    assert not await store.kv_swap("k", None, "two")
+    assert not await store.kv_swap("k", "stale", "two")
+    assert await store.kv_swap("k", "one", "two")
+    assert await store.kv_get("k") == "two"
+
+
 async def test_roles_limits_timeouts_and_outcomes(store: PostgresStore):
     from datetime import UTC, datetime, timedelta
 

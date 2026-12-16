@@ -625,6 +625,11 @@ class Store(Protocol):
 
     async def kv_delete(self, key: str) -> None: ...
 
+    async def kv_swap(self, key: str, expected: str | None, value: str) -> bool:
+        """Set `key` to `value` only if it still holds `expected` (None: is still unset). True
+        if it was set, so a read-change-write can't overwrite a change made meanwhile."""
+        ...
+
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         """Count one hit against `key`; False once it passes `limit` within the window."""
         ...
@@ -1011,6 +1016,17 @@ class SQLiteStore:
         async with self._connect() as db:
             await db.execute("DELETE FROM kv WHERE key = ?", (key,))
             await db.commit()
+
+    async def kv_swap(self, key: str, expected: str | None, value: str) -> bool:
+        if expected is None:
+            return await self.kv_claim(key, value)
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE kv SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+                (value, now(), key, expected),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
 
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         current = time.time()
@@ -1931,6 +1947,19 @@ class PostgresStore:
     async def kv_delete(self, key: str) -> None:
         pool = await self._get_pool()
         await pool.execute("DELETE FROM kv WHERE key = $1", key)
+
+    async def kv_swap(self, key: str, expected: str | None, value: str) -> bool:
+        if expected is None:
+            return await self.kv_claim(key, value)
+        pool = await self._get_pool()
+        status = await pool.execute(
+            "UPDATE kv SET value = $1, updated_at = $2 WHERE key = $3 AND value = $4",
+            value,
+            now(),
+            key,
+            expected,
+        )
+        return status == "UPDATE 1"
 
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         current = time.time()

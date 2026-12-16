@@ -1,29 +1,34 @@
 """Scheduled jobs: cron schedules, running each slot once, pausing, handoffs and Telegram."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from conftest import FakeGateway
+from conftest import FakeGateway, route_json
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
 from orin import telegram
 from orin.chat import Orchestrator
 from orin.jobs import (
+    JOBS_KEY,
     RUNS_PER_CALL,
     Cron,
     CronError,
     Job,
+    add_job,
+    delete_job,
     last_run,
     load_jobs,
     new_job,
     run_due_jobs,
     save_jobs,
+    update_job,
 )
 from orin.main import app
-from orin.telegram import Telegram
+from orin.telegram import Telegram, handoff_key
 
 SECRET = "synthetic-cron-secret"
 CREATED = datetime(2026, 12, 1, tzinfo=UTC)
@@ -141,6 +146,56 @@ async def test_one_call_runs_only_so_many_jobs(orchestrator: Orchestrator):
     rest = await run_due_jobs(orchestrator, at("2026-12-16T09:06"))
 
     assert (len(first), len(rest)) == (RUNS_PER_CALL, 2)
+
+
+async def test_jobs_held_back_by_the_cap_go_first_next_time(orchestrator: Orchestrator):
+    jobs = [job(id=f"job-{n}") for n in range(RUNS_PER_CALL + 2)]
+    await save_jobs(orchestrator.store, jobs)
+
+    # A daily scheduler: one call a day, each day a new slot for every job.
+    first = await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
+    second = await run_due_jobs(orchestrator, at("2026-12-17T09:05"))
+
+    assert [r.job_id for r in first] == [f"job-{n}" for n in range(RUNS_PER_CALL)]
+    assert [r.job_id for r in second][:2] == ["job-5", "job-6"]
+
+
+async def test_job_changes_made_at_once_all_stick(orchestrator: Orchestrator):
+    store = orchestrator.store
+    await save_jobs(store, [job(id="a"), job(id="b"), job(id="c")])
+    real_swap = store.kv_swap
+    raced = False
+
+    async def swap_after_another_change(key: str, expected: str | None, value: str) -> bool:
+        nonlocal raced
+        if key == JOBS_KEY and not raced:
+            raced = True  # another request pauses "b" between this one's read and its write
+            await update_job(store, "b", paused=True)
+        return await real_swap(key, expected, value)
+
+    store.kv_swap = swap_after_another_change  # type: ignore[method-assign]
+    await update_job(store, "a", paused=True)
+    store.kv_swap = real_swap  # type: ignore[method-assign]
+
+    added = job(id="d")
+    await asyncio.gather(delete_job(store, "c"), add_job(store, added))
+
+    jobs = {j.id: j.paused for j in await load_jobs(store)}
+    assert jobs == {"a": True, "b": True, "d": False}
+
+
+async def test_a_telegram_job_routed_to_an_agent_reports_its_result(
+    orchestrator: Orchestrator, gateway: FakeGateway, sent: list[str]
+):
+    store = orchestrator.store
+    await store.create_agent("codex", "Codex", "hash-codex", ["read", "write"], [])
+    gateway.route_reply = route_json("agent:codex", [("agent:codex", "summarize them")])
+    await save_jobs(store, [job(telegram=True)])
+
+    await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
+
+    [handoff] = await store.list_handoffs(None, 10)
+    assert await store.kv_get(handoff_key(handoff.id)) == "42"
 
 
 async def test_a_job_for_an_agent_shows_its_handoff_on_the_board(orchestrator: Orchestrator):

@@ -8,6 +8,7 @@ twice, because each run first claims `job:<id>:run:<slot>` in the store.
 import json
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -159,22 +160,54 @@ async def save_jobs(store: Store, jobs: list[Job]) -> None:
     await store.kv_set(JOBS_KEY, json.dumps([asdict(job) for job in jobs]))
 
 
+class JobsBusy(RuntimeError):
+    """The job list kept changing underneath a change; try again."""
+
+
+SWAP_TRIES = 20
+
+
+async def change_jobs(store: Store, change: Callable[[list[Job]], list[Job] | None]) -> bool:
+    """Apply `change` to the job list atomically: if the list changed meanwhile, read it again
+    and redo the change, so two changes at once never undo each other. False if `change`
+    returned None (nothing to do)."""
+    for _ in range(SWAP_TRIES):
+        raw = await store.kv_get(JOBS_KEY)
+        jobs = [Job(**fields) for fields in json.loads(raw)] if raw else []
+        changed = change(jobs)
+        if changed is None:
+            return False
+        if await store.kv_swap(JOBS_KEY, raw, json.dumps([asdict(job) for job in changed])):
+            return True
+    raise JobsBusy("the job list kept changing; try again")
+
+
+async def add_job(store: Store, job: Job) -> bool:
+    """Add `job`; False if Orin already keeps `MAX_JOBS`."""
+    return await change_jobs(store, lambda jobs: None if len(jobs) >= MAX_JOBS else [*jobs, job])
+
+
 async def update_job(store: Store, job_id: str, **changes: Any) -> Job | None:
-    jobs = await load_jobs(store)
-    for index, job in enumerate(jobs):
-        if job.id == job_id:
-            jobs[index] = replace(job, **changes)
-            await save_jobs(store, jobs)
-            return jobs[index]
-    return None
+    updated: list[Job] = []
+
+    def change(jobs: list[Job]) -> list[Job] | None:
+        updated.clear()
+        for index, job in enumerate(jobs):
+            if job.id == job_id:
+                updated.append(replace(job, **changes))
+                return [*jobs[:index], updated[0], *jobs[index + 1 :]]
+        return None
+
+    return updated[0] if await change_jobs(store, change) else None
 
 
 async def delete_job(store: Store, job_id: str) -> bool:
-    jobs = await load_jobs(store)
-    kept = [job for job in jobs if job.id != job_id]
-    if len(kept) == len(jobs):
+    def change(jobs: list[Job]) -> list[Job] | None:
+        kept = [job for job in jobs if job.id != job_id]
+        return kept if len(kept) < len(jobs) else None
+
+    if not await change_jobs(store, change):
         return False
-    await save_jobs(store, kept)
     await store.kv_delete(last_run_key(job_id))
     return True
 
@@ -242,7 +275,15 @@ async def run_job(orchestrator: Orchestrator, job: Job, slot: datetime) -> Run:
                 # handoff_finished messages the owner once the agent finishes.
                 await store.kv_set(handoff_key(handoff.id), str(settings.telegram_owner_id))
     else:
-        reply = await gather_reply(orchestrator, job.prompt)
+        owner = settings.telegram_owner_id if job.telegram else None
+
+        async def tell_when_done(routed_id: str, _name: str) -> None:
+            # handoff_finished messages the owner once the agent finishes.
+            await store.kv_set(handoff_key(routed_id), str(owner))
+
+        reply = await gather_reply(
+            orchestrator, job.prompt, on_handoff=tell_when_done if owner is not None else None
+        )
         text = reply.joined or "(no answer)"
         if reply.images:
             text += f"\n\n({len(reply.images)} image(s) in Orin)"
@@ -266,18 +307,24 @@ async def run_job(orchestrator: Orchestrator, job: Job, slot: datetime) -> Run:
 
 
 async def run_due_jobs(orchestrator: Orchestrator, at: datetime | None = None) -> list[Run]:
-    """Run each unpaused job whose latest slot hasn't run, up to `RUNS_PER_CALL` per call."""
+    """Run each unpaused job whose latest slot hasn't run, up to `RUNS_PER_CALL` per call.
+
+    The jobs that ran longest ago (or never) go first, so a cap reached on one call doesn't
+    keep the same jobs out of every call."""
     at = at or datetime.now(UTC)
     store = orchestrator.store
-    runs: list[Run] = []
+    due: list[tuple[str, Job, datetime]] = []
     for job in await load_jobs(store):
-        if len(runs) >= RUNS_PER_CALL:
-            break
-        if job.paused:
-            continue
-        slot = job.due_slot(at)
+        slot = None if job.paused else job.due_slot(at)
         if slot is None:
             continue
+        previous = await last_run(store, job.id)
+        due.append((previous.ran_at if previous else "", job, slot))
+    due.sort(key=lambda item: item[0])  # stable: ties keep the order the jobs were added
+    runs: list[Run] = []
+    for _, job, slot in due:
+        if len(runs) >= RUNS_PER_CALL:
+            break
         if not await store.kv_claim(f"job:{job.id}:run:{slot.isoformat()}", at.isoformat()):
             continue
         runs.append(await run_job(orchestrator, job, slot))

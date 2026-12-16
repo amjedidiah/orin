@@ -103,6 +103,11 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     hits INTEGER NOT NULL,
     reset_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -212,6 +217,11 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     key TEXT PRIMARY KEY,
     hits INTEGER NOT NULL,
     reset_at DOUBLE PRECISION NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
@@ -586,6 +596,19 @@ class Store(Protocol):
 
     async def load_image(self, name: str) -> bytes | None: ...
 
+    async def kv_get(self, key: str) -> str | None:
+        """A small setting or marker (a chat's voice choice, a delivered reminder, ...)."""
+        ...
+
+    async def kv_set(self, key: str, value: str) -> None: ...
+
+    async def kv_claim(self, key: str, value: str) -> bool:
+        """Set `key` only if it is unset; True for the one caller that set it. Makes work run
+        once even when a webhook or cron call arrives twice."""
+        ...
+
+    async def kv_delete(self, key: str) -> None: ...
+
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         """Count one hit against `key`; False once it passes `limit` within the window."""
         ...
@@ -923,6 +946,35 @@ class SQLiteStore:
                 await db.execute_fetchall("SELECT data FROM images WHERE name = ?", (name,))
             )
         return bytes(rows[0][0]) if rows else None
+
+    async def kv_get(self, key: str) -> str | None:
+        rows = await self._fetch("SELECT value FROM kv WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else None
+
+    async def kv_set(self, key: str, value: str) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value,"
+                " updated_at = excluded.updated_at",
+                (key, value, now()),
+            )
+            await db.commit()
+
+    async def kv_claim(self, key: str, value: str) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO NOTHING",
+                (key, value, now()),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
+    async def kv_delete(self, key: str) -> None:
+        async with self._connect() as db:
+            await db.execute("DELETE FROM kv WHERE key = ?", (key,))
+            await db.commit()
 
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         current = time.time()
@@ -1821,6 +1873,36 @@ class PostgresStore:
         pool = await self._get_pool()
         data = await pool.fetchval("SELECT data FROM images WHERE name = $1", name)
         return bytes(data) if data is not None else None
+
+    async def kv_get(self, key: str) -> str | None:
+        pool = await self._get_pool()
+        return await pool.fetchval("SELECT value FROM kv WHERE key = $1", key)
+
+    async def kv_set(self, key: str, value: str) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES ($1, $2, $3)"
+            " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value,"
+            " updated_at = EXCLUDED.updated_at",
+            key,
+            value,
+            now(),
+        )
+
+    async def kv_claim(self, key: str, value: str) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES ($1, $2, $3)"
+            " ON CONFLICT (key) DO NOTHING",
+            key,
+            value,
+            now(),
+        )
+        return status == "INSERT 0 1"
+
+    async def kv_delete(self, key: str) -> None:
+        pool = await self._get_pool()
+        await pool.execute("DELETE FROM kv WHERE key = $1", key)
 
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         current = time.time()

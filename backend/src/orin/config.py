@@ -43,6 +43,20 @@ class Settings(BaseSettings):
     embeddings_api_key: SecretStr | None = None
     embeddings_model: str | None = None
 
+    # Voice notes and the web app's microphone: Muse Voice Transcribe on the Meta Model API.
+    transcribe_model: str = "muse-voice-transcribe-1.0"
+    # Spoken replies (optional): any OpenAI-compatible /audio/speech API.
+    speech_base_url: str | None = None
+    speech_api_key: SecretStr | None = None
+    speech_model: str | None = None
+    speech_voice: str = "alloy"
+
+    # Telegram: the bot's token, the secret Telegram sends back on every webhook call, and
+    # the one Telegram user (you) the bot answers.
+    telegram_bot_token: SecretStr | None = None
+    telegram_webhook_secret: SecretStr | None = None
+    telegram_owner_id: int | None = None
+
     # "spark": best fit → Muse Spark → Muse Spark Open. "free": best fit → Muse Spark Open.
     orin_route_fallback: Literal["spark", "free"] = "spark"
 

@@ -382,3 +382,13 @@ async def test_facts_saved_before_categories_get_tagged_on_upgrade(store: Postgr
 
     assert health is not None and (health.category, health.withheld) == ("health", True)
     assert plain is not None and plain.category is None
+
+
+async def test_kv_claims_once(store: PostgresStore):
+    assert await store.kv_get("k") is None
+    assert await store.kv_claim("k", "first")
+    assert not await store.kv_claim("k", "second")
+    await store.kv_set("k", "third")
+    assert await store.kv_get("k") == "third"
+    await store.kv_delete("k")
+    assert await store.kv_get("k") is None

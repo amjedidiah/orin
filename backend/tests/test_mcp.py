@@ -649,8 +649,25 @@ async def test_edited_facts_read_back_with_the_new_text(hub: Hub, store: Store):
     await store.add_note("owner", "standup is at 9")
     fact = (await store.live_facts(10))[0]
 
-    await store.update_fact(fact.id, "standup is at 10")
+    await store.update_fact(fact.id, "standup is at 10", "owner")
 
     found = await hub.call(cursor_agent, "search_memory", query="standup")
     assert "standup is at 10" in json.dumps(found)
     assert "standup is at 9" not in json.dumps(found)
+
+
+async def test_an_agent_that_read_a_fact_gets_its_correction(hub: Hub, store: Store):
+    cursor_agent = await hub.agent("cursor")
+    old = await store.add_note("owner", "standup is at 9")
+    first = await hub.call(cursor_agent, "whats_new")
+    assert [i["note"] for i in first["items"]] == ["standup is at 9"]
+    fact = (await store.live_facts(10))[0]
+
+    await store.update_fact(fact.id, "standup is at 10", "owner")
+
+    new = await hub.call(cursor_agent, "whats_new", ack=first["cursor"])
+    [item] = new["items"]
+    assert item["note"] == "standup is at 10"
+    assert item["replaces"] == [old]
+    reread = await hub.call(cursor_agent, "whats_new", since=0)
+    assert [i["note"] for i in reread["items"]] == ["standup is at 10"]

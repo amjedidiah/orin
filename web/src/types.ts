@@ -123,3 +123,36 @@ export type Memory = {
   profile: Record<string, string>
   facts: Fact[]
 }
+
+/** The last time a scheduled job ran. */
+export type JobRun = {
+  slot: string
+  ran_at: string
+  ok: boolean
+  summary: string
+  conversation_id: string | null
+  handoff_id: string | null
+  sent_to_telegram: boolean
+}
+
+/** GET /api/jobs: a prompt Orin runs on a cron schedule, or hands to an agent. */
+export type Job = {
+  id: string
+  name: string
+  schedule: string
+  prompt: string
+  timezone: string
+  agent_id: string | null
+  telegram: boolean
+  paused: boolean
+  created_at: string
+  last_run: JobRun | null
+}
+
+export type NewJob = {
+  name: string
+  schedule: string
+  prompt: string
+  timezone?: string
+  telegram: boolean
+}

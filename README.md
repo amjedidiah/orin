@@ -35,6 +35,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Memory and conversations encrypted at rest                            | 3     | Planned |
 | Telegram bot with voice notes, files and `/run` handoffs             | 4     | Done    |
 | Agent roles, with time, step and cost limits on each handoff          | 4     | Done    |
+| Scheduled jobs, with results in history or on Telegram                | 4     | Done    |
 
 ## Run it locally
 
@@ -127,6 +128,16 @@ orin vault remove ~/notes/old    # a folder, a file, or a vault path such as not
 ```
 
 Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores. Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
+
+## Schedule jobs
+
+A job is a prompt Orin runs on a schedule, such as "every weekday at 9, summarize my open pull requests". Add, pause, run and delete jobs from **Jobs** on the board, or with the owner API at `/api/jobs`. Schedules use cron's five fields and are read in the job's time zone. Each run's answer is saved in your history, and a job can also send it to Telegram or hand the prompt to one of your agents instead.
+
+A scheduler runs due jobs by calling `/api/cron/jobs` with `Authorization: Bearer $CRON_SECRET`. Each schedule slot runs once, however often the route is called. On Vercel, set `CRON_SECRET` and `vercel.json` calls the route once a day, the most Vercel's Hobby plan allows. On a Pro plan, or anywhere else, call it more often for jobs that run more than once a day:
+
+```sh
+curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://your-orin.example/api/cron/jobs
+```
 
 ## Talk to Orin on Telegram
 

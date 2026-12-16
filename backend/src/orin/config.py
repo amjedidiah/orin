@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     telegram_webhook_secret: SecretStr | None = None
     telegram_owner_id: int | None = None
 
+    # Scheduled jobs: the secret a scheduler sends to the cron route (Vercel Cron sends its
+    # CRON_SECRET as a bearer token), and the time zone new jobs' schedules are read in.
+    cron_secret: SecretStr | None = None
+    orin_timezone: str = "UTC"
+
     # "spark": best fit → Muse Spark → Muse Spark Open. "free": best fit → Muse Spark Open.
     orin_route_fallback: Literal["spark", "free"] = "spark"
 

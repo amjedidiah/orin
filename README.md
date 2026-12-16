@@ -60,6 +60,19 @@ uv run python scripts/agent.py revoke cursor-1a2b
 
 A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
 
+## Use Orin from scripts and apps
+
+The browser signs in once with `ORIN_OWNER_TOKEN` and keeps a session cookie. A script, CLI or phone shortcut uses an owner access token instead, sent as `Authorization: Bearer <token>`. It opens the same routes as the browser session:
+
+```sh
+# backend/
+uv run python scripts/owner_token.py add "laptop cli"   # prints the token once
+uv run python scripts/owner_token.py list               # with when each was last used
+uv run python scripts/owner_token.py revoke owner-1a2b3c4d
+```
+
+Only a hash of each token is stored. `ORIN_OWNER_TOKEN` itself and agent tokens are refused as bearer tokens on `/api`.
+
 ## Deploy
 
 `vercel.json` deploys the web app and the FastAPI API as two Vercel services, with `/api/*` and `/mcp` sent to the API. A hosted instance stays locked until `ORIN_OWNER_TOKEN` is set, unless `ORIN_PUBLIC_DEMO=true` opens a rate-limited demo on purpose.

@@ -15,5 +15,8 @@ uv run python scripts/agent.py add "Muse Code" --write   # connect an agent to /
 uv run python scripts/agent.py list                     # see connected agents
 uv run python scripts/agent.py strengths cursor-1a2b --strength "repo edits"   # what the router sends it
 uv run python scripts/agent.py revoke cursor-1a2b       # cut one off (ids come from list)
+uv run python scripts/owner_token.py add "laptop cli"   # owner token for scripts and apps (shown once)
+uv run python scripts/owner_token.py list               # see owner tokens and when each was last used
+uv run python scripts/owner_token.py revoke owner-1a2b3c4d   # cut one off
 uv run python scripts/eval_router.py     # live router accuracy on evals/router_cases.json
 ```

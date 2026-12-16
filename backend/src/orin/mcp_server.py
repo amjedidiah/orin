@@ -262,7 +262,8 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         ] = None,
     ) -> dict[str, Any]:
         """Everything since you last looked, oldest first, plus tasks Orin handed to you.
-        Pass `ack` with the last `cursor` you got to move on to the next page."""
+        Pass `ack` with the last `cursor` you got to move on to the next page. A note with
+        `replaces` is a correction: drop the notes at those cursors and use this one."""
         db, agent_id = await caller()
         agent = await db.agent(agent_id)
         assert agent is not None

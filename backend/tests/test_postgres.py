@@ -298,15 +298,15 @@ async def test_facts_and_profile_can_be_edited_and_forgotten(store: PostgresStor
     fact = await store.fact_by_cursor(cursor)
     assert fact is not None and fact.kind == "note"
 
-    changed = await store.update_fact(fact.id, "standup is at 10")
+    changed = await store.update_fact(fact.id, "standup is at 10", "owner")
     assert changed is not None and changed.text == "standup is at 10"
     [found] = await store.search_memory("standup", 10)
-    assert found.body == {"note": "standup is at 10"}
+    assert found.body == {"note": "standup is at 10", "replaces": [cursor]}
     assert [f.text for f in await store.facts("task", 10)] == ["ship the CLI"]
 
     assert await store.delete_fact(fact.id) is True
     assert await store.delete_fact(fact.id) is False
-    assert await store.update_fact(fact.id, "again") is None
+    assert await store.update_fact(fact.id, "again", "owner") is None
     assert await store.search_memory("standup", 10) == []
     assert [f.text for f in await store.live_facts(10)] == ["ship the CLI"]
 

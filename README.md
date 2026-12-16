@@ -271,15 +271,33 @@ Every model Orin calls and every connected agent is a third party, so:
   therapy and the like) is tagged and kept from every model, agent and embeddings provider. In
   the memory editor you can share one anyway, mark another as health, or untag it.
 - **Memory and conversations are sealed at rest** when `ORIN_ENCRYPTION_KEY` is set: facts, your
-  profile, synced notes, conversations and the history feed are stored encrypted, so a copy of the
-  database reads as noise. Search still works, because Orin opens the text to match it. Without a
-  key everything is stored as plain text and `/api/health` says `"encryption": "off"`. After you
-  set a key for the first time, run `uv run python scripts/rotate_key.py` from `backend/` to seal
-  what's already stored. To change the key, set the new one as `ORIN_ENCRYPTION_KEY`, put the old
-  one in `ORIN_OLD_ENCRYPTION_KEYS`, run the same script, then remove the old key. The script moves
-  a connected Google Calendar's stored access to the new key too. Old keys only read: with no
-  `ORIN_ENCRYPTION_KEY`, nothing new is sealed and the health check says encryption is off. Keep
-  the key safe: without it Orin can't read what it sealed.
+  profile, synced notes, conversations, the history feed, handoffs (their task, reason, plan and
+  result summary, and progress notes), scheduled-job prompts with their latest replies, and
+  reminders are stored encrypted, so a copy of the database reads as noise. Each row records which
+  of its columns are sealed, so text stored before a key was set still reads as it is. Search still
+  works, because Orin opens the text to match it. Without a key everything is stored as plain text
+  and `/api/health` says `"encryption": "off"`.
+- **Turning it on, or changing the key.** After you set a key for the first time, stop all Orin
+  processes that can write to the database (the server, the Telegram bot, scheduled jobs, local
+  runners) and run `uv run python scripts/rotate_key.py` from `backend/`. To rotate, stop those
+  writers, put the new key in `ORIN_ENCRYPTION_KEY` and the old one in `ORIN_OLD_ENCRYPTION_KEYS`,
+  then run the same script. After it succeeds, remove the old key and restart Orin with the new
+  key. A process left running keeps the key it started with, so it could write with the old key
+  or undo a Google Calendar connect or disconnect made meanwhile. The script also rotates the
+  stored Google Calendar token. Old keys only read: with no `ORIN_ENCRYPTION_KEY`, nothing new is
+  sealed and the health check says encryption is off. Keep the key safe: without it Orin can't read
+  what it sealed.
+- **What the script clears, and what it can't.** Sealing rewrites each row, but databases keep the
+  old version of a row for a while. So the script then rewrites the database's storage: SQLite
+  runs `VACUUM` with `secure_delete` on and empties its write-ahead log, and PostgreSQL runs
+  `VACUUM FULL` on each sealed table, which writes it to new files and drops the old ones, then
+  asks for a `CHECKPOINT` (it needs a superuser or the `pg_checkpoint` role; without it the old
+  write-ahead log files are recycled later on their own). Copies made before you ran it still hold
+  the plain text: database backups and dumps, replicas, archived PostgreSQL write-ahead logs used
+  for point-in-time recovery, and SQLite `-journal` or `-wal` files copied elsewhere. Delete or
+  replace those once the sealed database has a fresh backup. Freed disk blocks are also only
+  marked free by the file system, so on a disk that may be read by others, use full-disk
+  encryption as well.
 
 ## Use Orin from scripts and apps
 

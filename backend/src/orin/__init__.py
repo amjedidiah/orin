@@ -2,6 +2,6 @@
 
 
 def main() -> None:
-    import uvicorn
+    from orin.cli import app
 
-    uvicorn.run("orin.main:app", host="127.0.0.1", port=8000, reload=True)
+    app()

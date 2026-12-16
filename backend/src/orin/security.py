@@ -31,7 +31,10 @@ SECURITY_HEADERS = {
 
 
 def uses_https(request: Request, settings: Settings) -> bool:
-    return settings.vercel or request.url.scheme == "https"
+    # Behind a proxy that ends TLS (Tailscale serve in front of a self-hosted Orin), the
+    # request arrives as plain HTTP, so an https public URL says the browser used HTTPS.
+    public = settings.orin_public_url or ""
+    return settings.vercel or request.url.scheme == "https" or public.startswith("https://")
 
 
 def session_cookie_name(secure: bool) -> str:

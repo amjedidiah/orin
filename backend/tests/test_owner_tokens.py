@@ -99,13 +99,14 @@ async def test_revoked_token_stops_at_once(client: AsyncClient, orchestrator: Or
     assert (await client.get("/api/history", headers=headers)).status_code == 401
 
 
-async def test_a_bad_token_does_not_fall_back_to_the_cookie(client: AsyncClient):
+@pytest.mark.parametrize(
+    "header", [f"Bearer {OWNER_TOKEN_PREFIX}nope", "Bearer ", "Bearer", "Basic abc", ""]
+)
+async def test_bad_credentials_do_not_fall_back_to_the_cookie(client: AsyncClient, header: str):
     assert (await client.post("/api/session", json={"token": OWNER_SECRET})).status_code == 204
     assert (await client.get("/api/history")).status_code == 200
 
-    response = await client.get(
-        "/api/history", headers={"Authorization": f"Bearer {OWNER_TOKEN_PREFIX}nope"}
-    )
+    response = await client.get("/api/history", headers={"Authorization": header})
 
     assert response.status_code == 401
 

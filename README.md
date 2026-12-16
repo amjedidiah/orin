@@ -33,6 +33,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Search memory by meaning, and sync notes from allowed folders         | 3     | Done    |
 | Secrets redacted and health facts withheld from models and agents     | 3     | Done    |
 | Memory and conversations encrypted at rest                            | 3     | Planned |
+| Telegram bot with voice notes, files and `/run` handoffs             | 4     | Done    |
 
 ## Run it locally
 
@@ -101,6 +102,34 @@ orin vault remove ~/notes/old    # a folder, a file, or a vault path such as not
 ```
 
 Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores. Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
+
+## Talk to Orin on Telegram
+
+Orin answers you on Telegram through the same chat flow as the web app: text, voice notes (transcribed with Muse Voice Transcribe), photos, text files and locations. It answers only your own private chat and ignores everyone else.
+
+1. Message [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token it gives you.
+2. Find your numeric Telegram user ID, for example by messaging [@userinfobot](https://t.me/userinfobot).
+3. Set these in Vercel (or `.env`), then redeploy:
+   - `TELEGRAM_BOT_TOKEN`: the token from BotFather
+   - `TELEGRAM_OWNER_ID`: your numeric user ID
+   - `TELEGRAM_WEBHOOK_SECRET`: a random string, for example from `openssl rand -hex 32`
+   - `MODEL_API_KEY` is already set if Orin answers you; voice notes use it too
+4. Point Telegram at Orin once (the URL is your deployment's):
+
+```sh
+curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
+  -d url=https://your-orin.vercel.app/api/telegram \
+  -d secret_token=$TELEGRAM_WEBHOOK_SECRET \
+  -d 'allowed_updates=["message"]'
+```
+
+In the chat:
+
+- `/run <task>` hands a task to one of your agents; Orin messages you once when it's done or cancelled. So does any answer Orin hands to an agent.
+- `/voice on` adds spoken replies as voice notes. They need `SPEECH_BASE_URL` and `SPEECH_MODEL` for any OpenAI-compatible `/audio/speech` API (plus `SPEECH_API_KEY` if it needs one); they're off until you turn them on.
+- Photos are saved in Orin, and the caption is answered, since the models don't read images yet. Text files up to 20 MB are passed in as data.
+
+The web app can use the same transcription: `POST /api/transcribe` with a recording as the body returns `{"text": ...}`.
 
 ## What stays private
 

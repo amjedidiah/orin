@@ -328,7 +328,7 @@ class FeedItem:
     kind: str
     source: str
     created_at: str
-    body: dict[str, str]
+    body: dict[str, Any]
 
 
 # Handoffs an agent still has to finish.
@@ -407,7 +407,11 @@ def _fact(row: Any) -> Fact:
 def _feed_item(row: Any) -> FeedItem:
     """A row of `events` left-joined to `conversations` (prompt, response may be NULL)."""
     if row["type"] == "note":
-        body = {"note": json.loads(row["payload"])["text"]}
+        payload = json.loads(row["payload"])
+        body: dict[str, Any] = {"note": payload["text"]}
+        if payload.get("replaces"):
+            # A correction: the notes at these cursors are gone and this text replaces them.
+            body["replaces"] = payload["replaces"]
     else:
         body = {"prompt": row["prompt"] or "", "response": row["response"] or ""}
     return FeedItem(row["cursor"], row["type"], row["source"], row["created_at"], body)
@@ -562,8 +566,10 @@ class Store(Protocol):
         """The live fact derived from the note at `cursor`."""
         ...
 
-    async def update_fact(self, fact_id: str, text: str) -> Fact | None:
-        """New text for a live fact and the notes it came from, so agents read the new text."""
+    async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
+        """New text for a live fact. Its old notes give way to one new note at a new cursor
+        (saying which cursors it replaces), so agents that already read the old text see the
+        correction in their feed."""
         ...
 
     async def delete_fact(self, fact_id: str) -> bool:
@@ -968,19 +974,20 @@ class SQLiteStore:
         )
         return [int(c) for c in json.loads(rows[0][0])] if rows else None
 
-    async def update_fact(self, fact_id: str, text: str) -> Fact | None:
+    async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             cursors = await self._fact_cursors(db, fact_id)
             if cursors is None:
                 await db.rollback()
                 return None
-            await db.execute(
-                "UPDATE facts SET text = ?, updated_at = ? WHERE id = ?", (text, now(), fact_id)
-            )
             await db.executemany(
-                "UPDATE events SET payload = ? WHERE cursor = ? AND type = 'note'",
-                [(json.dumps({"text": text}), cursor) for cursor in cursors],
+                "DELETE FROM events WHERE cursor = ? AND type = 'note'", [(c,) for c in cursors]
+            )
+            note = await self._insert_event(db, "note", source, {"text": text, "replaces": cursors})
+            await db.execute(
+                "UPDATE facts SET text = ?, source_event_cursors = ?, updated_at = ? WHERE id = ?",
+                (text, json.dumps([note]), now(), fact_id),
             )
             await db.commit()
         return await self.fact(fact_id)
@@ -1603,22 +1610,25 @@ class PostgresStore:
         )
         return [int(c) for c in json.loads(raw)] if raw is not None else None
 
-    async def update_fact(self, fact_id: str, text: str) -> Fact | None:
+    async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             cursors = await self._fact_cursors(connection, fact_id)
             if cursors is None:
                 return None
+            await connection.execute(
+                "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = 'note'", cursors
+            )
+            note = await self._insert_event(
+                connection, "note", source, {"text": text, "replaces": cursors}
+            )
             row = await connection.fetchrow(
-                "UPDATE facts SET text = $1, updated_at = $2 WHERE id = $3 RETURNING *",
+                "UPDATE facts SET text = $1, source_event_cursors = $2, updated_at = $3"
+                " WHERE id = $4 RETURNING *",
                 text,
+                json.dumps([note]),
                 now(),
                 fact_id,
-            )
-            await connection.execute(
-                "UPDATE events SET payload = $1 WHERE cursor = ANY($2::bigint[]) AND type = 'note'",
-                json.dumps({"text": text}),
-                cursors,
             )
         return _fact(row)
 

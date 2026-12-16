@@ -568,7 +568,7 @@ async def add_fact(body: FactRequest, orchestrator: OrchestratorDep) -> FactOut:
 
 @owner_only.patch("/memory/facts/{fact_id}")
 async def change_fact(fact_id: str, body: FactChange, orchestrator: OrchestratorDep) -> FactOut:
-    changed = await orchestrator.store.update_fact(fact_id, body.text)
+    changed = await orchestrator.store.update_fact(fact_id, body.text, OWNER_SOURCE)
     if changed is None:
         raise HTTPException(status_code=404, detail="no such fact")
     return fact_out(changed)

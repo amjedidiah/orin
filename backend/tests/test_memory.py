@@ -30,7 +30,7 @@ async def test_add_list_edit_and_forget_a_fact(client: AsyncClient, orchestrator
     changed = await client.patch(f"/api/memory/facts/{fact['id']}", json={"text": "aisle seats"})
     assert changed.json()["text"] == "aisle seats"
     [found] = await orchestrator.store.search_memory("aisle", 10)
-    assert found.body == {"note": "aisle seats"}
+    assert found.body["note"] == "aisle seats"
 
     assert (await client.delete(f"/api/memory/facts/{fact['id']}")).status_code == 204
     assert (await client.get("/api/memory")).json()["facts"] == []

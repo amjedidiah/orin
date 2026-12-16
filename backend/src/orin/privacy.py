@@ -1,6 +1,7 @@
 """What never leaves Orin: secrets are redacted from everything sent to a model or handed to an
 agent, and health facts stay home unless the owner shares them one by one."""
 
+import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -54,7 +55,13 @@ SECRET_RULES = (
     Rule("token", re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{16,})"), group=1),
     # "password: x" and "password=x" are always a secret; "the password is x" only when x
     # looks like one, so "the secret is out" stays as written.
-    Rule("password", re.compile(_LABEL + r"\s*[:=]\s*[\"']?([^\s\"']{4,})"), group=1),
+    # A quote may close the label ("password": "x"), and quotes may be escaped with a
+    # backslash, as in text that was already written out as JSON.
+    Rule(
+        "password",
+        re.compile(_LABEL + r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?([^\s\"'\\]{4,})"),
+        group=1,
+    ),
     Rule(
         "password",
         re.compile(_LABEL + r"\s+is\s+[\"']?([^\s\"']{4,})"),
@@ -100,6 +107,18 @@ class Redactor:
 
     def text(self, text: str) -> str:
         return self.redact(text)[0]
+
+    def json(self, text: str) -> tuple[str, int]:
+        """Redact a JSON document string by string, so escaping can't hide a secret; text that
+        isn't JSON is redacted as it is."""
+        if not text:
+            return text, 0
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return self.redact(text)
+        clean, count = self.scrub(data)
+        return json.dumps(clean, ensure_ascii=False), count
 
     def scrub(self, value: Any) -> tuple[Any, int]:
         """Redact every string inside JSON-like data (keys included), returning the copy and

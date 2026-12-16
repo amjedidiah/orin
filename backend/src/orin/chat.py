@@ -95,8 +95,8 @@ class Orchestrator:
         # The conversation is still saved as typed; only what goes out is redacted.
         redactor = self.settings.redactor
         outgoing, redactions = redactor.redact(message)
-        context, found_in_context = redactor.redact(context)
-        memory, found_in_memory = redactor.redact(memory)
+        context, found_in_context = redactor.json(context)
+        memory, found_in_memory = redactor.json(memory)
         redactions += found_in_context + found_in_memory
         background = "\n\n".join(
             part for part in (context_block(context), memory_block(memory)) if part

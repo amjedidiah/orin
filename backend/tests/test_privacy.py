@@ -125,6 +125,31 @@ async def test_secrets_never_reach_a_model_but_the_owner_keeps_the_text(
     assert saved.route["redactions"] >= 1
 
 
+async def test_a_quoted_password_in_history_or_memory_never_reaches_a_model(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    await orchestrator.store.add_note("owner", 'the wifi password: "hunter2-9"')
+
+    await collect(orchestrator, 'my vpn password: "swordfish-42"')
+    await collect(orchestrator, "what was the wifi password again?")
+
+    sent = [*gateway.route_prompts, *(prompt for _, _, prompt in gateway.text_calls)]
+    assert sent
+    assert not any("hunter2-9" in text or "swordfish-42" in text for text in sent)
+
+
+def test_json_is_redacted_string_by_string():
+    redactor = Redactor()
+    document = json.dumps({"text": 'password: "hunter2-9"', "note": "fine"})
+
+    clean, count = redactor.json(document)
+
+    assert count == 1
+    assert "hunter2-9" not in clean
+    assert json.loads(clean)["note"] == "fine"
+    assert redactor.text(document) != document  # escaped quotes are caught on their own too
+
+
 async def test_custom_patterns_never_reach_a_model(
     orchestrator: Orchestrator, gateway: FakeGateway
 ):

@@ -32,7 +32,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Command line client with a local model fallback                       | 3     | Done    |
 | Search memory by meaning, and sync notes from allowed folders         | 3     | Done    |
 | Secrets redacted and health facts withheld from models and agents     | 3     | Done    |
-| Memory and conversations encrypted at rest                            | 3     | Planned |
+| Memory and conversations encrypted at rest                            | 3     | Done    |
 | Telegram bot with voice notes, files and `/run` handoffs             | 4     | Done    |
 | Agent roles, with time, step and cost limits on each handoff          | 4     | Done    |
 | Scheduled jobs, with results in history or on Telegram                | 4     | Done    |
@@ -279,6 +279,14 @@ Every model Orin calls and every connected agent is a third party, so:
 - **Health facts stay home.** A remembered fact that reads as health (a diagnosis, medication,
   therapy and the like) is tagged and kept from every model, agent and embeddings provider. In
   the memory editor you can share one anyway, mark another as health, or untag it.
+- **Memory and conversations are sealed at rest** when `ORIN_ENCRYPTION_KEY` is set: facts, your
+  profile, synced notes, conversations and the history feed are stored encrypted, so a copy of the
+  database reads as noise. Search still works, because Orin opens the text to match it. Without a
+  key everything is stored as plain text and `/api/health` says `"encryption": "off"`. After you
+  set a key for the first time, run `uv run python scripts/rotate_key.py` from `backend/` to seal
+  what's already stored. To change the key, set the new one as `ORIN_ENCRYPTION_KEY`, put the old
+  one in `ORIN_OLD_ENCRYPTION_KEYS`, run the same script, then remove the old key. Keep the key
+  safe: without it Orin can't read what it sealed.
 
 ## Use Orin from scripts and apps
 

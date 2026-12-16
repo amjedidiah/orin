@@ -145,6 +145,24 @@ class OrinClient:
             raise OrinError(f"No fact with id {fact_id}. `orin memory list` shows the ids.")
         self._check(response)
 
+    def reminders(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/reminders")
+
+    def add_reminder(self, text: str, at: str) -> dict[str, Any]:
+        return self._request("POST", "/api/reminders", json={"text": text, "at": at})
+
+    def snooze_reminder(self, reminder_id: str, until: str) -> dict[str, Any]:
+        return self._request("PATCH", f"/api/reminders/{reminder_id}", json={"until": until})
+
+    def delete_reminder(self, reminder_id: str) -> None:
+        try:
+            response = self.http.delete(f"/api/reminders/{reminder_id}")
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        if response.status_code == 404:
+            raise OrinError(f"No reminder with id {reminder_id}. `orin reminders` shows the ids.")
+        self._check(response)
+
     def replace_profile(self, profile: dict[str, str]) -> dict[str, Any]:
         return self._request("PUT", "/api/memory/profile", json={"profile": profile})
 

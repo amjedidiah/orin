@@ -2,7 +2,7 @@ import { Bot, ChevronRight, CircleAlert, Plug, Repeat2, ShieldAlert } from 'luci
 import { Fragment, useId, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
-import { AGENT_PREFIX, ROLE_PREFIX, UNFINISHED, activeStepIndex } from '../board'
+import { AGENT_PREFIX, ROLE_PREFIX, TOOL_NAMES, UNFINISHED, activeStepIndex } from '../board'
 import type { HandoffView, Target, Turn } from '../types'
 
 // Models often separate lines with single newlines; keep them as line breaks.
@@ -25,7 +25,7 @@ function nameOf(names: Map<string, Target>, id: string) {
   if (id.startsWith(AGENT_PREFIX)) return id.slice(AGENT_PREFIX.length)
   // A role goes to whichever of its agents is free; the handoff names the one that took it.
   if (id.startsWith(ROLE_PREFIX)) return `a ${id.slice(ROLE_PREFIX.length)} agent`
-  return id
+  return TOOL_NAMES[id] ?? id
 }
 
 function handoffLine(handoff: HandoffView, name: string): string {

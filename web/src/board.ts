@@ -2,6 +2,11 @@ import type { ChatEvent, HandoffDetail, HandoffStatus, StepView, StoredConversat
 
 export const AGENT_PREFIX = 'agent:'
 export const ROLE_PREFIX = 'role:'
+/** Orin's own tools: it runs them itself and answers at once. */
+export const TOOL_NAMES: Record<string, string> = {
+  'tool:reminders': 'Reminders',
+  'tool:calendar': 'Google Calendar',
+}
 export const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting', 'awaiting_approval']
 
 function emptyStep(target: string): StepView {

@@ -23,6 +23,7 @@ GUARDED = [
     ("GET", "/api/targets"),
     ("GET", "/api/agents"),
     ("GET", "/api/handoffs"),
+    ("GET", "/api/jobs"),
 ]
 
 

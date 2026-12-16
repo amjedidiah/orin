@@ -76,8 +76,17 @@ export async function cancelHandoff(id: string): Promise<HandoffDetail> {
   return response.json()
 }
 
+type MemoryPage = Memory & { next: string | null }
+
+/** The profile and every fact: the API sends facts a page at a time. */
 export async function fetchMemory(): Promise<Memory> {
-  return (await request('/memory')).json()
+  let page: MemoryPage = await (await request('/memory')).json()
+  const facts = [...page.facts]
+  while (page.next) {
+    page = await (await request(`/memory?after=${encodeURIComponent(page.next)}`)).json()
+    facts.push(...page.facts)
+  }
+  return { profile: page.profile, facts }
 }
 
 export async function addFact(text: string, kind: FactKind): Promise<Fact> {

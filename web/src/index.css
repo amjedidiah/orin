@@ -554,6 +554,39 @@ details[open] > summary .summary-chevron {
   text-underline-offset: 0.2em;
 }
 
+.answer-text table {
+  width: 100%;
+  margin: 0 0 0.85em;
+  border-collapse: collapse;
+  font-size: 0.94em;
+  font-variant-numeric: tabular-nums;
+}
+
+.answer-text th,
+.answer-text td {
+  padding: 0.4em 0.65em;
+  border: 1px solid var(--slip-rule);
+  text-align: left;
+  vertical-align: top;
+}
+
+.answer-text th {
+  background: var(--slip-rule);
+  font-weight: 600;
+}
+
+.answer-text tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--slip-rule) 40%, transparent);
+}
+
+.answer-text li.task-list-item {
+  list-style: none;
+}
+
+.answer-text li.task-list-item input {
+  margin: 0 0.45em 0 -1.3rem;
+}
+
 .chain-other,
 .chain-arrow {
   color: var(--slip-dim);

@@ -47,6 +47,43 @@ it("still shows the image Orin generated", () => {
   expect(screen.getByRole('img')).toHaveAttribute('src', imageUrl)
 })
 
+it('renders a Markdown table in a reply as a real table', () => {
+  const text = [
+    'Here is the comparison:',
+    '',
+    '| Model | Cost | Speed |',
+    '| :---- | ---: | :---: |',
+    '| Muse Spark | Paid | Fast |',
+    '| Spark Open | Free | Slower |',
+  ].join('\n')
+
+  render(<CallSlip turn={turnWith({ text })} names={new Map()} />)
+
+  const table = screen.getByRole('table')
+  expect(table).not.toHaveTextContent('|')
+  expect(screen.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+    'Model',
+    'Cost',
+    'Speed',
+  ])
+  expect(screen.getAllByRole('row')).toHaveLength(3)
+  expect(screen.getByRole('cell', { name: 'Free' })).toHaveStyle({ textAlign: 'right' })
+})
+
+it('renders a table in a handed-off result', () => {
+  const handoff: HandoffView = {
+    id: 'h2',
+    agentId: 'codex',
+    name: 'Codex',
+    status: 'done',
+    result: '| File | Status |\n| --- | --- |\n| api.ts | changed |',
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} />)
+
+  expect(screen.getByRole('cell', { name: 'api.ts' })).toBeInTheDocument()
+})
+
 const HANDOFF: HandoffView = {
   id: 'h1',
   agentId: 'codex',

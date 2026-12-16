@@ -2,13 +2,15 @@ import { Bot, ChevronRight, CircleAlert, Plug, Repeat2 } from 'lucide-react'
 import { Fragment, useId } from 'react'
 import Markdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
+import remarkGfm from 'remark-gfm'
 import { AGENT_PREFIX, activeStepIndex } from '../board'
 import { exchangeMarkdown, replyMarkdown } from '../copy'
 import { CopyButton } from './CopyButton'
 import type { HandoffView, Target, Turn } from '../types'
 
-// Models often separate lines with single newlines; keep them as line breaks.
-const REMARK_PLUGINS = [remarkBreaks]
+// GitHub-flavoured Markdown gives replies tables, strikethrough and task lists. Models often
+// separate lines with single newlines; keep them as line breaks.
+const REMARK_PLUGINS = [remarkGfm, remarkBreaks]
 // A model's image link would load by itself and could carry data out in its URL. Orin's own
 // generated images arrive as `step.imageUrl`, never through Markdown.
 const BLOCKED_MARKDOWN = ['img']

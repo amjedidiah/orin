@@ -21,6 +21,12 @@ def allowed_roots(config: Config) -> list[Path]:
     return [Path(p).expanduser().resolve() for p in config.vault_allow]
 
 
+def clashing_root(folder: Path, roots: list[Path]) -> Path | None:
+    """Another allowed folder with the same name. Vault paths start with the folder's name,
+    so two such folders would overwrite and delete each other's files."""
+    return next((r for r in roots if r != folder and r.name == folder.name), None)
+
+
 def root_for(path: Path, roots: list[Path]) -> Path | None:
     """The allowed folder that holds `path`, if any."""
     for root in roots:
@@ -85,6 +91,11 @@ def allow(
     from orin.cli.commands import err
 
     config = config_file.read_file(config_file.config_path())
+    clash = clashing_root(folder, allowed_roots(config))
+    if clash is not None:
+        err.print(f"[red]{clash} is already allowed with the name {folder.name}.[/red]")
+        err.print("Rename one folder, or sync a parent folder that holds both.")
+        raise typer.Exit(1)
     if str(folder) not in config.vault_allow:
         config = replace(config, vault_allow=(*config.vault_allow, str(folder)))
         config_file.save(config)
@@ -99,9 +110,12 @@ def sync(
     from orin.cli.commands import client_for, err, fail
 
     config = config_file.load()
-    root = root_for(target, allowed_roots(config))
+    roots = allowed_roots(config)
+    root = root_for(target, roots)
     if root is None:
         raise fail(f"{target} isn't in an allowed folder. Add one with `orin vault allow`.")
+    if (clash := clashing_root(root, roots)) is not None:
+        raise fail(f"{root} and {clash} share the name {root.name}; remove one from [vault] allow.")
     local = collect(target, root, config.vault_deny)
     prefix = vault_path(root, target)
     with client_for(config) as client:

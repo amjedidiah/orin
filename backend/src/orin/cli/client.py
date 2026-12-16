@@ -15,6 +15,9 @@ class OrinError(Exception):
     """Something the person can fix; the message says what."""
 
 
+REMOVE_BATCH = 1000
+
+
 class Unreachable(OrinError):
     """The server didn't answer at all, so a local model may stand in."""
 
@@ -124,7 +127,11 @@ class OrinClient:
         self._check(response)
 
     def remove_vault_files(self, paths: list[str]) -> int:
-        return self._request("POST", "/api/vault/remove", json={"paths": paths})["removed"]
+        removed = 0
+        for start in range(0, len(paths), REMOVE_BATCH):  # the API takes 1,000 at a time
+            batch = paths[start : start + REMOVE_BATCH]
+            removed += self._request("POST", "/api/vault/remove", json={"paths": batch})["removed"]
+        return removed
 
     def remember(self, text: str, kind: str) -> dict[str, Any]:
         return self._request("POST", "/api/memory/facts", json={"text": text, "kind": kind})

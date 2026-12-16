@@ -34,6 +34,8 @@ class Rule:
     check: Callable[[str], bool] | None = None
 
 
+# A value already replaced by a marker isn't a password ("token is [redacted: token]").
+_NOT_MARKED = r"(?!\[redacted)"
 # Not after a letter or digit, so env-style names like DB_PASSWORD or GITHUB_TOKEN count too.
 _LABEL = (
     r"(?i)(?<![A-Za-z0-9])"
@@ -66,12 +68,14 @@ SECRET_RULES = (
     # backslash, as in text that was already written out as JSON.
     Rule(
         "password",
-        re.compile(_LABEL + r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?([^\s\"'\\]{4,})"),
+        re.compile(
+            _LABEL + r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?" + _NOT_MARKED + r"([^\s\"'\\]{4,})"
+        ),
         group=1,
     ),
     Rule(
         "password",
-        re.compile(_LABEL + r"\s+is\s+[\"']?([^\s\"']{4,})"),
+        re.compile(_LABEL + r"\s+is\s+[\"']?" + _NOT_MARKED + r"([^\s\"']{4,})"),
         group=1,
         check=lambda found: len(found) >= 12 or bool(re.search(r"[\d\W_]", found)),
     ),

@@ -3,7 +3,7 @@ import { Fragment, useId } from 'react'
 import Markdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import { AGENT_PREFIX, activeStepIndex } from '../board'
-import { exchangeMarkdown, replyMarkdown } from '../copy'
+import { exchangeMarkdown, replyMarkdown, tidyMarkdown } from '../copy'
 import { CopyButton } from './CopyButton'
 import type { HandoffView, Target, Turn } from '../types'
 
@@ -191,7 +191,7 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
               )}
               {last && turn.status === 'done' && step.text && (
                 <div className="copy-row">
-                  <CopyButton text={step.text.trim()} label="Copy reply as Markdown" short="Copy" />
+                  <CopyButton text={tidyMarkdown(step.text)} label="Copy reply as Markdown" short="Copy" />
                 </div>
               )}
               {step.handoff && (

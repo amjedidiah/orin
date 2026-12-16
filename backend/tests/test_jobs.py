@@ -83,11 +83,19 @@ def test_both_day_fields_match_either_one():
         "* * * 13 *",
         "*/0 * * * *",
         "a * * * *",
+        "1-2-3 * * * *",
+        "-5 * * * *",
+        "5- * * * *",
     ],
 )
 def test_bad_schedules_are_refused(schedule: str):
     with pytest.raises(CronError):
         Cron.parse(schedule)
+
+
+def test_a_long_run_of_digits_is_refused_quickly():
+    with pytest.raises(CronError):
+        Cron.parse("9" * 50_000 + " * * * *")
 
 
 def test_a_schedule_reads_in_the_jobs_time_zone():

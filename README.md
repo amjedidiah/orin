@@ -34,6 +34,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Secrets redacted and health facts withheld from models and agents     | 3     | Done    |
 | Memory and conversations encrypted at rest                            | 3     | Planned |
 | Telegram bot with voice notes, files and `/run` handoffs             | 4     | Done    |
+| Agent roles, with time, step and cost limits on each handoff          | 4     | Done    |
 
 ## Run it locally
 
@@ -74,6 +75,21 @@ uv run python scripts/agent.py revoke YOUR_AGENT_ID
 To connect, configure a Streamable HTTP MCP server in your client. Use `http://127.0.0.1:8000/mcp` locally or append `/mcp` to your deployed HTTPS URL. Configure the `Authorization: Bearer <token>` header with the token printed by `add`. Keep the token in your client's private configuration.
 
 A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
+
+### Give agents roles
+
+A role says what kind of work an agent takes, which agent goes first, and the limits that work runs under. An agent with a role never takes another role's work. An agent without one is a generalist that covers any role when that role's agents are busy.
+
+```sh
+# backend/
+uv run python scripts/agent.py define-role coding --description "Changes code" \
+  --preferred codex-1a2b --setup "high reasoning effort" --action "edit the repo" \
+  --timeout 60 --max-steps 20 --max-cost 5
+uv run python scripts/agent.py set-role codex-1a2b coding
+uv run python scripts/agent.py roles
+```
+
+The router sees each role as one option and Orin gives the work to the preferred agent when it's free, then to the role's other agents, then to a generalist. Each handoff carries its role's setup, allowed actions and limits. A handoff that runs past its timeout moves to the next agent once, and the second time Orin takes it back as timed out. One that goes past its step or cost limit is taken back as over budget. Every handoff ends with a summary, the files changed, the commands run and any limitations, and that report joins your prompt history.
 
 ## Use Orin from the terminal
 

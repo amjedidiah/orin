@@ -18,7 +18,14 @@ export type Route = {
   routed_by: 'router' | 'default'
 }
 
-export type HandoffStatus = 'open' | 'picked_up' | 'done' | 'cancelled' | 'waiting'
+export type HandoffStatus =
+  | 'open'
+  | 'picked_up'
+  | 'done'
+  | 'cancelled'
+  | 'waiting'
+  | 'timed_out'
+  | 'over_budget'
 
 /** A step Orin handed to one of the owner's agents; its answer arrives later. */
 export type HandoffView = {

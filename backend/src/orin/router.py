@@ -14,13 +14,15 @@ from orin.registry import MODELS, MUSE_IMAGE, MUSE_SPARK
 logger = logging.getLogger(__name__)
 
 AGENT_PREFIX = "agent:"
+ROLE_PREFIX = "role:"
 
 INSTRUCTIONS = """You are Orin's router. Pick the best-fit model or agent for the user's request.
 
 Models:
 {models}
 
-Agents (they work on the user's own machine, with their own tools):
+Agents and agent roles (they work on the user's own machine, with their own tools; a role \
+goes to whichever of its agents is free):
 {agents}
 
 Rules:
@@ -59,9 +61,42 @@ class AgentOption:
     def target(self) -> str:
         return f"{AGENT_PREFIX}{self.id}"
 
+    def line(self) -> str:
+        # Names and strengths are written by the owner (scripts/agent.py), not by agents.
+        return f"- {self.target} ({self.name}): " + (
+            ", ".join(self.strengths) or "general agent work"
+        )
+
+
+@dataclass(frozen=True)
+class RoleOption:
+    """A role with at least one agent free to take its work; Orin picks which agent."""
+
+    name: str
+    description: str
+    agents: tuple[str, ...]
+
+    @property
+    def target(self) -> str:
+        return f"{ROLE_PREFIX}{self.name}"
+
+    def line(self) -> str:
+        # Set by the owner (scripts/agent.py), not by agents.
+        about = self.description or f"{self.name} work"
+        return f"- {self.target} ({', '.join(self.agents)}): {about}"
+
 
 def agent_id_of(target: str) -> str | None:
     return target.removeprefix(AGENT_PREFIX) if target.startswith(AGENT_PREFIX) else None
+
+
+def role_of(target: str) -> str | None:
+    return target.removeprefix(ROLE_PREFIX) if target.startswith(ROLE_PREFIX) else None
+
+
+def delegated(target: str) -> bool:
+    """Whether the step goes to an agent (directly or through a role) rather than a model."""
+    return agent_id_of(target) is not None or role_of(target) is not None
 
 
 class Step(BaseModel):
@@ -114,13 +149,8 @@ def describe(target_ids: Sequence[str]) -> str:
     return "\n".join(lines) or "(none available)"
 
 
-def describe_agents(agents: Sequence[AgentOption]) -> str:
-    # Names and strengths are written by the owner (scripts/agent.py), not by agents.
-    lines = [
-        f"- {a.target} ({a.name}): " + (", ".join(a.strengths) or "general agent work")
-        for a in agents
-    ]
-    return "\n".join(lines) or "(none connected)"
+def describe_agents(agents: Sequence[AgentOption | RoleOption]) -> str:
+    return "\n".join(a.line() for a in agents) or "(none connected)"
 
 
 def default_route(message: str, reason: str) -> RouteDecision:
@@ -138,7 +168,7 @@ def is_valid(decision: RouteDecision, target_ids: Sequence[str]) -> bool:
         return False
     if any(step.target not in target_ids for step in decision.steps):
         return False
-    if agent_id_of(decision.target) or any(agent_id_of(step.target) for step in decision.steps):
+    if delegated(decision.target) or any(delegated(step.target) for step in decision.steps):
         # An agent's answer comes later, so nothing can follow or precede it in this turn.
         return len(decision.steps) == 1 and decision.steps[0].target == decision.target
     # The image model can't write its own prompt, so it never runs first or alone.
@@ -150,7 +180,7 @@ async def route(
     message: str,
     context: str,
     target_ids: Sequence[str],
-    agents: Sequence[AgentOption] = (),
+    agents: Sequence[AgentOption | RoleOption] = (),
 ) -> RouteDecision:
     if not target_ids and not agents:
         return default_route(message, "No model is available, so Orin tried Muse Spark.")

@@ -247,6 +247,29 @@ async def test_an_agent_step_becomes_a_handoff(orchestrator: Orchestrator, gatew
     assert gateway.text_calls == []
 
 
+async def test_agents_with_a_role_are_offered_through_their_role(
+    orchestrator: Orchestrator, gateway: FakeGateway
+):
+    from orin.roles import Role, save_roles
+
+    await add_agent(orchestrator, "codex")
+    await add_agent(orchestrator, "grok")
+    await orchestrator.store.set_agent_role("codex", "coding")
+    await save_roles(orchestrator.store, {"coding": Role("coding", "Changes code")})
+    gateway.route_reply = route_json("role:coding", [("role:coding", "Fix the test")], "repo")
+
+    events = await collect(orchestrator, "fix the failing test in vestry")
+
+    [(instructions, schema)] = gateway.route_requests
+    targets = schema["properties"]["target"]["enum"]
+    assert "role:coding" in targets and "agent:grok" in targets
+    assert "agent:codex" not in targets
+    assert "- role:coding (Codex): Changes code" in instructions
+    [event] = of_type(events, "handoff")
+    handoff = await orchestrator.store.handoff(event["handoff_id"])
+    assert handoff is not None and (handoff.agent_id, handoff.role) == ("codex", "coding")
+
+
 async def test_an_agent_that_became_unavailable_after_routing_falls_back_to_spark(
     orchestrator: Orchestrator, gateway: FakeGateway
 ):

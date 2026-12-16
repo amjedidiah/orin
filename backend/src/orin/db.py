@@ -777,9 +777,14 @@ class Store(Protocol):
     async def handoff(self, handoff_id: str) -> Handoff | None: ...
 
     async def list_handoffs(
-        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+        self,
+        statuses: Sequence[str] | None,
+        limit: int,
+        oldest_first: bool = False,
+        offset: int = 0,
     ) -> list[Handoff]:
-        """Newest first (or oldest first), optionally only those in `statuses`."""
+        """Newest first (or oldest first), optionally only those in `statuses`, skipping the
+        first `offset`."""
         ...
 
     async def assign_handoff(
@@ -791,12 +796,14 @@ class Store(Protocol):
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
         timed_out: bool = False,
+        adopt: tuple[str, dict[str, Any]] | None = None,
     ) -> Handoff | None:
         """Give the handoff to `agent_id` (open again, with a fresh deadline), or with None
         leave it waiting for any agent. Logs a `handoff_assigned` event. None, changing nothing,
         unless the handoff is still in one of `expect_statuses` and, if given, still with
         `expect_agent` in `expect_assignment` (so a decision made on a stale read never
-        applies). `timed_out` counts the move as one caused by a timeout."""
+        applies). `timed_out` counts the move as one caused by a timeout. `adopt` gives a
+        handoff with no role the new agent's role and limits."""
         ...
 
     async def take_back_handoff(
@@ -1382,7 +1389,11 @@ class SQLiteStore:
         return _handoff(rows[0]) if rows else None
 
     async def list_handoffs(
-        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+        self,
+        statuses: Sequence[str] | None,
+        limit: int,
+        oldest_first: bool = False,
+        offset: int = 0,
     ) -> list[Handoff]:
         where, params = "", ()
         if statuses is not None:
@@ -1390,7 +1401,8 @@ class SQLiteStore:
             params = tuple(statuses)
         order = "created_at, id" if oldest_first else "created_at DESC, id"
         rows = await self._fetch(
-            f"SELECT * FROM handoffs {where} ORDER BY {order} LIMIT ?", (*params, limit)
+            f"SELECT * FROM handoffs {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         )
         return [_handoff(row) for row in rows]
 
@@ -1454,12 +1466,20 @@ class SQLiteStore:
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
         timed_out: bool = False,
+        adopt: tuple[str, dict[str, Any]] | None = None,
     ) -> Handoff | None:
         counted = ", timeouts = timeouts + 1" if timed_out else ""
 
         def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
             if agent_id is None:
                 return f"status = ?, picked_up_at = NULL, deadline = NULL{counted}", (WAITING,)
+            if adopt is not None and before.role is None:
+                role, limits = adopt
+                return (
+                    f"agent_id = ?, status = 'open', picked_up_at = NULL, deadline = ?,"
+                    f" role = ?, limits = ?, assignment = assignment + 1{counted}",
+                    (agent_id, deadline_for(limits), role, json.dumps(limits)),
+                )
             return (
                 f"agent_id = ?, status = 'open', picked_up_at = NULL, deadline = ?,"
                 f" assignment = assignment + 1{counted}",
@@ -2339,15 +2359,20 @@ class PostgresStore:
         return _handoff(row) if row else None
 
     async def list_handoffs(
-        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+        self,
+        statuses: Sequence[str] | None,
+        limit: int,
+        oldest_first: bool = False,
+        offset: int = 0,
     ) -> list[Handoff]:
         pool = await self._get_pool()
         order = "created_at, id" if oldest_first else "created_at DESC, id"
         rows = await pool.fetch(
             "SELECT * FROM handoffs WHERE ($1::text[] IS NULL OR status = ANY($1::text[]))"
-            f" ORDER BY {order} LIMIT $2",
+            f" ORDER BY {order} LIMIT $2 OFFSET $3",
             list(statuses) if statuses is not None else None,
             limit,
+            offset,
         )
         return [_handoff(row) for row in rows]
 
@@ -2401,12 +2426,20 @@ class PostgresStore:
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
         timed_out: bool = False,
+        adopt: tuple[str, dict[str, Any]] | None = None,
     ) -> Handoff | None:
         counted = ", timeouts = timeouts + 1" if timed_out else ""
 
         def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
             if agent_id is None:
                 return f"status = $1, picked_up_at = NULL, deadline = NULL{counted}", (WAITING,)
+            if adopt is not None and before.role is None:
+                role, limits = adopt
+                return (
+                    f"agent_id = $1, status = 'open', picked_up_at = NULL, deadline = $2,"
+                    f" role = $3, limits = $4, assignment = assignment + 1{counted}",
+                    (agent_id, deadline_for(limits), role, json.dumps(limits)),
+                )
             return (
                 f"agent_id = $1, status = 'open', picked_up_at = NULL, deadline = $2,"
                 f" assignment = assignment + 1{counted}",

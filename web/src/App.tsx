@@ -26,6 +26,7 @@ import { CallSlip } from './components/CallSlip'
 import { Composer } from './components/Composer'
 import { Cord } from './components/Cord'
 import { JackField } from './components/JackField'
+import { JobsPanel } from './components/JobsPanel'
 import { MemoryPanel } from './components/MemoryPanel'
 import { Offline } from './components/Offline'
 import { OperatorKey } from './components/OperatorKey'
@@ -67,6 +68,7 @@ function App() {
   const [sessionRequired, setSessionRequired] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
   const memoryButtonRef = useRef<HTMLButtonElement>(null)
+  const [jobsOpen, setJobsOpen] = useState(false)
   const line = useRef<Line>(LIVE_LINE)
 
   const boardRef = useRef<HTMLDivElement>(null)
@@ -242,6 +244,11 @@ function App() {
     setMemoryOpen(false)
     setLock('locked')
   }, [])
+  const closeJobs = useCallback(() => setJobsOpen(false), [])
+  const jobsLocked = useCallback(() => {
+    setJobsOpen(false)
+    setLock('locked')
+  }, [])
 
   async function lockBoard() {
     try {
@@ -348,6 +355,7 @@ function App() {
         lockDisabled={busy}
         onMemory={replay ? undefined : () => setMemoryOpen(true)}
         memoryRef={memoryButtonRef}
+        onJobs={replay ? undefined : () => setJobsOpen(true)}
       />
 
       <main className="exchange">
@@ -399,6 +407,7 @@ function App() {
       {memoryOpen && (
         <MemoryPanel onClose={closeMemory} onLocked={memoryLocked} returnFocus={memoryButtonRef} />
       )}
+      {jobsOpen && <JobsPanel onClose={closeJobs} onLocked={jobsLocked} />}
       <Cord boardRef={boardRef} logRef={logRef} socket={socket} plug={plug} patchKey={patchKey} />
       <output className="visually-hidden" aria-live="polite">
         {announcement}

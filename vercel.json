@@ -31,6 +31,7 @@
       "entrypoint": "app:app"
     }
   },
+  "crons": [{ "path": "/api/cron/jobs", "schedule": "0 6 * * *" }],
   "rewrites": [
     { "source": "/api/(.*)", "destination": { "service": "api" } },
     { "source": "/mcp", "destination": { "service": "api" } },

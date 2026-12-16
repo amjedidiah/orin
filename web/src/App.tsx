@@ -4,6 +4,7 @@ import {
   RateLimited,
   Unauthorized,
   cancelHandoff,
+  decideHandoff,
   createSession,
   endSession,
   fetchHandoff,
@@ -190,6 +191,20 @@ function App() {
       }
       // Usually the agent finished or another change won; the next poll shows which.
       setAnnouncement("Couldn't cancel: the agent may already have finished it.")
+    }
+  }
+
+  async function decide(id: string, approve: boolean, note: string) {
+    try {
+      const detail = await decideHandoff(id, approve, note)
+      setTurns((all) => applyHandoff(all, detail))
+      setAnnouncement(approve ? 'Plan approved.' : 'Plan rejected.')
+    } catch (error) {
+      if (error instanceof Unauthorized) {
+        setLock('locked')
+        return
+      }
+      setAnnouncement("Couldn't decide: the plan may have changed. The next check shows it.")
     }
   }
 
@@ -389,6 +404,9 @@ function App() {
               names={names}
               registerPlug={index === turns.length - 1 ? setPlug : undefined}
               onCancelHandoff={replay ? undefined : (id) => void cancel(id)}
+              onDecideHandoff={
+                replay ? undefined : (id, approve, note) => void decide(id, approve, note)
+              }
             />
           ))}
         </div>

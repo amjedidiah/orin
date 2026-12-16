@@ -8,6 +8,9 @@ Each handoff keeps the role it was routed for, and only agents that fit that rol
 `orin.roles`): the role's preferred agent first, then its other agents, then generalists, each
 group in the order they were connected. A handoff past its deadline is moved on once, then
 taken back as timed out; one past its step or cost limit is taken back as over budget.
+
+A role that needs approval holds each handoff once its agent sends a plan, until the owner
+approves or rejects it; either way the handoff goes back to the agent with the decision.
 """
 
 import uuid
@@ -17,6 +20,7 @@ from typing import Any
 
 from orin.db import (
     ACTIVE_HANDOFF,
+    AWAITING_APPROVAL,
     OVER_BUDGET,
     TIMED_OUT,
     UNFINISHED_HANDOFF,
@@ -26,6 +30,7 @@ from orin.db import (
     Handoff,
     Store,
 )
+from orin.guardrails import breaches
 from orin.roles import Role, fits, limits_for, load_roles, over_budget, rank
 
 # How long an agent stays limited when the report gives no reset time.
@@ -370,3 +375,52 @@ async def record_progress(
         return cursor, None
     taken = await store.take_back_handoff(handoff_id, OVER_BUDGET, why, handoff.assignment)
     return cursor, taken
+
+
+def needs_approval(handoff: Handoff) -> bool:
+    """Whether the agent still has to get a plan approved before it may finish."""
+    if not handoff.limits.get("needs_approval"):
+        return False
+    return (handoff.approval or {}).get("state") != "approved"
+
+
+async def request_approval(
+    store: Store,
+    agent_id: str,
+    handoff_id: str,
+    assignment: int,
+    summary: str,
+    files: list[str],
+    commands: list[str],
+) -> Handoff | None:
+    """Hold the agent's handoff until the owner decides on its plan. The plan is checked against
+    the role's allowlists first, so the owner sees what it would breach. None if the handoff
+    isn't the agent's active one."""
+    handoff = await store.handoff(handoff_id)
+    if handoff is None:
+        return None
+    approval = {
+        "state": "pending",
+        "summary": summary,
+        "files": files,
+        "commands": commands,
+        "breaches": breaches(handoff.limits, commands, files),
+        "requested_at": utcnow().isoformat(),
+    }
+    return await store.hold_for_approval(agent_id, handoff_id, assignment, approval)
+
+
+async def decide_approval(
+    store: Store, handoff_id: str, approve: bool, note: str | None = None
+) -> Handoff | None:
+    """The owner's yes or no to a held handoff's plan; None if it isn't waiting on one."""
+    handoff = await store.handoff(handoff_id)
+    if handoff is None or handoff.status != AWAITING_APPROVAL or handoff.approval is None:
+        return None
+    approval = {
+        **handoff.approval,
+        "state": "approved" if approve else "rejected",
+        "note": note,
+        "decided_at": utcnow().isoformat(),
+    }
+    return await store.decide_approval(handoff_id, approval, handoff.assignment)

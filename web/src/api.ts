@@ -79,6 +79,20 @@ export async function cancelHandoff(id: string): Promise<HandoffDetail> {
   return response.json()
 }
 
+/** The owner's yes or no to the plan an agent is waiting on. */
+export async function decideHandoff(
+  id: string,
+  approve: boolean,
+  note?: string,
+): Promise<HandoffDetail> {
+  const response = await request(`/handoffs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ action: approve ? 'approve' : 'reject', note: note || undefined }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
 type MemoryPage = Memory & { next: string | null }
 
 /** The profile and every fact: the API sends facts a page at a time. */

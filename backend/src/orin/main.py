@@ -34,6 +34,7 @@ from orin.handoffs import (
     hand_off,
     mark_limited,
     reassign,
+    release_agent,
     utcnow,
 )
 from orin.jobs import (
@@ -50,7 +51,14 @@ from orin.jobs import (
     run_job,
     update_job,
 )
-from orin.mcp_server import build_mcp_server, mcp_http_app
+from orin.mcp_server import (
+    READ_SCOPE,
+    WRITE_SCOPE,
+    build_mcp_server,
+    hash_token,
+    mcp_http_app,
+    new_token,
+)
 from orin.owner_tokens import bearer, owner_token_for
 from orin.registry import MODELS
 from orin.reminders import (
@@ -64,6 +72,7 @@ from orin.reminders import (
     snooze_reminder,
     when,
 )
+from orin.roles import ROLE_NAME, load_roles
 from orin.router import AGENT_PREFIX
 from orin.security import (
     MIN_OWNER_TOKEN_LENGTH,
@@ -459,6 +468,58 @@ async def agent_or_404(store: Store, agent_id: str) -> Agent:
 @owner_only.get("/agents")
 async def agents(orchestrator: OrchestratorDep) -> list[AgentOut]:
     return [agent_out(agent) for agent in await orchestrator.store.list_agents()]
+
+
+AgentName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+Strength = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class NewAgent(BaseModel):
+    name: AgentName
+    write: bool = True
+    strengths: Annotated[list[Strength], Field(max_length=20)] = []
+    role: Annotated[str, StringConstraints(pattern=ROLE_NAME.pattern)] | None = None
+
+
+class CreatedAgent(BaseModel):
+    agent: AgentOut
+    # Shown once: only its hash is stored. Keep it in the agent's config or the OS keychain.
+    token: str
+
+
+@owner_only.post("/agents", status_code=201)
+async def create_agent(body: NewAgent, orchestrator: OrchestratorDep) -> CreatedAgent:
+    """Connect an agent: what `scripts/agent.py add` does, for `orin agents scan`."""
+    store = orchestrator.store
+    if body.role is not None and body.role not in await load_roles(store):
+        raise HTTPException(status_code=422, detail=f"no role {body.role}; define it first")
+    token = new_token()
+    scopes = [READ_SCOPE, WRITE_SCOPE] if body.write else [READ_SCOPE]
+    slug = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-") or "agent"
+    agent = await store.create_agent(
+        f"{slug[:32]}-{secrets.token_hex(2)}", body.name, hash_token(token), scopes, body.strengths
+    )
+    if body.role is not None:
+        await store.set_agent_role(agent.id, body.role)
+    return CreatedAgent(agent=agent_out(await agent_or_404(store, agent.id)), token=token)
+
+
+class RevokedAgent(BaseModel):
+    agent: AgentOut
+    moved: list[HandoffOut]
+
+
+@owner_only.delete("/agents/{agent_id}")
+async def revoke_agent(agent_id: str, orchestrator: OrchestratorDep) -> RevokedAgent:
+    """Revoke an agent's token; its unfinished handoffs move to another agent."""
+    store = orchestrator.store
+    await agent_or_404(store, agent_id)
+    await store.revoke_agent(agent_id)
+    moved = await release_agent(store, agent_id)  # also on a retry: whatever is left moves
+    return RevokedAgent(
+        agent=agent_out(await agent_or_404(store, agent_id)),
+        moved=[handoff_out(h) for h in moved],
+    )
 
 
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]

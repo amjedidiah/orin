@@ -355,24 +355,32 @@ class Runner:
             if handoff.get("needs_approval") and state != "approved":
                 if state == "pending":
                     continue
-                if (*key, approval.get("note")) in self.planned:
+                planned = (*key, approval.get("note"))
+                if planned in self.planned:
                     continue
-                self.planned.add((*key, approval.get("note")))
-                self._plan(agent, handoff)
+                if self._plan(agent, handoff):
+                    # Only once Orin has the plan: a failed send is tried again next tick.
+                    self.planned.add(planned)
             else:
                 self._work(agent, handoff)
             worked += 1
         return worked
 
-    def _plan(self, agent: Agent, handoff: dict[str, Any]) -> None:
+    def _plan(self, agent: Agent, handoff: dict[str, Any]) -> bool:
+        """Make a plan and send it for approval; True once Orin has it, or the task is over."""
         self.log(f"{agent.name}: planning {handoff['id']} for your approval")
         outcome = self._run(agent, handoff, plan_only=True)
         if outcome is None:
-            return
+            return True
+        if outcome.cost_usd > 0:
+            # Planning counts against the task's budget, so the work run gets what's left.
+            note = f"{agent.name} planned the task for your approval."
+            if not self._progress(agent, handoff, note, outcome.cost_usd):
+                return True  # over budget: Orin took it back
         plan = plan_from(outcome.text) if not outcome.error else None
         if plan is None:
             self._give_up(agent, handoff, outcome.error or "the agent wrote no plan Orin can read")
-            return
+            return True
         agent.hub.call(
             "request_approval",
             handoff_id=handoff["id"],
@@ -380,6 +388,7 @@ class Runner:
             **plan,
         )
         self.log(f"{agent.name}: sent the plan for {handoff['id']}; waiting for your decision")
+        return True
 
     def _work(self, agent: Agent, handoff: dict[str, Any]) -> None:
         self.log(f"{agent.name}: working on {handoff['id']}")
@@ -474,25 +483,14 @@ class Runner:
                 text=True,
                 start_new_session=True,  # so a stop reaches every process it started
             )
-            assert process.stdin is not None
             try:
-                process.stdin.write(prompt_for(handoff, plan_only))
-                process.stdin.close()
-            except BrokenPipeError:
-                pass
-            checked = self.clock()
-            while process.poll() is None:
-                time.sleep(self.check_seconds)
-                if ends is not None and datetime.now(UTC) >= ends:
-                    self._stop(process)
-                    self.log(f"{agent.name}: stopped {handoff['id']}: its deadline passed")
+                if not self._wait(agent, handoff, process, ends, plan_only):
                     return None
-                if self.clock() - checked >= self.poll_seconds:
-                    checked = self.clock()
-                    if not self._still_ours(agent, handoff):
-                        self._stop(process)
-                        self.log(f"{agent.name}: stopped {handoff['id']}: Orin took it back")
-                        return None
+            finally:
+                # Ctrl-C or any error here must not leave the agent running on its own: it
+                # sits in its own session, so the terminal's interrupt never reaches it.
+                if process.poll() is None:
+                    self._stop(process)
             output.seek(0)
             lines = output.read().splitlines()
         parse = parse_claude if agent.kind == "claude" else parse_codex
@@ -500,6 +498,36 @@ class Runner:
         if process.returncode != 0 and outcome.error is None:
             outcome.error = f"{agent.name} exited with code {process.returncode}"
         return outcome
+
+    def _wait(
+        self,
+        agent: Agent,
+        handoff: dict[str, Any],
+        process: subprocess.Popen[str],
+        ends: datetime | None,
+        plan_only: bool,
+    ) -> bool:
+        """Send the prompt and wait for the run; False when it was stopped."""
+        assert process.stdin is not None
+        try:
+            process.stdin.write(prompt_for(handoff, plan_only))
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        checked = self.clock()
+        while process.poll() is None:
+            time.sleep(self.check_seconds)
+            if ends is not None and datetime.now(UTC) >= ends:
+                self._stop(process)
+                self.log(f"{agent.name}: stopped {handoff['id']}: its deadline passed")
+                return False
+            if self.clock() - checked >= self.poll_seconds:
+                checked = self.clock()
+                if not self._still_ours(agent, handoff):
+                    self._stop(process)
+                    self.log(f"{agent.name}: stopped {handoff['id']}: Orin took it back")
+                    return False
+        return True
 
     @staticmethod
     def _stop(process: subprocess.Popen[str]) -> None:

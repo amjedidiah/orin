@@ -27,6 +27,7 @@ from orin.cli import connections, discovery
 from orin.cli.runner import (
     Agent,
     Runner,
+    RunnerError,
     claude_command,
     codex_command,
     parse_claude,
@@ -364,9 +365,16 @@ class FakeHub:
         self.handoffs = handoffs
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.take_back_after: int | None = None
+        self.stop_on_progress = False
+        self.fail_sends = 0  # request_approval calls that fail before one goes through
 
     def call(self, tool: str, **arguments: Any) -> dict[str, Any]:
         self.calls.append((tool, arguments))
+        if tool == "request_approval" and self.fail_sends:
+            self.fail_sends -= 1
+            raise RunnerError("Orin is unreachable")
+        if tool == "report_progress" and self.stop_on_progress:
+            return {"saved": True, "stop": True, "reason": "over budget"}
         if tool == "get_handoffs":
             reads = sum(1 for name, _ in self.calls if name == "get_handoffs")
             if self.take_back_after is not None and reads > self.take_back_after:
@@ -503,3 +511,76 @@ def test_a_role_that_needs_approval_plans_first_then_waits(bin_dir: Path, tmp_pa
     hub.handoffs = [handoff(needs_approval=True, approval={"state": "pending"})]
     run.tick(agent)
     assert len(hub.named("request_approval")) == 1
+
+
+CLAUDE_PLANS = """
+sys.stdin.read()
+assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'plan'
+plan = {"summary": "Edit a.py", "files": ["a.py"], "commands": ["pytest"]}
+text = 'Plan:\\n```json\\n' + json.dumps(plan) + '\\n```'
+print(json.dumps({"type": "result", "subtype": "success", "result": text, "total_cost_usd": 0.3}))
+"""
+
+
+def test_planning_cost_counts_against_the_budget_before_the_plan_is_sent(
+    bin_dir: Path, tmp_path: Path
+):
+    claude = fake_command(bin_dir, "claude", CLAUDE_PLANS)
+    hub = FakeHub([handoff(needs_approval=True)])
+    agent = Agent("claude", "Claude Code", str(claude), hub, tmp_path)  # pyright: ignore[reportArgumentType]
+
+    Runner(log=lambda _: None).tick(agent)
+
+    tools = [name for name, _ in hub.calls if name != "get_handoffs"]
+    assert tools == ["report_progress", "request_approval"]
+    assert hub.named("report_progress")[0]["cost_usd"] == 0.3
+
+
+def test_a_plan_over_budget_is_not_sent(bin_dir: Path, tmp_path: Path):
+    claude = fake_command(bin_dir, "claude", CLAUDE_PLANS)
+    hub = FakeHub([handoff(needs_approval=True)])
+    hub.stop_on_progress = True
+    agent = Agent("claude", "Claude Code", str(claude), hub, tmp_path)  # pyright: ignore[reportArgumentType]
+
+    Runner(log=lambda _: None).tick(agent)
+
+    assert hub.named("request_approval") == []
+
+
+def test_a_plan_that_failed_to_send_is_made_and_sent_again(bin_dir: Path, tmp_path: Path):
+    claude = fake_command(bin_dir, "claude", CLAUDE_PLANS)
+    hub = FakeHub([handoff(needs_approval=True)])
+    hub.fail_sends = 1
+    agent = Agent("claude", "Claude Code", str(claude), hub, tmp_path)  # pyright: ignore[reportArgumentType]
+    run = Runner(log=lambda _: None)
+
+    with pytest.raises(RunnerError):
+        run.tick(agent)
+    run.tick(agent)
+    run.tick(agent)  # sent now; no third plan
+
+    assert len(hub.named("request_approval")) == 2
+
+
+def test_interrupting_the_runner_stops_the_agent(bin_dir: Path, tmp_path: Path):
+    pid_file = tmp_path / "agent.pid"
+    claude = fake_command(
+        bin_dir,
+        "claude",
+        f"sys.stdin.read(); open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)",
+    )
+    hub = FakeHub([handoff()])
+    agent = Agent("claude", "Claude Code", str(claude), hub, tmp_path)  # pyright: ignore[reportArgumentType]
+
+    def interrupted() -> float:
+        for _ in range(200):  # Ctrl-C once the agent is up
+            if pid_file.exists() and pid_file.read_text():
+                break
+            time.sleep(0.05)
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        Runner(log=lambda _: None, clock=interrupted).tick(agent)
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)

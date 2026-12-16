@@ -1,6 +1,7 @@
 import json
 import stat
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -149,6 +150,16 @@ def test_refused_token_says_how_to_fix_it(stub: Stub):
 def down(request: httpx.Request) -> httpx.Response:
     if request.url.host == "orin.test":
         raise httpx.ConnectError("connection refused", request=request)
+    return local_model(request)
+
+
+def silent(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "orin.test":
+        raise httpx.ConnectTimeout("timed out", request=request)
+    return local_model(request)
+
+
+def local_model(request: httpx.Request) -> httpx.Response:
     assert request.url.path == "/v1/chat/completions"
     assert json.loads(request.content)["model"] == "llama3.2"
     body = (
@@ -170,10 +181,11 @@ def test_server_down_without_a_local_model_is_a_clear_error(
     assert "Can't reach Orin" in result.stderr
 
 
+@pytest.mark.parametrize("handler", [down, silent], ids=["refused", "timed-out"])
 def test_server_down_falls_back_to_the_local_model_and_says_so(
-    stub: Stub, monkeypatch: pytest.MonkeyPatch
+    stub: Stub, monkeypatch: pytest.MonkeyPatch, handler: Any
 ):
-    monkeypatch.setattr(cli, "transport", httpx.MockTransport(down))
+    monkeypatch.setattr(cli, "transport", httpx.MockTransport(handler))
     monkeypatch.setenv("ORIN_LOCAL_MODEL_URL", "http://localhost:11434/v1")
     monkeypatch.setenv("ORIN_LOCAL_MODEL", "llama3.2")
 
@@ -181,7 +193,7 @@ def test_server_down_falls_back_to_the_local_model_and_says_so(
 
     assert result.exit_code == 0, result.output
     assert result.stdout.strip() == "Local answer."
-    assert "local model llama3.2" in result.stderr
+    assert "answered locally by llama3.2" in result.stderr
     assert "not by Orin" in result.stderr
 
 

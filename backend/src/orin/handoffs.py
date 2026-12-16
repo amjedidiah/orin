@@ -2,15 +2,30 @@
 
 Orin can't see an agent's quota: whoever runs the agent (the owner, or a launcher acting for
 them) reports the limit. A limited agent's unfinished handoffs move to the next available
-agent with their progress notes, or wait until one is free. Agents are tried in the order they
-were connected.
+agent with their progress notes, or wait until one is free.
+
+Each handoff keeps the role it was routed for, and only agents that fit that role take it (see
+`orin.roles`): the role's preferred agent first, then its other agents, then generalists, each
+group in the order they were connected. A handoff past its deadline is moved on once, then
+taken back as timed out; one past its step or cost limit is taken back as over budget.
 """
 
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from orin.db import ACTIVE_HANDOFF, UNFINISHED_HANDOFF, WAITING, WRITE_SCOPE, Agent, Handoff, Store
+from orin.db import (
+    ACTIVE_HANDOFF,
+    OVER_BUDGET,
+    TIMED_OUT,
+    UNFINISHED_HANDOFF,
+    WAITING,
+    WRITE_SCOPE,
+    Agent,
+    Handoff,
+    Store,
+)
+from orin.roles import Role, fits, limits_for, load_roles, over_budget, rank
 
 # How long an agent stays limited when the report gives no reset time.
 DEFAULT_LIMIT = timedelta(hours=1)
@@ -49,13 +64,22 @@ def agent_status(agent: Agent, at: datetime) -> AgentStatus:
 
 
 async def pick_agent(
-    store: Store, at: datetime, exclude: frozenset[str] = frozenset()
+    store: Store,
+    at: datetime,
+    exclude: frozenset[str] = frozenset(),
+    role: str | None = None,
+    roles: dict[str, Role] | None = None,
 ) -> Agent | None:
-    """The first connected agent that is available, skipping `exclude`."""
-    for agent in await store.list_agents():
-        if agent.id not in exclude and agent_status(agent, at).available:
-            return agent
-    return None
+    """The best available agent for `role` (see the module notes), skipping `exclude`."""
+    roles = await load_roles(store) if roles is None else roles
+    candidates = [
+        agent
+        for agent in await store.list_agents()
+        if agent.id not in exclude and fits(agent, role) and agent_status(agent, at).available
+    ]
+    # sorted() is stable, so each group keeps the order the agents were connected in.
+    ranked = sorted(candidates, key=lambda agent: rank(agent, role, roles))
+    return ranked[0] if ranked else None
 
 
 async def settle(store: Store, handoff: Handoff, at: datetime) -> Handoff:
@@ -71,7 +95,7 @@ async def settle(store: Store, handoff: Handoff, at: datetime) -> Handoff:
         if agent is not None and agent_status(agent, at).available:
             return handoff
         held_by = handoff.agent_id
-        nxt = await pick_agent(store, at, exclude=frozenset({held_by}))
+        nxt = await pick_agent(store, at, exclude=frozenset({held_by}), role=handoff.role)
         changed = await store.assign_handoff(
             handoff.id,
             nxt.id if nxt else None,
@@ -103,26 +127,39 @@ async def hand_off(
     agent_id: str | None = None,
     context_refs: list[str] | None = None,
     at: datetime | None = None,
+    role: str | None = None,
 ) -> Handoff:
-    """A new handoff for `agent_id` (must be available), else the first available agent.
+    """A new handoff for `agent_id` (must be available and fit `role`), else the best available
+    agent for `role`. It runs under the role's limits; with no role, under an agent's own role.
 
     With no agent available it is created waiting, assigned to the first connected agent that
-    isn't revoked, and the next dispatch gives it to whichever agent is free first.
+    isn't revoked and fits the role, and the next dispatch gives it to whichever is free first.
     """
     at = at or utcnow()
     handoff_id = uuid.uuid4().hex
     refs = context_refs or []
+    roles = await load_roles(store)
     if agent_id is not None:
         agent = await available_agent(store, agent_id, at)
+        if not fits(agent, role):
+            raise NoAgent(f"{agent_id} takes {agent.role} work, not {role}")
+        role = role or agent.role
     else:
-        agent = await pick_agent(store, at)
+        agent = await pick_agent(store, at, role=role, roles=roles)
+    limits = limits_for(roles, role)
     if agent is not None:
-        created = await store.create_handoff(handoff_id, agent.id, task, reason, refs)
+        created = await store.create_handoff(
+            handoff_id, agent.id, task, reason, refs, role=role, limits=limits
+        )
         return await settle(store, created, at)
-    holder = next((a for a in await store.list_agents() if a.revoked_at is None), None)
+    holder = next(
+        (a for a in await store.list_agents() if a.revoked_at is None and fits(a, role)), None
+    )
     if holder is None:
-        raise NoAgent("no agents are connected")
-    return await store.create_handoff(handoff_id, holder.id, task, reason, refs, status=WAITING)
+        raise NoAgent(f"no {role} agent is connected" if role else "no agents are connected")
+    return await store.create_handoff(
+        handoff_id, holder.id, task, reason, refs, status=WAITING, role=role, limits=limits
+    )
 
 
 async def reassign(
@@ -137,10 +174,12 @@ async def reassign(
         return None
     if agent_id is not None:
         agent = await available_agent(store, agent_id, at)
+        if not fits(agent, handoff.role):
+            raise NoAgent(f"{agent_id} takes {agent.role} work, not {handoff.role}")
     else:
         # A waiting handoff only keeps its last agent's id; that agent may be free again.
         skip = frozenset() if handoff.status == WAITING else frozenset({handoff.agent_id})
-        agent = await pick_agent(store, at, exclude=skip)
+        agent = await pick_agent(store, at, exclude=skip, role=handoff.role)
     changed = await store.assign_handoff(
         handoff_id,
         agent.id if agent else None,
@@ -175,7 +214,7 @@ async def mark_limited(
         current = await store.agent(agent_id)
         if current is None or current.limited_until != limit_end.isoformat():
             break
-        agent = await pick_agent(store, at, exclude=frozenset({agent_id}))
+        agent = await pick_agent(store, at, exclude=frozenset({agent_id}), role=handoff.role)
         changed = await store.assign_handoff(
             handoff.id,
             agent.id if agent else None,
@@ -194,7 +233,7 @@ async def release_agent(store: Store, agent_id: str, at: datetime | None = None)
     at = at or utcnow()
     moved = []
     for handoff in await store.active_handoffs(agent_id):
-        agent = await pick_agent(store, at, exclude=frozenset({agent_id}))
+        agent = await pick_agent(store, at, exclude=frozenset({agent_id}), role=handoff.role)
         # Only the assignment scanned here: if it moved meanwhile, it stays where it went.
         changed = await store.assign_handoff(
             handoff.id,
@@ -224,10 +263,12 @@ async def dispatch_waiting(store: Store, at: datetime | None = None) -> list[Han
     while True:
         batch = await store.list_handoffs([WAITING], DISPATCH_BATCH, oldest_first=True)
         moved_any = False
+        roles = await load_roles(store)
         for handoff in batch:
-            agent = await pick_agent(store, at)
+            agent = await pick_agent(store, at, role=handoff.role, roles=roles)
             if agent is None:
-                return assigned
+                # No agent fits this one; another role's work may still have one.
+                continue
             changed = await store.assign_handoff(
                 handoff.id,
                 agent.id,
@@ -241,3 +282,60 @@ async def dispatch_waiting(store: Store, at: datetime | None = None) -> list[Han
         # A short batch was the last one; a batch that moved nothing would repeat forever.
         if len(batch) < DISPATCH_BATCH or not moved_any:
             return assigned
+
+
+async def expire_overdue(store: Store, at: datetime | None = None) -> list[Handoff]:
+    """Move on each handoff past its deadline (once), or take it back as timed out.
+
+    Either way its assignment changes, so the late agent's progress and completion are refused.
+    """
+    at = at or utcnow()
+    changed: list[Handoff] = []
+    for handoff in await store.overdue_handoffs(at.isoformat(), DISPATCH_BATCH):
+        minutes = handoff.limits.get("timeout_minutes")
+        why = f"{handoff.agent_id} ran past its {minutes}-minute timeout"
+        if handoff.timeouts == 0:
+            nxt = await pick_agent(
+                store, at, exclude=frozenset({handoff.agent_id}), role=handoff.role
+            )
+            moved = await store.assign_handoff(
+                handoff.id,
+                nxt.id if nxt else None,
+                why,
+                expect_statuses=ACTIVE_HANDOFF,
+                expect_agent=handoff.agent_id,
+                expect_assignment=handoff.assignment,
+                timed_out=True,
+            )
+            if moved is not None:
+                changed.append(await settle(store, moved, at))
+        else:
+            taken = await store.take_back_handoff(
+                handoff.id, TIMED_OUT, why + " again", handoff.assignment
+            )
+            if taken is not None:
+                changed.append(taken)
+    return changed
+
+
+async def record_progress(
+    store: Store,
+    agent_id: str,
+    handoff_id: str,
+    note: str,
+    assignment: int | None = None,
+    cost_usd: float = 0.0,
+) -> tuple[int | None, Handoff | None]:
+    """Save a progress note; returns its cursor (None if the handoff isn't the agent's) and,
+    when this step took the handoff past its step or cost limit, the handoff taken back."""
+    cursor = await store.add_handoff_progress(agent_id, handoff_id, note, assignment, cost_usd)
+    if cursor is None:
+        return None, None
+    handoff = await store.handoff(handoff_id)
+    if handoff is None:
+        return cursor, None
+    why = over_budget(handoff.steps, handoff.cost_usd, handoff.limits)
+    if why is None:
+        return cursor, None
+    taken = await store.take_back_handoff(handoff_id, OVER_BUDGET, why, handoff.assignment)
+    return cursor, taken

@@ -345,3 +345,50 @@ async def test_kv_claims_once(store: PostgresStore):
     assert await store.kv_get("k") == "third"
     await store.kv_delete("k")
     assert await store.kv_get("k") is None
+
+
+async def test_roles_limits_timeouts_and_outcomes(store: PostgresStore):
+    from datetime import UTC, datetime, timedelta
+
+    await store.create_agent("codex", "Codex", "hash", ["read", "write"], [])
+    await store.create_agent("claude", "Claude", "hash-2", ["read", "write"], [])
+    assert await store.set_agent_role("codex", "coding")
+    assert not await store.set_agent_role("nobody", "coding")
+    limits = {"timeout_minutes": 30, "max_steps": 2, "max_cost_usd": 1.0}
+    created = await store.create_handoff(
+        "h1", "codex", "Fix it", "repo", [], role="coding", limits=limits
+    )
+
+    later = (datetime.now(UTC) + timedelta(minutes=31)).isoformat()
+    [overdue] = await store.overdue_handoffs(later, 10)
+    moved = await store.assign_handoff(
+        "h1", "claude", "late", expect_agent="codex", expect_assignment=1, timed_out=True
+    )
+    await store.add_handoff_progress("claude", "h1", "step", 2, cost_usd=0.4)
+    await store.add_handoff_progress("claude", "h1", "step", 2, cost_usd=0.4)
+    counted = await store.handoff("h1")
+    stale = await store.take_back_handoff("h1", "over_budget", "too much", 1)
+    taken = await store.take_back_handoff("h1", "over_budget", "too much", 2)
+
+    other = await store.create_handoff("h2", "claude", "Draft it", "notes", [])
+    outcome = {"summary": "Done", "files_changed": [], "commands_run": [], "limitations": "None"}
+    done = await store.complete_handoff("claude", "h2", "Done", outcome=outcome)
+
+    assert [a.role for a in await store.list_agents()] == ["coding", None]
+    assert (created.role, created.limits, created.timeouts) == ("coding", limits, 0)
+    assert created.deadline is not None and overdue.id == "h1"
+    assert moved is not None and (moved.agent_id, moved.timeouts, moved.assignment) == (
+        "claude",
+        1,
+        2,
+    )
+    assert counted is not None and (counted.steps, counted.cost_usd) == (2, pytest.approx(0.8))
+    assert stale is None
+    assert taken is not None and (taken.status, taken.deadline, taken.assignment) == (
+        "over_budget",
+        None,
+        3,
+    )
+    assert await store.overdue_handoffs(later, 10) == []
+    assert other.deadline is None
+    assert done is not None and done.outcome == outcome

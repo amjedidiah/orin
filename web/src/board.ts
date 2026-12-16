@@ -1,7 +1,8 @@
 import type { ChatEvent, HandoffDetail, HandoffStatus, StepView, StoredConversation, Turn } from './types'
 
 export const AGENT_PREFIX = 'agent:'
-const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting']
+export const ROLE_PREFIX = 'role:'
+export const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting']
 
 function emptyStep(target: string): StepView {
   return {

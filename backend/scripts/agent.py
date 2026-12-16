@@ -25,6 +25,7 @@ import re
 import secrets
 
 from orin.config import get_settings
+from orin.crypto import Cipher
 from orin.db import PostgresStore, make_store
 from orin.guardrails import claude_settings, codex_config, codex_rules
 from orin.handoffs import release_agent
@@ -107,7 +108,7 @@ async def main() -> None:
 
     settings = get_settings()
     url = settings.database_url.get_secret_value() if settings.database_url else None
-    store = make_store(url, settings.database_path)
+    store = make_store(url, settings.database_path, cipher=Cipher.from_settings(settings))
     try:
         if args.command == "add":
             token = new_token()

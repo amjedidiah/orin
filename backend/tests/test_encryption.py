@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet
 
 from orin.calendar import TOKEN_KEY, reseal_token
 from orin.config import Settings
-from orin.crypto import PLAIN, SEALED, Cipher, Unreadable, seal, unseal
+from orin.crypto import PLAIN, Cipher, NoKey, Unreadable, seal, unseal
 from orin.db import SEALED_COLUMNS, PostgresStore, SQLiteStore, Store
 
 DSN = os.environ.get("TEST_DATABASE_URL")
@@ -30,19 +30,31 @@ SECRET_ANSWER = "It said the synthetic scan was clear."
 Open = Callable[[Cipher], Store]
 
 
+async def raw_rows(store: Store, sql: str) -> list[tuple[object, ...]]:
+    if isinstance(store, SQLiteStore):
+        with sqlite3.connect(store.path) as db:
+            return db.execute(sql).fetchall()
+    assert isinstance(store, PostgresStore)
+    pool = await store._get_pool()  # pyright: ignore[reportPrivateUsage]
+    return [tuple(row) for row in await pool.fetch(sql)]
+
+
+async def raw_cells(store: Store) -> list[tuple[str, bool]]:
+    """Every stored value of a sealed column, with whether its row marks it sealed."""
+    cells: list[tuple[str, bool]] = []
+    for table, _key, columns, where in SEALED_COLUMNS:
+        sql = f"SELECT {', '.join(columns)}, sealed FROM {table}"
+        for row in await raw_rows(store, sql + (f" WHERE {where}" if where else "")):
+            *values, sealed = row
+            assert isinstance(sealed, int)
+            cells += [
+                (v, bool(sealed & 1 << n)) for n, v in enumerate(values) if isinstance(v, str)
+            ]
+    return cells
+
+
 async def raw_values(store: Store) -> list[str]:
-    values: list[str] = []
-    for table, _key, columns in SEALED_COLUMNS:
-        sql = f"SELECT {', '.join(columns)} FROM {table}"
-        if isinstance(store, SQLiteStore):
-            with sqlite3.connect(store.path) as db:
-                rows = db.execute(sql).fetchall()
-        else:
-            assert isinstance(store, PostgresStore)
-            pool = await store._get_pool()  # pyright: ignore[reportPrivateUsage]
-            rows = [tuple(row) for row in await pool.fetch(sql)]
-        values += [value for row in rows for value in row if value]
-    return values
+    return [value for value, _sealed in await raw_cells(store) if value]
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -82,17 +94,40 @@ async def fill(store: Store) -> None:
     await store.put_vault_file("notes/gate.md", "sha", [SECRET_NOTE])
 
 
+SECRET_JOBS = '[{"id": "j1", "prompt": "Summarise the synthetic oncology letter"}]'
+SECRET_REPLY = '{"reply": "The synthetic scan was clear."}'
+SECRET_REMINDERS = '[{"id": "r1", "text": "Synthetic gate code 4471"}]'
+
+
+async def fill_work(store: Store) -> None:
+    """A finished handoff (with a plan, progress and outcome), a job and a reminder."""
+    await store.create_agent("a1", "Coder", "hash-a1", ["read", "write"], [])
+    await store.create_handoff("h1", "a1", SECRET_PROMPT, "synthetic route reason", [])
+    await store.take_handoffs("a1")
+    await store.add_handoff_progress("a1", "h1", "synthetic progress: read the letter")
+    await store.hold_for_approval("a1", "h1", 1, {"plan": "synthetic plan"})
+    await store.decide_approval("h1", {"state": "approved", "plan": "synthetic plan"}, 1)
+    await store.complete_handoff(
+        "a1", "h1", SECRET_ANSWER, outcome={"summary": "synthetic summary"}
+    )
+    await store.kv_set("jobs", SECRET_JOBS)
+    await store.kv_set("job:j1:last", SECRET_REPLY)
+    await store.kv_set("reminders", SECRET_REMINDERS)
+    await store.kv_set("telegram:voice:1", "on")
+
+
 async def test_with_a_key_the_database_holds_no_plain_text(open_store: Open):
     store = open_store(Cipher([NEW_KEY]))
     await fill(store)
     [fact] = await store.facts("note", 10)
     edited = await store.update_fact(fact.id, SECRET_NOTE + " (new)", "owner")
 
-    stored = await raw_values(store)
-    [conversation] = await store.recent_conversations(1)
+    await fill_work(store)
+    cells = await raw_cells(store)
+    [conversation] = await store.recent_conversations(1, source="orin")
 
-    assert stored and all(value.startswith(SEALED) for value in stored)
-    assert not any("synthetic" in value.casefold() for value in stored)
+    assert cells and all(sealed for value, sealed in cells if value)
+    assert not any("synthetic" in value.casefold() for value, _sealed in cells)
     assert edited is not None and edited.text == SECRET_NOTE + " (new)"
     assert (conversation.prompt, conversation.response) == (SECRET_PROMPT, SECRET_ANSWER)
     assert conversation.steps == [{"output": SECRET_ANSWER}]
@@ -152,10 +187,96 @@ async def test_rotation_seals_plain_rows_and_moves_old_keys_to_the_new_one(open_
         await old_only.facts("note", 10)
 
 
+async def test_handoffs_jobs_and_reminders_read_back_through_the_seal(open_store: Open):
+    store = open_store(Cipher([NEW_KEY]))
+    await fill_work(store)
+
+    handoff = await store.handoff("h1")
+    [progress] = await store.handoff_progress("h1")
+    swapped = await store.kv_swap("jobs", SECRET_JOBS, "[]")
+    stale = await store.kv_swap("jobs", SECRET_JOBS, "[1]")
+
+    assert handoff is not None
+    assert (handoff.task, handoff.reason) == (SECRET_PROMPT, "synthetic route reason")
+    assert handoff.approval == {"state": "approved", "plan": "synthetic plan"}
+    assert handoff.outcome == {"summary": "synthetic summary"}
+    assert await store.handoff_result("h1") == SECRET_ANSWER
+    assert progress.note == "synthetic progress: read the letter"
+    assert (swapped, stale) == (True, False)
+    assert await store.kv_get("jobs") == "[]"
+    assert await store.kv_get("job:j1:last") == SECRET_REPLY
+    assert await store.kv_get("reminders") == SECRET_REMINDERS
+    # A marker isn't private: it stays as it is, so it can still be compared in SQL.
+    assert await raw_rows(store, "SELECT value FROM kv WHERE key = 'telegram:voice:1'") == [("on",)]
+
+
+async def test_plain_text_that_looks_sealed_still_reads_and_seals(open_store: Open):
+    lookalike = "orin:sealed:not a token, just what the owner typed"
+    plain = open_store(PLAIN)
+    await plain.add_note("owner", lookalike)
+    await plain.kv_set("jobs", lookalike)
+
+    keyed = open_store(Cipher([NEW_KEY]))
+    before = [f.text for f in await keyed.facts("note", 10)]
+    sealed = await keyed.reseal()
+
+    assert before == [lookalike] and sealed > 0
+    assert [f.text for f in await keyed.facts("note", 10)] == [lookalike]
+    assert await keyed.kv_get("jobs") == lookalike
+    assert all(is_sealed for value, is_sealed in await raw_cells(keyed) if value)
+
+
+async def test_old_keys_alone_still_find_sealed_memory(open_store: Open):
+    await fill(open_store(Cipher([OLD_KEY])))
+    retired = open_store(Cipher.from_settings(keys(None, OLD_KEY)))
+
+    found = await retired.search_memory("plum street", 10)
+
+    assert [item.body["note"] for item in found if item.kind == "note"] == [SECRET_NOTE]
+
+
+async def test_compacting_leaves_no_plain_text_in_active_storage(open_store: Open):
+    await fill(open_store(PLAIN))
+    await fill_work(open_store(PLAIN))
+    keyed = open_store(Cipher([NEW_KEY]))
+    unsealed = await storage_marker(keyed)
+    await keyed.reseal()
+    resealed = await storage_marker(keyed)
+
+    await keyed.compact()
+
+    after = await storage_marker(keyed)
+    if isinstance(keyed, SQLiteStore):
+        assert isinstance(unsealed, bytes) and isinstance(after, bytes)
+        assert b"Plum Street" in unsealed
+        assert not any(word in after for word in (b"Plum Street", b"oncology", b"ynthetic"))
+    else:
+        assert resealed != after  # VACUUM FULL wrote each table to new files
+
+
+async def storage_marker(store: Store) -> object:
+    """SQLite: the database file's bytes (with its write-ahead log); Postgres: the files
+    each sealed table is stored in."""
+    if isinstance(store, SQLiteStore):
+        files = [store.path, store.path.with_name(store.path.name + "-wal")]
+        return b"".join(f.read_bytes() for f in files if f.exists())
+    tables = [table for table, *_ in SEALED_COLUMNS]
+    return await raw_rows(
+        store, "SELECT " + ", ".join(f"pg_relation_filepath('{t}')" for t in tables)
+    )
+
+
 def test_a_cipher_with_no_key_passes_text_through():
     assert PLAIN.seal("hello") == "hello"
-    assert PLAIN.open("hello") == "hello"
+    assert PLAIN.open("hello", sealed=False) == "hello"
     assert not PLAIN.on and Cipher([NEW_KEY]).on
+
+
+def test_a_sealed_value_no_key_opens_fails_closed():
+    with pytest.raises(Unreadable):
+        Cipher([NEW_KEY]).open("orin:sealed:not a token", sealed=True)
+    with pytest.raises(Unreadable):
+        PLAIN.open(Cipher([NEW_KEY]).seal("text"), sealed=True)
 
 
 def keys(current: str | None, old: str | None = None) -> Settings:
@@ -168,10 +289,11 @@ def test_old_keys_alone_read_but_never_seal():
     sealed = Cipher([OLD_KEY]).seal(SECRET_NOTE)
     retired = Cipher.from_settings(keys(None, OLD_KEY))
 
-    assert not retired.on
-    assert retired.open(sealed) == SECRET_NOTE
+    assert not retired.on and retired.can_read_sealed
+    assert retired.open(sealed, sealed=True) == SECRET_NOTE
     assert retired.seal("new text") == "new text"
-    assert retired.reseal(sealed) == sealed
+    with pytest.raises(NoKey):
+        retired.reseal(sealed, sealed=True)
 
 
 async def test_rotation_moves_the_calendar_access_to_the_new_key(open_store: Open):

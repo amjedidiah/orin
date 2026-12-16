@@ -63,13 +63,12 @@ def reseal_secret(settings: Settings, sealed: str) -> str:
         raise Unreadable("a stored secret was sealed with a key Orin doesn't have") from error
 
 
-# Sealed database text starts with this, so plain rows written before a key was set (or with
-# none) still read as they are, and a rotation can tell which rows to re-seal.
-SEALED = "orin:sealed:"
-
-
 class Cipher:
     """Seals memory and conversation text in the database with ORIN_ENCRYPTION_KEY.
+
+    Whether a stored value is sealed is kept beside it (each table's `sealed` column), never
+    guessed from the text, so any plain text written before a key was set still reads as it is,
+    and a sealed value that no key opens fails instead of being shown as text.
 
     With no key it is off: text is stored as is, and sealed text can't be read. Older keys in
     ORIN_OLD_ENCRYPTION_KEYS still open what they sealed, so a key can be rotated (see
@@ -99,37 +98,46 @@ class Cipher:
 
     @property
     def on(self) -> bool:
+        """New text is sealed (a current key is set)."""
         return self._current is not None
 
-    def seal(self, text: str) -> str:
-        if self._current is None or self._fernet is None:
-            return text
-        return SEALED + self._fernet.encrypt(text.encode()).decode()
+    @property
+    def can_read_sealed(self) -> bool:
+        """Some key, current or old, can open sealed text."""
+        return self._fernet is not None
 
-    def open(self, value: str) -> str:
-        if not value.startswith(SEALED):
+    def seal(self, text: str) -> str:
+        """`text` sealed with the current key, or as it is when encryption is off. Store
+        `self.on` beside it, so it is read back the same way."""
+        if self._current is None:
+            return text
+        return self._current.encrypt(text.encode()).decode()
+
+    def open(self, value: str, sealed: bool) -> str:
+        """A stored value as text; `sealed` is the flag stored beside it."""
+        if not sealed:
             return value
         if self._fernet is None:
             raise Unreadable("this text is sealed; set ORIN_ENCRYPTION_KEY to read it")
         try:
-            return self._fernet.decrypt(value[len(SEALED) :].encode()).decode()
+            return self._fernet.decrypt(value.encode()).decode()
         except InvalidToken as error:
             raise Unreadable("this text was sealed with a key Orin doesn't have") from error
 
-    def reseal(self, value: str) -> str:
-        """`value` sealed with the current key: plain text is sealed, older keys' re-sealed."""
+    def reseal(self, value: str, sealed: bool) -> str:
+        """`value` sealed with the current key: plain text is sealed, older keys' re-sealed.
+        Only call it with encryption on."""
         if self._current is None or self._fernet is None:
-            return value
-        if not value.startswith(SEALED):
+            raise NoKey("set ORIN_ENCRYPTION_KEY first")
+        if not sealed:
             return self.seal(value)
-        token = value[len(SEALED) :].encode()
-        if self._current is not None and self._opens(self._current, token):
+        token = value.encode()
+        if self._opens(self._current, token):
             return value  # already sealed with the current key
         try:
-            rotated = self._fernet.rotate(token)
+            return self._fernet.rotate(token).decode()
         except InvalidToken as error:
             raise Unreadable("this text was sealed with a key Orin doesn't have") from error
-        return SEALED + rotated.decode()
 
     @staticmethod
     def _opens(fernet: Fernet, token: bytes) -> bool:

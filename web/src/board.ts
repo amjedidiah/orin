@@ -82,7 +82,7 @@ export function turnFromHistory(conversation: StoredConversation): Turn {
       servedBy: step.served_by,
       text: step.output,
       imageUrl: step.image_url,
-      fallbacks: step.fallbacks,
+      fallbacks: step.fallbacks ?? [],
       error: step.error,
       // The stored text only said "handed to"; the live status comes from polling.
       ...(step.handoff_id

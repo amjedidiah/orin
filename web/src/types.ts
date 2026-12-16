@@ -92,7 +92,7 @@ export type StoredConversation = {
     served_by: string | null
     output: string
     image_url: string | null
-    fallbacks: Fallback[]
+    fallbacks?: Fallback[] | null
     error: string | null
     handoff_id?: string | null
   }[]

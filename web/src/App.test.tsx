@@ -70,6 +70,44 @@ describe('owner session', () => {
     expect(document.cookie).not.toContain(SYNTHETIC_KEY)
   })
 
+  it('renders a stored Markdown table after unlocking when fallback history is missing', async () => {
+    const target = 'test-model'
+    const reply = '| Task | State |\n| --- | --- |\n| Browser test | Passed |'
+    const routes: Routes = { ...LOCKED, 'POST /api/session': { status: 204 } }
+    stubServer(routes)
+    render(<App />)
+    await screen.findByRole('heading', { name: 'This board is locked' })
+
+    Object.assign(routes, OPEN_DATA, {
+      'GET /api/history': {
+        status: 200,
+        body: [
+          {
+            id: 'stored-call',
+            number: 1,
+            prompt: 'Show the test results',
+            response: reply,
+            route: {
+              target,
+              reason: 'Test fixture',
+              alternatives: [],
+              steps: [{ target, instruction: 'Summarize test results' }],
+              routed_by: 'router',
+            },
+            steps: [
+              { target, served_by: 'Test Model', output: reply, image_url: null, error: null },
+            ],
+            created_at: '2026-12-15T12:00:00+00:00',
+          },
+        ],
+      },
+    })
+    await submitKey()
+
+    expect(await screen.findByRole('columnheader', { name: 'State' })).toBeVisible()
+    expect(screen.getByRole('cell', { name: 'Passed' })).toBeVisible()
+  })
+
   it.each([
     [401, "That key didn't fit"],
     [429, 'Too many tries'],

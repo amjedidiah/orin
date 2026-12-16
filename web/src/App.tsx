@@ -12,6 +12,7 @@ import {
   fetchTargets,
   forgetLegacyToken,
   streamChat,
+  transcribe,
 } from './api'
 import {
   applyEvent,
@@ -26,6 +27,7 @@ import { Composer } from './components/Composer'
 import { Cord } from './components/Cord'
 import { JackField } from './components/JackField'
 import { MemoryPanel } from './components/MemoryPanel'
+import { Offline } from './components/Offline'
 import { OperatorKey } from './components/OperatorKey'
 import type { ReplayLine } from './replay'
 import type { Target, Turn } from './types'
@@ -56,6 +58,8 @@ function App() {
   const [lock, setLock] = useState<Lock>('open')
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [unreachable, setUnreachable] = useState(false)
+  const [retrying, setRetrying] = useState(false)
   const [busy, setBusy] = useState(false)
   const [announcement, setAnnouncement] = useState('')
   const [replay, setReplay] = useState<ReplayLine | null>(null)
@@ -89,12 +93,14 @@ function App() {
       setSessionRequired(required)
       setLock('open')
       setLoadError(null)
+      setUnreachable(false)
     } catch (error) {
       if (error instanceof Unauthorized || error instanceof NotConfigured) {
         setLock(error instanceof NotConfigured ? 'unconfigured' : 'locked')
         setLoadError(null)
+        setUnreachable(false)
       } else {
-        setLoadError(UNREACHABLE)
+        setUnreachable(true)
       }
     } finally {
       setLoaded(true)
@@ -107,6 +113,23 @@ function App() {
     // oxlint-disable-next-line react/set-state-in-effect
     void load()
   }, [load])
+
+  const retry = useCallback(async () => {
+    setRetrying(true)
+    try {
+      await load()
+    } finally {
+      setRetrying(false)
+    }
+  }, [load])
+
+  // Coming back online is the moment to try again, so nobody has to press anything.
+  useEffect(() => {
+    if (!unreachable) return
+    const again = () => void retry()
+    window.addEventListener('online', again)
+    return () => window.removeEventListener('online', again)
+  }, [unreachable, retry])
 
   // An agent answers a handoff whenever it next checks Orin, so the board asks until it does.
   const pendingHandoffs = useMemo(() => unfinishedHandoffIds(turns).join(' '), [turns])
@@ -143,6 +166,15 @@ function App() {
       clearInterval(timer)
     }
   }, [pendingHandoffs, lock])
+
+  async function listen(audio: Blob): Promise<string> {
+    try {
+      return await transcribe(audio)
+    } catch (error) {
+      if (error instanceof Unauthorized) setLock('locked')
+      throw error
+    }
+  }
 
   async function cancel(id: string) {
     try {
@@ -280,6 +312,14 @@ function App() {
   const socket = patched ? (sockets[patched] ?? null) : null
   const patchKey = lastTurn ? `${lastTurn.key}:${patched}` : ''
 
+  if (unreachable) {
+    return (
+      <main className="board board-locked">
+        <Offline online={navigator.onLine} busy={retrying} onRetry={() => void retry()} />
+      </main>
+    )
+  }
+
   if (lock !== 'open') {
     return (
       <main className="board board-locked">
@@ -344,7 +384,11 @@ function App() {
             />
           ))}
         </div>
-        <Composer busy={busy} onSend={(message) => void send(message)} />
+        <Composer
+          busy={busy}
+          onSend={(message) => void send(message)}
+          onTranscribe={replay ? undefined : listen}
+        />
       </main>
 
       {memoryOpen && (

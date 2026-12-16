@@ -28,7 +28,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Memory summaries on open weights and chat history import              | 3     | Planned |
 | Dashboard of models and agents, with handoffs shown on the board      | 3     | Done    |
 | Memory editor in the web app and CLI, used as context for answers    | 3     | Done    |
-| Voice input, installable web app                                      | 3     | Planned |
+| Voice input, installable web app, iPhone Shortcut                     | 3     | Done    |
 | Command line client with a local model fallback                       | 3     | Done    |
 | Search memory by meaning, and sync notes from allowed folders         | 3     | Done    |
 | Secrets redacted and health facts withheld from models and agents     | 3     | Done    |
@@ -131,6 +131,23 @@ In the chat:
 
 The web app can use the same transcription: `POST /api/transcribe` with a recording as the body returns `{"text": ...}`.
 
+## Install Orin and talk to it
+
+- **Install it.** Open your Orin in Chrome, Edge or Safari and choose Install, or Add to Home Screen on a phone. It opens in its own window and starts without a connection. Only the app itself is kept on the device: answers, memory and history are never cached. When the server can't be reached it says so, and it tries again as soon as you're back online.
+- **Talk to it.** Hold the microphone next to the send button and speak, or tap it once to start and again to stop. What you said lands in the box so you can check it before you send. It uses the same transcription as Telegram, so `MODEL_API_KEY` is all it needs.
+
+### Ask Orin from an iPhone Shortcut
+
+1. Make an owner access token (see [Use Orin from scripts and apps](#use-orin-from-scripts-and-apps)): `uv run python scripts/owner_token.py add "iphone shortcut"`.
+2. In the Shortcuts app, make a shortcut named **Ask Orin** with these actions:
+   1. **Dictate Text**, or **Ask for Input** to type instead.
+   2. **Get Contents of URL**: `https://your-orin.vercel.app/api/ask`, method **POST**, header `Authorization` set to `Bearer <your token>`, request body **JSON** with a `message` field set to the dictated text.
+   3. **Get Dictionary Value** for `answer` in the contents of the URL.
+   4. **If** the dictionary value has any value, **Show Result** (or **Speak Text**) with it. **Otherwise**, show "Orin didn't accept the token. Make a new one with owner_token.py."
+3. Run it with "Hey Siri, Ask Orin", from the Home Screen, or from the Action button.
+
+Without a valid token the server answers `401` and no `answer`, so the shortcut shows the message from step 4.
+
 ## What stays private
 
 Every model Orin calls and every connected agent is a third party, so:
@@ -155,6 +172,8 @@ uv run python scripts/owner_token.py revoke owner-1a2b3c4d
 ```
 
 Only a hash of each token is stored. `ORIN_OWNER_TOKEN` itself and agent tokens are refused as bearer tokens on `/api`.
+
+`POST /api/chat` streams its answer as server-sent events. For a client that can't read a stream, `POST /api/ask` takes the same `{"message": ...}` and returns the whole answer at once as `{"answer": ..., "images": [...]}`.
 
 ## Deploy
 

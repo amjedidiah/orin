@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     cron_secret: SecretStr | None = None
     orin_timezone: str = "UTC"
 
+    # Seals secrets Orin stores, such as the Google Calendar token (see orin.crypto).
+    orin_encryption_key: SecretStr | None = None
+    # Google Calendar: an OAuth client of type "Web application" whose redirect URI is
+    # <ORIN_PUBLIC_URL>/api/calendar/callback.
+    google_client_id: str | None = None
+    google_client_secret: SecretStr | None = None
+
     # "spark": best fit → Muse Spark → Muse Spark Open. "free": best fit → Muse Spark Open.
     orin_route_fallback: Literal["spark", "free"] = "spark"
 

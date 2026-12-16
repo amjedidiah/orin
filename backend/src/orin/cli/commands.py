@@ -1,7 +1,9 @@
 """The `orin` command: talk to Orin from any terminal."""
 
+import re
 import sys
 import time
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 
 import click
@@ -232,6 +234,111 @@ def status() -> None:
 
     out.print(agent_table if agents else "No agents connected.")
     out.print(handoff_table if handoffs else "No open handoffs.")
+
+
+RELATIVE = re.compile(r"in\s+(\d+)\s*(m|min|mins|minutes?|h|hours?|d|days?)", re.IGNORECASE)
+CLOCK = re.compile(r"(?:(today|tomorrow)\s+)?(\d{1,2}):(\d{2})", re.IGNORECASE)
+
+
+def parse_when(text: str, now: datetime | None = None) -> datetime:
+    """A reminder time typed in the terminal, in this machine's time zone: an ISO time,
+    `17:00` (the next one), `tomorrow 9:30`, or `in 30m` / `in 2h` / `in 1d`."""
+    now = now or datetime.now().astimezone()
+    text = text.strip()
+    if match := RELATIVE.fullmatch(text):
+        amount, unit = int(match[1]), match[2].lower()[0]
+        return now + {"m": timedelta(minutes=amount), "h": timedelta(hours=amount)}.get(
+            unit, timedelta(days=amount)
+        )
+    if match := CLOCK.fullmatch(text):
+        day, hour, minute = (match[1] or "").lower(), int(match[2]), int(match[3])
+        if hour > 23 or minute > 59:
+            raise OrinError(f"{text} isn't a time of day.")
+        moment = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if day == "tomorrow" or (not day and moment <= now):
+            moment += timedelta(days=1)
+        return moment
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise OrinError(
+            f"Can't read {text!r} as a time. Try 17:00, `tomorrow 9:30`, `in 30m` or an ISO time."
+        ) from error
+    return moment if moment.tzinfo else moment.replace(tzinfo=now.tzinfo)
+
+
+@app.command()
+def remind(
+    text: Annotated[list[str], typer.Argument(help="what to be reminded of")],
+    at: Annotated[str, typer.Option(help="17:00, `tomorrow 9:30`, `in 30m` or an ISO time")],
+) -> None:
+    """Have Orin remind you of something, on Telegram, at a time in this machine's zone."""
+    message = " ".join(text).strip()
+    if not message:
+        raise fail("Nothing to be reminded of.")
+    with client_for(config_file.load()) as client:
+        try:
+            reminder = client.add_reminder(message, parse_when(at).isoformat())
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Reminder {reminder['id']} set for {reminder['due']}.")
+
+
+reminders_app = typer.Typer(help="See, snooze and delete reminders.")
+app.add_typer(reminders_app, name="reminders")
+
+
+@reminders_app.callback(invoke_without_command=True)
+def reminders_list(context: typer.Context) -> None:
+    """List the reminders still to come, and the last few sent."""
+    if context.invoked_subcommand is not None:
+        return
+    with client_for(config_file.load()) as client:
+        try:
+            items = client.reminders()
+        except OrinError as error:
+            raise fail(str(error)) from error
+    if not items:
+        out.print('No reminders. Try `orin remind "call the bank" --at 17:00`.')
+        return
+    table = Table(title="Reminders", title_justify="left")
+    for column in ("id", "due", "text", "state"):
+        table.add_column(column)
+    for item in items:
+        state = (
+            "waiting"
+            if item["sent_at"] is None
+            else ("sent" if item["delivered"] else "not delivered")
+        )
+        table.add_row(item["id"], item["due"], item["text"], state)
+    out.print(table)
+
+
+@reminders_app.command("snooze")
+def reminders_snooze(
+    reminder_id: Annotated[str, typer.Argument(help="id from `orin reminders`")],
+    until: Annotated[str, typer.Option(help="17:00, `tomorrow 9:30`, `in 30m` or an ISO time")],
+) -> None:
+    """Move a reminder to a later time; a sent one comes back."""
+    with client_for(config_file.load()) as client:
+        try:
+            reminder = client.snooze_reminder(reminder_id, parse_when(until).isoformat())
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Reminder {reminder['id']} moved to {reminder['due']}.")
+
+
+@reminders_app.command("delete")
+def reminders_delete(
+    reminder_id: Annotated[str, typer.Argument(help="id from `orin reminders`")],
+) -> None:
+    """Delete a reminder."""
+    with client_for(config_file.load()) as client:
+        try:
+            client.delete_reminder(reminder_id)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Deleted reminder {reminder_id}.")
 
 
 memory_app = typer.Typer(help="See and export what Orin remembers.", no_args_is_help=True)

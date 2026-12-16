@@ -25,6 +25,7 @@ import { CallSlip } from './components/CallSlip'
 import { Composer } from './components/Composer'
 import { Cord } from './components/Cord'
 import { JackField } from './components/JackField'
+import { MemoryPanel } from './components/MemoryPanel'
 import { OperatorKey } from './components/OperatorKey'
 import type { ReplayLine } from './replay'
 import type { Target, Turn } from './types'
@@ -60,6 +61,7 @@ function App() {
   const [replay, setReplay] = useState<ReplayLine | null>(null)
   const [unlocking, setUnlocking] = useState(false)
   const [sessionRequired, setSessionRequired] = useState(false)
+  const [memoryOpen, setMemoryOpen] = useState(false)
   const line = useRef<Line>(LIVE_LINE)
 
   const boardRef = useRef<HTMLDivElement>(null)
@@ -202,6 +204,12 @@ function App() {
     }
   }
 
+  const closeMemory = useCallback(() => setMemoryOpen(false), [])
+  const memoryLocked = useCallback(() => {
+    setMemoryOpen(false)
+    setLock('locked')
+  }, [])
+
   async function lockBoard() {
     try {
       await endSession()
@@ -294,6 +302,7 @@ function App() {
         registerSocket={registerSocket}
         onLock={sessionRequired ? () => void lockBoard() : undefined}
         lockDisabled={busy}
+        onMemory={replay ? undefined : () => setMemoryOpen(true)}
       />
 
       <main className="exchange">
@@ -338,6 +347,9 @@ function App() {
         <Composer busy={busy} onSend={(message) => void send(message)} />
       </main>
 
+      {memoryOpen && (
+        <MemoryPanel onClose={closeMemory} onLocked={memoryLocked} />
+      )}
       <Cord boardRef={boardRef} logRef={logRef} socket={socket} plug={plug} patchKey={patchKey} />
       <output className="visually-hidden" aria-live="polite">
         {announcement}

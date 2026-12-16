@@ -392,3 +392,21 @@ async def test_roles_limits_timeouts_and_outcomes(store: PostgresStore):
     assert await store.overdue_handoffs(later, 10) == []
     assert other.deadline is None
     assert done is not None and done.outcome == outcome
+
+
+async def test_role_less_work_adopts_a_role_and_waiting_work_pages(store: PostgresStore):
+    await store.create_agent("grok", "Grok", "hash", ["read", "write"], [])
+    await store.create_agent("codex", "Codex", "hash-2", ["read", "write"], [])
+    for n in range(3):
+        await store.create_handoff(f"h{n}", "grok", f"Task {n}", "why", [], status="waiting")
+    limits = {"timeout_minutes": 60, "max_steps": 3}
+
+    adopted = await store.assign_handoff("h0", "codex", "free", adopt=("coding", limits))
+    kept = await store.assign_handoff("h0", "grok", "back", adopt=("writing", {}))
+    second_page = await store.list_handoffs(["waiting"], 1, oldest_first=True, offset=1)
+
+    assert adopted is not None and (adopted.role, adopted.limits) == ("coding", limits)
+    assert adopted.deadline is not None
+    # A handoff that already has a role keeps it.
+    assert kept is not None and (kept.role, kept.limits) == ("coding", limits)
+    assert [h.id for h in second_page] == ["h2"]

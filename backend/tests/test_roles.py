@@ -2,12 +2,16 @@
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from orin import handoffs as handoffs_module
+from orin.chat import Orchestrator
 from orin.db import SQLiteStore, Store
 from orin.handoffs import (
     NoAgent,
+    clear_limit,
     dispatch_waiting,
     expire_overdue,
     hand_off,
@@ -23,6 +27,7 @@ from orin.roles import (
     over_budget,
     save_roles,
 )
+from orin.router import AgentOption, RoleOption
 
 CODING = Role(
     name="coding",
@@ -107,6 +112,56 @@ async def test_work_with_no_role_skips_role_agents_only_when_named(store: Store)
     assert handoff.limits == {"timeout_minutes": DEFAULT_TIMEOUT_MINUTES}
     # Naming a role agent runs the work under that agent's role.
     assert (named.agent_id, named.role) == ("claude", "writing")
+
+
+async def test_role_less_work_picked_for_a_specialist_runs_under_its_role(store: Store):
+    await mark_limited(store, "grok")
+
+    handoff = await hand_off(store, "Look this up", "needs the web")
+
+    assert (handoff.agent_id, handoff.role) == ("claude", "writing")
+
+
+async def test_waiting_role_less_work_takes_the_role_of_the_agent_it_goes_to(store: Store):
+    for agent_id in ("grok", "claude", "codex"):
+        await mark_limited(store, agent_id)
+    waiting = await hand_off(store, "Tidy the repo", "needs the repo")
+    assert (waiting.status, waiting.role) == ("waiting", None)
+
+    await clear_limit(store, "codex")
+
+    current = await store.handoff(waiting.id)
+    assert current is not None
+    assert (current.agent_id, current.role) == ("codex", "coding")
+    assert current.limits["max_steps"] == 3
+
+
+async def test_dispatch_reaches_work_behind_a_batch_no_agent_can_take(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(handoffs_module, "DISPATCH_BATCH", 2)
+    for agent_id in ("grok", "claude", "codex"):
+        await mark_limited(store, agent_id)
+    for n in range(3):
+        await hand_off(store, f"Fix bug {n}", "needs the repo", role="coding")
+    writing = await hand_off(store, "Draft the update", "needs your notes", role="writing")
+
+    await clear_limit(store, "claude")
+
+    current = await store.handoff(writing.id)
+    assert current is not None and (current.status, current.agent_id) == ("open", "claude")
+
+
+async def test_a_role_is_offered_when_only_a_generalist_is_free(store: Store):
+    await mark_limited(store, "codex")
+    none: Any = None
+    orchestrator = Orchestrator(none, none, store, none)
+
+    options = await orchestrator._agent_options()  # pyright: ignore[reportPrivateUsage]
+
+    assert AgentOption("grok", "Grok", ()) in options
+    assert RoleOption("coding", CODING.description, ("Grok",)) in options
+    assert RoleOption("writing", WRITING.description, ("Claude",)) in options
 
 
 async def test_with_no_roles_set_every_agent_takes_any_work(tmp_path: Path):

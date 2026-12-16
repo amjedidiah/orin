@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 import httpx
 
 from orin.config import Settings
-from orin.crypto import NoKey, Unreadable, can_seal, seal, unseal
+from orin.crypto import NoKey, Unreadable, can_seal, reseal_secret, seal, unseal
 from orin.db import Store
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -135,6 +135,15 @@ async def finish_connect(
         await store.kv_set(TOKEN_KEY, seal(settings, refresh))
     except NoKey as error:
         raise CalendarError(str(error)) from error
+
+
+async def reseal_token(store: Store, settings: Settings) -> bool:
+    """Seal the stored calendar access with the current key; False when none is stored."""
+    sealed = await store.kv_get(TOKEN_KEY)
+    if sealed is None:
+        return False
+    await store.kv_set(TOKEN_KEY, reseal_secret(settings, sealed))
+    return True
 
 
 async def _refresh_token(store: Store, settings: Settings) -> str:

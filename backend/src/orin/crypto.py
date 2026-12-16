@@ -55,6 +55,14 @@ def unseal(settings: Settings, sealed: str) -> str:
         raise Unreadable("this value was sealed with another key") from error
 
 
+def reseal_secret(settings: Settings, sealed: str) -> str:
+    """A secret sealed by `seal`, sealed again with the current key (for a key rotation)."""
+    try:
+        return _fernet(settings).rotate(sealed.encode()).decode()
+    except InvalidToken as error:
+        raise Unreadable("a stored secret was sealed with a key Orin doesn't have") from error
+
+
 # Sealed database text starts with this, so plain rows written before a key was set (or with
 # none) still read as they are, and a rotation can tell which rows to re-seal.
 SEALED = "orin:sealed:"
@@ -65,33 +73,36 @@ class Cipher:
 
     With no key it is off: text is stored as is, and sealed text can't be read. Older keys in
     ORIN_OLD_ENCRYPTION_KEYS still open what they sealed, so a key can be rotated (see
-    scripts/rotate_key.py), while new text is always sealed with the current key.
+    scripts/rotate_key.py), while new text is always sealed with the current key. Old keys
+    alone never seal anything: with no current key, they only read.
     """
 
-    def __init__(self, keys: list[str] | None = None) -> None:
+    def __init__(self, keys: list[str] | None = None, current: bool = True) -> None:
         keys = [key for key in (keys or []) if key]
         try:
             fernets = [Fernet(key.encode()) for key in keys]
         except ValueError as error:
             raise NoKey("an encryption key isn't a valid Fernet key") from error
-        self._current = fernets[0] if fernets else None
+        # `current=False`: every key is a retired one, so nothing new is sealed with it.
+        self._current = fernets[0] if fernets and current else None
         self._fernet = MultiFernet(fernets) if fernets else None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "Cipher":
         current = settings.orin_encryption_key
         old = settings.orin_old_encryption_keys
-        keys = [current.get_secret_value()] if current else []
+        keys = [current.get_secret_value()] if current and current.get_secret_value() else []
+        has_current = bool(keys)
         if old:
             keys += [key.strip() for key in old.get_secret_value().split(",") if key.strip()]
-        return cls(keys)
+        return cls(keys, current=has_current)
 
     @property
     def on(self) -> bool:
-        return self._fernet is not None
+        return self._current is not None
 
     def seal(self, text: str) -> str:
-        if self._fernet is None:
+        if self._current is None or self._fernet is None:
             return text
         return SEALED + self._fernet.encrypt(text.encode()).decode()
 
@@ -107,7 +118,7 @@ class Cipher:
 
     def reseal(self, value: str) -> str:
         """`value` sealed with the current key: plain text is sealed, older keys' re-sealed."""
-        if self._fernet is None:
+        if self._current is None or self._fernet is None:
             return value
         if not value.startswith(SEALED):
             return self.seal(value)

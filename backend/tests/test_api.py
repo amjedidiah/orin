@@ -36,6 +36,7 @@ async def test_health(client: AsyncClient):
         "status": "ok",
         "meta_api": "ok",
         "open_weights_hosts": ["baseten"],
+        "encryption": "off",
     }
 
 

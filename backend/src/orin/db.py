@@ -21,6 +21,7 @@ from typing import Any, Protocol
 import aiosqlite
 import asyncpg
 
+from orin.crypto import PLAIN, Cipher, Unreadable
 from orin.privacy import HEALTH, NOT_SENSITIVE, health_category, withheld
 from orin.semantic import Embedder, EmbeddingError, vector_literal
 
@@ -61,10 +62,18 @@ FACTS_HAVE_CATEGORY = (
 )
 
 
-def health_fact_ids(rows: Iterable[Any]) -> list[str]:
+def health_fact_ids(rows: Iterable[Any], cipher: Cipher = PLAIN) -> list[str]:
     """Ids of the (id, text) rows whose text reads as health. Checked here, not in SQL, so
-    it matches what `health_category` tags on new facts."""
-    return [row[0] for row in rows if health_category(row[1])]
+    it matches what `health_category` tags on new facts, and sealed text can be opened."""
+    ids = []
+    for row in rows:
+        try:
+            text = cipher.open(row[1])
+        except Unreadable:
+            continue  # sealed with a key Orin doesn't have: leave it untagged
+        if health_category(text):
+            ids.append(row[0])
+    return ids
 
 
 SQLITE_SCHEMA = """
@@ -322,16 +331,16 @@ def now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _conversation(row: Any) -> Conversation:
+def _conversation(row: Any, cipher: Cipher = PLAIN) -> Conversation:
     """`row` is an aiosqlite.Row or an asyncpg.Record; both support row["column"]."""
     return Conversation(
         id=row["id"],
         number=row["event_cursor"],
         source=row["source"],
-        prompt=row["prompt"],
-        response=row["response"],
-        route=json.loads(row["route"]),
-        steps=json.loads(row["steps"]),
+        prompt=cipher.open(row["prompt"]),
+        response=cipher.open(row["response"]),
+        route=json.loads(cipher.open(row["route"])),
+        steps=json.loads(cipher.open(row["steps"])),
         created_at=row["created_at"],
     )
 
@@ -513,11 +522,11 @@ def _progress(row: Any) -> ProgressNote:
     )
 
 
-def _fact(row: Any) -> Fact:
+def _fact(row: Any, cipher: Cipher = PLAIN) -> Fact:
     return Fact(
         row["id"],
         row["kind"],
-        row["text"],
+        cipher.open(row["text"]),
         row["source"],
         row["updated_at"],
         row["category"],
@@ -525,10 +534,10 @@ def _fact(row: Any) -> Fact:
     )
 
 
-def _feed_item(row: Any) -> FeedItem:
+def _feed_item(row: Any, cipher: Cipher = PLAIN) -> FeedItem:
     """A row of `events` left-joined to `conversations` (prompt, response may be NULL)."""
     if row["type"] == "note":
-        payload = json.loads(row["payload"])
+        payload = json.loads(cipher.open(row["payload"]))
         body: dict[str, Any]
         if "forgets" in payload:
             # The owner deleted this fact: drop every note that named it.
@@ -542,7 +551,10 @@ def _feed_item(row: Any) -> FeedItem:
                 # A correction: the notes at these cursors are gone and this text replaces them.
                 body["replaces"] = payload["replaces"]
     else:
-        body = {"prompt": row["prompt"] or "", "response": row["response"] or ""}
+        body = {
+            "prompt": cipher.open(row["prompt"] or ""),
+            "response": cipher.open(row["response"] or ""),
+        }
     return FeedItem(row["cursor"], row["type"], row["source"], row["created_at"], body)
 
 
@@ -555,8 +567,8 @@ class VaultFile:
     updated_at: str
 
 
-def _vault_item(row: Any) -> FeedItem:
-    body = {"path": row["path"], "text": row["text"]}
+def _vault_item(row: Any, cipher: Cipher = PLAIN) -> FeedItem:
+    body = {"path": row["path"], "text": cipher.open(row["text"])}
     return FeedItem(0, "vault", "vault", row["updated_at"], body)
 
 
@@ -612,6 +624,15 @@ WRITE_SCOPE = "write"
 FEED_TYPES = ("conversation", "note")
 FEED_LOCK = 0x6F72696E  # "orin"
 
+# What a key seals: each table's row key and its text columns (see `orin.crypto.Cipher`).
+SEALED_COLUMNS = (
+    ("conversations", "id", ("prompt", "response", "route", "steps")),
+    ("facts", "id", ("text",)),
+    ("profile", "key", ("value",)),
+    ("events", "cursor", ("payload",)),
+    ("vault_chunks", "id", ("text",)),
+)
+
 FEED_SELECT = (
     "SELECT e.cursor, e.type, e.source, e.payload, e.created_at, c.prompt, c.response"
     " FROM events e LEFT JOIN conversations c ON c.event_cursor = e.cursor"
@@ -619,7 +640,15 @@ FEED_SELECT = (
 
 
 class Store(Protocol):
+    # Seals memory and conversation text, when ORIN_ENCRYPTION_KEY is set.
+    cipher: Cipher
+
     async def init(self) -> None: ...
+
+    async def reseal(self) -> int:
+        """Seal every memory and conversation text with the current key: plain text written
+        before a key was set, and text an older key sealed. Returns how many rows changed."""
+        ...
 
     async def save_conversation(
         self,
@@ -926,8 +955,9 @@ class Store(Protocol):
 
 
 class SQLiteStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, cipher: Cipher = PLAIN) -> None:
         self.path = path
+        self.cipher = cipher
         self._ready = False
 
     @asynccontextmanager
@@ -938,7 +968,34 @@ class SQLiteStore:
             await db.execute("PRAGMA foreign_keys = ON")
             # SQLite's LIKE ignores case only for ASCII; search folds both sides with this.
             await db.create_function("orin_fold", 1, fold, deterministic=True)
+            # Search opens sealed text inside the query; text it can't open matches nothing.
+            await db.create_function("orin_open", 1, self._sql_open, deterministic=True)
             yield db
+
+    async def reseal(self) -> int:
+        changed = 0
+        for table, key, columns in SEALED_COLUMNS:
+            async with self._connect() as db:
+                db.row_factory = aiosqlite.Row
+                await db.execute("BEGIN IMMEDIATE")
+                rows = await db.execute_fetchall(f"SELECT {key}, {', '.join(columns)} FROM {table}")
+                for row in rows:
+                    new = [self.cipher.reseal(row[c]) if row[c] else row[c] for c in columns]
+                    if new == [row[c] for c in columns]:
+                        continue
+                    sets = ", ".join(f"{c} = ?" for c in columns)
+                    await db.execute(f"UPDATE {table} SET {sets} WHERE {key} = ?", (*new, row[key]))
+                    changed += 1
+                await db.commit()
+        return changed
+
+    def _sql_open(self, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        try:
+            return self.cipher.open(value)
+        except Unreadable:
+            return ""
 
     async def init(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -959,7 +1016,7 @@ class SQLiteStore:
                 )
                 await db.executemany(
                     "UPDATE facts SET category = ? WHERE id = ?",
-                    [(HEALTH, fact_id) for fact_id in health_fact_ids(rows)],
+                    [(HEALTH, fact_id) for fact_id in health_fact_ids(rows, self.cipher)],
                 )
             await db.commit()
         self._ready = True
@@ -980,8 +1037,8 @@ class SQLiteStore:
             await db.commit()
         return event_cursor
 
-    @staticmethod
     async def _insert_event(
+        self,
         db: aiosqlite.Connection,
         type: str,
         source: str,
@@ -990,7 +1047,7 @@ class SQLiteStore:
     ) -> int:
         cursor = await db.execute(
             "INSERT INTO events (type, source, payload, created_at) VALUES (?, ?, ?, ?)",
-            (type, source, json.dumps(payload), created_at or now()),
+            (type, source, self.cipher.seal(json.dumps(payload)), created_at or now()),
         )
         assert cursor.lastrowid is not None
         return cursor.lastrowid
@@ -1015,10 +1072,10 @@ class SQLiteStore:
             (
                 conversation_id,
                 source,
-                prompt,
-                response,
-                json.dumps(route),
-                json.dumps(steps),
+                self.cipher.seal(prompt),
+                self.cipher.seal(response),
+                self.cipher.seal(json.dumps(route)),
+                self.cipher.seal(json.dumps(steps)),
                 event_cursor,
                 created_at,
             ),
@@ -1038,7 +1095,7 @@ class SQLiteStore:
             f"SELECT * FROM conversations {where} ORDER BY event_cursor DESC LIMIT ?",
             (*params, limit),
         )
-        return [_conversation(row) for row in rows]
+        return [_conversation(row, self.cipher) for row in rows]
 
     async def save_image(self, name: str, data: bytes) -> None:
         async with self._connect() as db:
@@ -1255,7 +1312,7 @@ class SQLiteStore:
                 (
                     fact.id,
                     kind,
-                    text,
+                    self.cipher.seal(text),
                     source,
                     json.dumps([cursor]),
                     fact.updated_at,
@@ -1267,7 +1324,7 @@ class SQLiteStore:
 
     async def profile(self) -> dict[str, str]:
         rows = await self._fetch("SELECT key, value FROM profile ORDER BY key")
-        return {row["key"]: row["value"] for row in rows}
+        return {row["key"]: self.cipher.open(row["value"]) for row in rows}
 
     async def replace_profile(self, profile: dict[str, str]) -> None:
         stamp = now()
@@ -1276,7 +1333,7 @@ class SQLiteStore:
             await db.execute("DELETE FROM profile")
             await db.executemany(
                 "INSERT INTO profile (key, value, updated_at) VALUES (?, ?, ?)",
-                [(key, value, stamp) for key, value in profile.items()],
+                [(key, self.cipher.seal(value), stamp) for key, value in profile.items()],
             )
             await db.commit()
 
@@ -1288,11 +1345,11 @@ class SQLiteStore:
             " ORDER BY updated_at DESC, id LIMIT ?",
             (stamp, stamp, stamp, last_id, limit),
         )
-        return [_fact(row) for row in rows]
+        return [_fact(row, self.cipher) for row in rows]
 
     async def fact(self, fact_id: str) -> Fact | None:
         rows = await self._fetch("SELECT * FROM facts WHERE id = ? AND deleted = 0", (fact_id,))
-        return _fact(rows[0]) if rows else None
+        return _fact(rows[0], self.cipher) if rows else None
 
     async def fact_by_cursor(self, cursor: int) -> Fact | None:
         rows = await self._fetch(
@@ -1300,7 +1357,7 @@ class SQLiteStore:
             " WHERE c.value = ? AND facts.deleted = 0",
             (cursor,),
         )
-        return _fact(rows[0]) if rows else None
+        return _fact(rows[0], self.cipher) if rows else None
 
     async def _fact_cursors(self, db: aiosqlite.Connection, fact_id: str) -> list[int] | None:
         rows = list(
@@ -1340,11 +1397,18 @@ class SQLiteStore:
                 await db.execute_fetchall(
                     "UPDATE facts SET text = ?, source = ?, source_event_cursors = ?,"
                     " updated_at = ?, category = COALESCE(category, ?) WHERE id = ? RETURNING *",
-                    (text, source, json.dumps([note]), now(), health_category(text), fact_id),
+                    (
+                        self.cipher.seal(text),
+                        source,
+                        json.dumps([note]),
+                        now(),
+                        health_category(text),
+                        fact_id,
+                    ),
                 )
             )
             await db.commit()
-        return _fact(rows[0])
+        return _fact(rows[0], self.cipher)
 
     async def delete_fact(self, fact_id: str, source: str) -> bool:
         async with self._connect() as db:
@@ -1369,7 +1433,7 @@ class SQLiteStore:
             "SELECT * FROM facts WHERE kind = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT ?",
             (kind, limit),
         )
-        return [_fact(row) for row in rows]
+        return [_fact(row, self.cipher) for row in rows]
 
     async def feed_after(self, cursor: int, exclude_source: str, limit: int) -> list[FeedItem]:
         rows = await self._fetch(
@@ -1377,29 +1441,31 @@ class SQLiteStore:
             " AND e.source != ? ORDER BY e.cursor LIMIT ?",
             (cursor, exclude_source, limit),
         )
-        return [_feed_item(row) for row in rows]
+        return [_feed_item(row, self.cipher) for row in rows]
 
     async def search_memory(self, query: str, limit: int) -> list[FeedItem]:
         pattern = like_pattern(query.casefold())
         rows = await self._fetch(
             f"{FEED_SELECT} WHERE (e.type = 'note' AND e.cursor IN ("
             "  SELECT value FROM facts, json_each(facts.source_event_cursors)"
-            "  WHERE facts.deleted = 0 AND orin_fold(facts.text) LIKE ? ESCAPE '\\'))"
+            "  WHERE facts.deleted = 0 AND orin_fold(orin_open(facts.text)) LIKE ? ESCAPE '\\'))"
             " OR (e.type = 'conversation'"
-            "  AND (orin_fold(c.prompt) LIKE ? ESCAPE '\\'"
-            "   OR orin_fold(c.response) LIKE ? ESCAPE '\\'))"
+            "  AND (orin_fold(orin_open(c.prompt)) LIKE ? ESCAPE '\\'"
+            "   OR orin_fold(orin_open(c.response)) LIKE ? ESCAPE '\\'))"
             " ORDER BY e.cursor DESC LIMIT ?",
             (pattern, pattern, pattern, limit),
         )
         vault = await self._fetch(
             "SELECT v.path, v.text, f.updated_at FROM vault_chunks v"
             " JOIN vault_files f ON f.path = v.path"
-            " WHERE orin_fold(v.text) LIKE ? ESCAPE '\\'"
+            " WHERE orin_fold(orin_open(v.text)) LIKE ? ESCAPE '\\'"
             " ORDER BY f.updated_at DESC, v.path, v.position LIMIT ?",
             (pattern, limit),
         )
         return interleave(
-            [_feed_item(row) for row in rows], [_vault_item(row) for row in vault], limit=limit
+            [_feed_item(row, self.cipher) for row in rows],
+            [_vault_item(row, self.cipher) for row in vault],
+            limit=limit,
         )
 
     async def related_facts(self, query: str, limit: int) -> list[Fact] | None:
@@ -1419,7 +1485,7 @@ class SQLiteStore:
             )
             await db.executemany(
                 "INSERT INTO vault_chunks (path, position, text) VALUES (?, ?, ?)",
-                [(path, n, text) for n, text in enumerate(chunks)],
+                [(path, n, self.cipher.seal(text)) for n, text in enumerate(chunks)],
             )
             await db.commit()
 
@@ -1790,15 +1856,17 @@ CREATE TABLE IF NOT EXISTS embeddings (
 # What meaning search covers, with the text each vector is made from. A row whose digest no
 # longer matches its text (an edited fact) counts as missing and is embedded again.
 PENDING_EMBEDDINGS = """
-SELECT t.kind, t.ref, t.text FROM (
-    SELECT 'fact' AS kind, f.id AS ref, f.text AS text FROM facts f
+SELECT t.kind, t.ref, t.text, t.first, t.second FROM (
+    SELECT 'fact' AS kind, f.id AS ref, f.text AS text, f.text AS first, NULL AS second
+    FROM facts f
     -- A withheld health fact never goes to the embeddings provider.
     WHERE NOT f.deleted AND (f.category IS DISTINCT FROM 'health' OR f.shared = 1)
     UNION ALL
-    SELECT 'conversation', c.event_cursor::text, c.prompt || E'\\n\\n' || c.response
+    SELECT 'conversation', c.event_cursor::text, c.prompt || E'\\n\\n' || c.response,
+        c.prompt, c.response
     FROM conversations c
     UNION ALL
-    SELECT 'vault', v.id::text, v.text FROM vault_chunks v
+    SELECT 'vault', v.id::text, v.text, v.text, NULL FROM vault_chunks v
 ) AS t
 WHERE t.text <> '' AND NOT EXISTS (
     SELECT 1 FROM embeddings e
@@ -1847,10 +1915,12 @@ class PostgresStore:
         dsn: str,
         server_settings: dict[str, str] | None = None,
         embedder: Embedder | None = None,
+        cipher: Cipher = PLAIN,
     ) -> None:
         self.dsn = dsn
         self.server_settings = server_settings
         self.embedder = embedder
+        self.cipher = cipher
         self._vectors = False
         # "kind:ref:digest" of text the embeddings API refused, skipped until a restart.
         self._unembeddable: set[str] = set()
@@ -1893,7 +1963,7 @@ class PostgresStore:
             rows = await connection.fetch(
                 "SELECT id, text FROM facts WHERE NOT deleted AND category IS NULL"
             )
-            ids = health_fact_ids(rows)
+            ids = health_fact_ids(rows, self.cipher)
             if ids:
                 await connection.execute(
                     "UPDATE facts SET category = $1 WHERE id = ANY($2::text[])", HEALTH, ids
@@ -1921,23 +1991,34 @@ class PostgresStore:
             )
 
     async def _index_pending(self, pool: asyncpg.Pool, embedder: Embedder) -> None:
-        rows = await pool.fetch(
+        pending = await pool.fetch(
             PENDING_EMBEDDINGS, embedder.model, PENDING_LIMIT, sorted(self._unembeddable)
         )
+        # The digest is of the stored (maybe sealed) text; the vector is of the text itself.
+        rows, texts = [], []
+        for row in pending:
+            try:
+                parts = [
+                    self.cipher.open(p) for p in (row["first"], row["second"]) if p is not None
+                ]
+            except Unreadable:
+                continue  # sealed with a key Orin doesn't have: nothing to embed
+            rows.append(row)
+            texts.append("\n\n".join(parts))
         if not rows:
             return
         indexed: list[tuple[Any, list[float]]] = []
         try:
-            vectors = await embedder.embed([row["text"] for row in rows])
+            vectors = await embedder.embed(texts)
             indexed = list(zip(rows, vectors, strict=True))
         except EmbeddingError as error:
             if len(rows) == 1:
                 raise
             # Find the inputs the API refuses, so they don't hold back the rest.
             refused: list[Any] = []
-            for row in rows:
+            for row, text in zip(rows, texts, strict=True):
                 try:
-                    [vector] = await embedder.embed([row["text"]])
+                    [vector] = await embedder.embed([text])
                     indexed.append((row, vector))
                 except EmbeddingError:
                     refused.append(row)
@@ -1993,14 +2074,14 @@ class PostgresStore:
             " AND e.type IN ('conversation', 'note')",
             cursors + list(fact_cursor.values()),
         )
-        by_cursor = {row["cursor"]: _feed_item(row) for row in events}
+        by_cursor = {row["cursor"]: _feed_item(row, self.cipher) for row in events}
         chunk_ids = [int(ref) for kind, ref in hits if kind == "vault"]
         chunks = await pool.fetch(
             "SELECT v.id, v.path, v.text, f.updated_at FROM vault_chunks v"
             " JOIN vault_files f ON f.path = v.path WHERE v.id = ANY($1::bigint[])",
             chunk_ids,
         )
-        by_chunk = {str(row["id"]): _vault_item(row) for row in chunks}
+        by_chunk = {str(row["id"]): _vault_item(row, self.cipher) for row in chunks}
         found: list[FeedItem] = []
         for kind, ref in hits:
             if kind == "fact" and ref in fact_cursor:
@@ -2033,8 +2114,8 @@ class PostgresStore:
                 connection, conversation_id, prompt, response, route, steps, source
             )
 
-    @staticmethod
     async def _insert_event(
+        self,
         connection: Any,
         type: str,
         source: str,
@@ -2050,7 +2131,7 @@ class PostgresStore:
             " VALUES ($1, $2, $3, $4) RETURNING cursor",
             type,
             source,
-            json.dumps(payload),
+            self.cipher.seal(json.dumps(payload)),
             created_at or now(),
         )
         return int(cursor)
@@ -2076,10 +2157,10 @@ class PostgresStore:
             " VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             conversation_id,
             source,
-            prompt,
-            response,
-            json.dumps(route),
-            json.dumps(steps),
+            self.cipher.seal(prompt),
+            self.cipher.seal(response),
+            self.cipher.seal(json.dumps(route)),
+            self.cipher.seal(json.dumps(steps)),
             event_cursor,
             created_at,
         )
@@ -2095,7 +2176,7 @@ class PostgresStore:
             limit,
             source,
         )
-        return [_conversation(row) for row in rows]
+        return [_conversation(row, self.cipher) for row in rows]
 
     async def save_image(self, name: str, data: bytes) -> None:
         pool = await self._get_pool()
@@ -2321,7 +2402,7 @@ class PostgresStore:
                 " (id, kind, text, source, source_event_cursors, updated_at, category)"
                 " VALUES ($1, $6, $2, $3, $4, $5, $7)",
                 fact.id,
-                text,
+                self.cipher.seal(text),
                 source,
                 json.dumps([cursor]),
                 fact.updated_at,
@@ -2333,7 +2414,7 @@ class PostgresStore:
     async def profile(self) -> dict[str, str]:
         pool = await self._get_pool()
         rows = await pool.fetch("SELECT key, value FROM profile ORDER BY key")
-        return {row["key"]: row["value"] for row in rows}
+        return {row["key"]: self.cipher.open(row["value"]) for row in rows}
 
     async def replace_profile(self, profile: dict[str, str]) -> None:
         stamp = now()
@@ -2343,7 +2424,7 @@ class PostgresStore:
             await connection.execute("DELETE FROM profile")
             await connection.executemany(
                 "INSERT INTO profile (key, value, updated_at) VALUES ($1, $2, $3)",
-                [(key, value, stamp) for key, value in profile.items()],
+                [(key, self.cipher.seal(value), stamp) for key, value in profile.items()],
             )
 
     async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
@@ -2357,12 +2438,12 @@ class PostgresStore:
             last_id,
             limit,
         )
-        return [_fact(row) for row in rows]
+        return [_fact(row, self.cipher) for row in rows]
 
     async def fact(self, fact_id: str) -> Fact | None:
         pool = await self._get_pool()
         row = await pool.fetchrow("SELECT * FROM facts WHERE id = $1 AND NOT deleted", fact_id)
-        return _fact(row) if row else None
+        return _fact(row, self.cipher) if row else None
 
     async def fact_by_cursor(self, cursor: int) -> Fact | None:
         pool = await self._get_pool()
@@ -2371,7 +2452,7 @@ class PostgresStore:
             " AND NOT deleted",
             cursor,
         )
-        return _fact(row) if row else None
+        return _fact(row, self.cipher) if row else None
 
     @staticmethod
     async def _fact_cursors(connection: Any, fact_id: str) -> list[int] | None:
@@ -2395,7 +2476,7 @@ class PostgresStore:
             )
             if row is not None and withheld(category, shared) and self.embedder is not None:
                 await self._drop_embeddings(connection, "fact", [fact_id])
-        return _fact(row) if row else None
+        return _fact(row, self.cipher) if row else None
 
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         pool = await self._get_pool()
@@ -2414,14 +2495,14 @@ class PostgresStore:
             row = await connection.fetchrow(
                 "UPDATE facts SET text = $1, source = $5, source_event_cursors = $2,"
                 " updated_at = $3, category = COALESCE(category, $6) WHERE id = $4 RETURNING *",
-                text,
+                self.cipher.seal(text),
                 json.dumps([note]),
                 now(),
                 fact_id,
                 source,
                 health_category(text),
             )
-        return _fact(row)
+        return _fact(row, self.cipher)
 
     async def delete_fact(self, fact_id: str, source: str) -> bool:
         pool = await self._get_pool()
@@ -2448,7 +2529,7 @@ class PostgresStore:
             kind,
             limit,
         )
-        return [_fact(row) for row in rows]
+        return [_fact(row, self.cipher) for row in rows]
 
     async def feed_after(self, cursor: int, exclude_source: str, limit: int) -> list[FeedItem]:
         pool = await self._get_pool()
@@ -2459,9 +2540,74 @@ class PostgresStore:
             exclude_source,
             limit,
         )
-        return [_feed_item(row) for row in rows]
+        return [_feed_item(row, self.cipher) for row in rows]
 
-    async def search_memory(self, query: str, limit: int) -> list[FeedItem]:
+    async def reseal(self) -> int:
+        pool = await self._get_pool()
+        changed = 0
+        for table, key, columns in SEALED_COLUMNS:
+            async with pool.acquire() as connection, connection.transaction():
+                await connection.execute(f"LOCK TABLE {table} IN EXCLUSIVE MODE")
+                rows = await connection.fetch(f"SELECT {key}, {', '.join(columns)} FROM {table}")
+                for row in rows:
+                    new = [self.cipher.reseal(row[c]) if row[c] else row[c] for c in columns]
+                    if new == [row[c] for c in columns]:
+                        continue
+                    sets = ", ".join(f"{c} = ${n}" for n, c in enumerate(columns, 1))
+                    await connection.execute(
+                        f"UPDATE {table} SET {sets} WHERE {key} = ${len(columns) + 1}",
+                        *new,
+                        row[key],
+                    )
+                    changed += 1
+        return changed
+
+    async def _sealed_word_search(self, query: str, limit: int) -> list[FeedItem]:
+        """Sealed text can't be matched in SQL, so it is opened and matched here. That reads
+        every row, which is fine for one person's memory."""
+        needle = query.casefold()
+
+        def has(value: str | None) -> bool:
+            try:
+                return value is not None and needle in self.cipher.open(value).casefold()
+            except Unreadable:
+                return False
+
+        pool = await self._get_pool()
+        facts = await pool.fetch("SELECT text, source_event_cursors FROM facts WHERE NOT deleted")
+        cursors = {
+            int(cursor)
+            for row in facts
+            if has(row["text"])
+            for cursor in json.loads(row["source_event_cursors"])
+        }
+        conversations = await pool.fetch("SELECT event_cursor, prompt, response FROM conversations")
+        cursors |= {
+            row["event_cursor"]
+            for row in conversations
+            if has(row["prompt"]) or has(row["response"])
+        }
+        rows = await pool.fetch(
+            f"{FEED_SELECT} WHERE e.cursor = ANY($1::bigint[])"
+            " AND e.type IN ('conversation', 'note') ORDER BY e.cursor DESC LIMIT $2",
+            sorted(cursors),
+            limit,
+        )
+        chunks = await pool.fetch(
+            "SELECT v.path, v.text, f.updated_at FROM vault_chunks v"
+            " JOIN vault_files f ON f.path = v.path"
+            " ORDER BY f.updated_at DESC, v.path, v.position"
+        )
+        vault = [row for row in chunks if has(row["text"])][:limit]
+        return interleave(
+            [_feed_item(row, self.cipher) for row in rows],
+            [_vault_item(row, self.cipher) for row in vault],
+            limit=limit,
+        )
+
+    async def _word_search(self, query: str, limit: int) -> list[FeedItem]:
+        if self.cipher.on:
+            return await self._sealed_word_search(query, limit)
         pool = await self._get_pool()
         rows = await pool.fetch(
             f"{FEED_SELECT} WHERE (e.type = 'note' AND e.cursor IN ("
@@ -2481,9 +2627,15 @@ class PostgresStore:
             like_pattern(query),
             limit,
         )
-        words = interleave(
-            [_feed_item(row) for row in rows], [_vault_item(row) for row in vault], limit=limit
+        return interleave(
+            [_feed_item(row, self.cipher) for row in rows],
+            [_vault_item(row, self.cipher) for row in vault],
+            limit=limit,
         )
+
+    async def search_memory(self, query: str, limit: int) -> list[FeedItem]:
+        words = await self._word_search(query, limit)
+        await self._get_pool()
         if not self._vectors:
             return words
         try:
@@ -2509,7 +2661,7 @@ class PostgresStore:
         rows = await pool.fetch(
             "SELECT * FROM facts WHERE id = ANY($1::text[]) AND NOT deleted", ids
         )
-        by_id = {row["id"]: _fact(row) for row in rows}
+        by_id = {row["id"]: _fact(row, self.cipher) for row in rows}
         return [by_id[ref] for ref in ids if ref in by_id]
 
     async def vault_files(self) -> list[VaultFile]:
@@ -2534,7 +2686,7 @@ class PostgresStore:
             )
             await connection.executemany(
                 "INSERT INTO vault_chunks (path, position, text) VALUES ($1, $2, $3)",
-                [(path, n, text) for n, text in enumerate(chunks)],
+                [(path, n, self.cipher.seal(text)) for n, text in enumerate(chunks)],
             )
 
     async def remove_vault_files(self, paths: Sequence[str]) -> int:
@@ -2895,8 +3047,11 @@ class PostgresStore:
 
 
 def make_store(
-    database_url: str | None, sqlite_path: Path, embedder: Embedder | None = None
+    database_url: str | None,
+    sqlite_path: Path,
+    embedder: Embedder | None = None,
+    cipher: Cipher = PLAIN,
 ) -> Store:
     if database_url:
-        return PostgresStore(database_url, embedder=embedder)
-    return SQLiteStore(sqlite_path)
+        return PostgresStore(database_url, embedder=embedder, cipher=cipher)
+    return SQLiteStore(sqlite_path, cipher=cipher)

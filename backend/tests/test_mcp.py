@@ -946,3 +946,32 @@ async def test_a_plan_is_for_one_agent_only(hub: Hub, store: Store):
             files=[],
             commands=[],
         )
+
+
+# --- ops tools
+
+
+async def test_only_ops_agents_see_and_use_the_ops_tools(hub: Hub, store: Store):
+    ops_token = await hub.agent("planner")
+    await store.set_agent_role("planner", "ops")
+    other_token = await hub.agent("cursor")
+    ops_names = {"list_reminders", "create_reminder", "calendar_events", "create_calendar_event"}
+
+    ops_tools = {
+        t["name"] for t in (await hub.rpc(ops_token, "tools/list")).json()["result"]["tools"]
+    }
+    other_tools = {
+        t["name"] for t in (await hub.rpc(other_token, "tools/list")).json()["result"]["tools"]
+    }
+
+    assert ops_names <= ops_tools
+    assert not ops_names & other_tools
+    with pytest.raises(ToolRefused, match="ops role"):
+        await hub.call(other_token, "list_reminders")
+
+    at = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+    created = await hub.call(ops_token, "create_reminder", text="send the invoice", at=at)
+    listed = await hub.call(ops_token, "list_reminders")
+    assert [r["id"] for r in listed["reminders"]] == [created["id"]]
+    with pytest.raises(ToolRefused, match="isn't connected"):
+        await hub.call(ops_token, "calendar_events")

@@ -350,7 +350,7 @@ async def test_the_cron_route_needs_the_secret(client: AsyncClient, orchestrator
     right = await client.get("/api/cron/jobs", headers={"authorization": f"Bearer {SECRET}"})
 
     assert (missing.status_code, wrong.status_code) == (401, 401)
-    assert right.json() == {"ran": 0}
+    assert right.json() == {"ran": 0, "reminded": 0}
 
 
 async def test_the_cron_route_runs_due_jobs(
@@ -363,7 +363,7 @@ async def test_the_cron_route_runs_due_jobs(
 
     first = await client.post("/api/cron/jobs", headers=headers)
 
-    assert first.json() == {"ran": 1}
+    assert first.json() == {"ran": 1, "reminded": 0}
     assert len(gateway.route_prompts) == 1
 
 

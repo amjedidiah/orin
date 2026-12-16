@@ -28,6 +28,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Memory summaries on open weights and chat history import              | 3     | Planned |
 | Model and agent availability and handoff status on the board          | 3     | Done    |
 | Memory editor, voice input, installable web app                       | 3     | Planned |
+| Command line client with a local model fallback                       | 3     | Done    |
 
 ## Run it locally
 
@@ -39,7 +40,7 @@ From the repository root, start the backend in one terminal.
 cd backend
 uv sync
 cp .env.example .env      # set MODEL_API_KEY and either ORIN_OWNER_TOKEN or ORIN_LOCAL_OPEN=true
-uv run orin               # http://127.0.0.1:8000
+uv run orin serve         # http://127.0.0.1:8000
 ```
 
 For the Muse Spark Open fallback, set `BASETEN_BASE_URL` and `BASETEN_API_KEY` or `MODAL_BASE_URL` and `MODAL_API_KEY` in `backend/.env`.
@@ -68,6 +69,21 @@ uv run python scripts/agent.py revoke YOUR_AGENT_ID
 To connect, configure a Streamable HTTP MCP server in your client. Use `http://127.0.0.1:8000/mcp` locally or append `/mcp` to your deployed HTTPS URL. Configure the `Authorization: Bearer <token>` header with the token printed by `add`. Keep the token in your client's private configuration.
 
 A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
+
+## Use Orin from the terminal
+
+The `orin` command talks to a local or deployed Orin with an owner access token (see the next section):
+
+```sh
+uv tool install ./backend        # or: pipx install ./backend
+orin login                       # asks for the URL and token, checks them, saves them
+orin ask "what changed in FastAPI 0.16x?"
+git diff | orin ask "write a PR description"   # piped input goes with the prompt
+orin run "fix the flaky test" --agent codex-1a2b --follow
+orin status                      # agents, and handoffs still open
+```
+
+`ORIN_URL` and `ORIN_TOKEN` override the saved config. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
 
 ## Use Orin from scripts and apps
 

@@ -165,3 +165,40 @@ async def test_extra_deny_patterns_from_the_config_win(live: Orchestrator, tmp_p
 
     assert result.exit_code == 0, result.output
     assert [f.path for f in await live.store.vault_files()] == ["notes/groceries.txt"]
+
+
+def test_credential_files_are_denied_whatever_their_prefix():
+    assert denied("notes/gcp-credentials.yaml")
+    assert denied("notes/db-credential.txt")
+
+
+async def test_two_allowed_folders_cannot_share_a_name(live: Orchestrator, tmp_path: Path):
+    first = tmp_path / "a" / "notes"
+    second = tmp_path / "b" / "notes"
+    for folder in (first, second):
+        folder.mkdir(parents=True)
+        (folder / "x.md").write_text("synthetic")
+    assert runner.invoke(cli.app, ["vault", "allow", str(first)]).exit_code == 0
+
+    refused = runner.invoke(cli.app, ["vault", "allow", str(second)])
+
+    assert refused.exit_code == 1
+    assert "Rename one folder" in refused.stderr
+    config = tmp_path / "config.toml"
+    config.write_text(f'[vault]\nallow = ["{first}", "{second}"]\n')
+    assert runner.invoke(cli.app, ["vault", "sync", str(second)]).exit_code == 1
+    assert await live.store.vault_files() == []
+
+
+async def test_large_removals_go_in_batches(live: Orchestrator, monkeypatch: pytest.MonkeyPatch):
+    from orin.cli import client as client_module
+
+    monkeypatch.setattr(client_module, "REMOVE_BATCH", 2)
+    for n in range(5):
+        await live.store.put_vault_file(f"notes/{n}.md", "0" * 64, [f"note {n}"])
+
+    result = runner.invoke(cli.app, ["vault", "remove", "notes"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed 5 files" in result.stderr
+    assert await live.store.vault_files() == []

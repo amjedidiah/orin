@@ -31,7 +31,7 @@ DENY_NAMES = (
     ".pgpass",
     "known_hosts",
     "authorized_keys",
-    "credentials*",
+    "*credential*",
     "*secret*",
     "*token*",
     "*password*",

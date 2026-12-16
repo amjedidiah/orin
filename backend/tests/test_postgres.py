@@ -335,3 +335,13 @@ async def test_health_facts_are_tagged_and_can_be_shared(store: PostgresStore):
     edited = await store.update_fact(plain.id, "window seats, bad knee injury", "owner")
     assert edited is not None and edited.category == "health"
     assert await store.set_fact_privacy("missing", None, False) is None
+
+
+async def test_kv_claims_once(store: PostgresStore):
+    assert await store.kv_get("k") is None
+    assert await store.kv_claim("k", "first")
+    assert not await store.kv_claim("k", "second")
+    await store.kv_set("k", "third")
+    assert await store.kv_get("k") == "third"
+    await store.kv_delete("k")
+    assert await store.kv_get("k") is None

@@ -1,4 +1,12 @@
-import type { ChatEvent, HandoffDetail, StoredConversation, Target } from './types'
+import type {
+  ChatEvent,
+  Fact,
+  FactKind,
+  HandoffDetail,
+  Memory,
+  StoredConversation,
+  Target,
+} from './types'
 
 const LEGACY_TOKEN_KEY = 'orin.ownerToken'
 const LEGACY_TOKEN_COOKIE = 'orin_owner_token'
@@ -7,6 +15,7 @@ const JSON_HEADERS = { 'Content-Type': 'application/json' }
 export class Unauthorized extends Error {}
 export class RateLimited extends Error {}
 export class NotConfigured extends Error {}
+export class NotFound extends Error {}
 
 /** Earlier versions kept the raw owner token where page scripts could read it. Erase it. */
 export function forgetLegacyToken() {
@@ -23,6 +32,7 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
   if (response.status === 401) throw new Unauthorized()
   if (response.status === 429) throw new RateLimited()
   if (response.status === 503) throw new NotConfigured()
+  if (response.status === 404) throw new NotFound()
   if (!response.ok) throw new Error(`${path} failed with HTTP ${response.status}`)
   return response
 }
@@ -61,6 +71,41 @@ export async function cancelHandoff(id: string): Promise<HandoffDetail> {
   const response = await request(`/handoffs/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     body: JSON.stringify({ action: 'cancel' }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
+export async function fetchMemory(): Promise<Memory> {
+  return (await request('/memory')).json()
+}
+
+export async function addFact(text: string, kind: FactKind): Promise<Fact> {
+  const response = await request('/memory/facts', {
+    method: 'POST',
+    body: JSON.stringify({ text, kind }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
+export async function editFact(id: string, text: string): Promise<Fact> {
+  const response = await request(`/memory/facts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ text }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
+export async function deleteFact(id: string): Promise<void> {
+  await request(`/memory/facts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function saveProfile(profile: Record<string, string>): Promise<Memory> {
+  const response = await request('/memory/profile', {
+    method: 'PUT',
+    body: JSON.stringify({ profile }),
     headers: JSON_HEADERS,
   })
   return response.json()

@@ -27,7 +27,8 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Agent handoffs with automatic pickup and completion                   | 2     | Done    |
 | Memory summaries on open weights and chat history import              | 3     | Planned |
 | Model and agent availability and handoff status on the board          | 3     | Done    |
-| Memory editor, voice input, installable web app                       | 3     | Planned |
+| Memory editor in the web app and CLI, used as context for answers    | 3     | Done    |
+| Voice input, installable web app                                      | 3     | Planned |
 | Command line client with a local model fallback                       | 3     | Done    |
 
 ## Run it locally
@@ -81,7 +82,14 @@ orin ask "what changed in FastAPI 0.16x?"
 git diff | orin ask "write a PR description"   # piped input goes with the prompt
 orin run "fix the flaky test" --agent codex-1a2b --follow
 orin status                      # agents, and handoffs still open
+orin remember "prefers short answers"          # add --task for an open task
+orin memory list                 # the profile and every fact, with ids
+orin forget <id>                 # gone everywhere, agents included
+orin memory export -o memory.md  # everything as Markdown
+orin profile edit                # opens $EDITOR; nothing is kept on disk
 ```
+
+The profile and the facts most relevant to each request go to the answering model and to every handoff, marked as data and never as instructions. The web app's Memory button edits the same memory.
 
 `ORIN_URL` and `ORIN_TOKEN` override the saved config. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
 

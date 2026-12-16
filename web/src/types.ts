@@ -98,3 +98,18 @@ export type StoredConversation = {
   }[]
   created_at: string
 }
+
+export type FactKind = 'note' | 'task'
+
+export type Fact = {
+  id: string
+  kind: FactKind
+  text: string
+  source: string
+  updated_at: string
+}
+
+export type Memory = {
+  profile: Record<string, string>
+  facts: Fact[]
+}

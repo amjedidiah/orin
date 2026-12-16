@@ -205,6 +205,18 @@ async def test_hosted_cookie_is_secure_with_a_host_prefix(
     assert "Secure" in cookie
 
 
+async def test_https_behind_a_proxy_still_gets_a_secure_cookie(
+    client: AsyncClient, orchestrator: Orchestrator, owner_token: str
+):
+    # Self-hosted behind Tailscale serve: TLS ends at the proxy, the API sees plain HTTP.
+    orchestrator.settings.orin_public_url = "https://orin.example-tailnet.ts.net"
+
+    cookie = (await log_in(client)).headers["set-cookie"]
+
+    assert cookie.startswith("__Host-orin_session=")
+    assert "Secure" in cookie
+
+
 async def test_wrong_key_gets_no_session(client: AsyncClient, owner_token: str):
     response = await log_in(client, "wrong")
 

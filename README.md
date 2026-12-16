@@ -332,6 +332,41 @@ Only a hash of each token is stored. `ORIN_OWNER_TOKEN` itself and agent tokens 
 
 For a rate-limited public demo, use a separate deployment with its own database and spend-capped key. Set `ORIN_PUBLIC_DEMO=true` and leave `ORIN_OWNER_TOKEN` unset.
 
+## Self-hosting
+
+Run your own Orin with Docker Compose: the API, the web app and Postgres (with pgvector) on one machine, with your memory on your own disk.
+
+```sh
+cp backend/.env.example .env
+# In .env: set MODEL_API_KEY, ORIN_OWNER_TOKEN (openssl rand -hex 32), and add
+# POSTGRES_PASSWORD=<openssl rand -hex 16>
+docker compose up -d --build
+```
+
+Orin is then at `http://127.0.0.1:8080` on that machine only (set `ORIN_PORT` to change the port). Both images run as non-root users and hold no secrets; settings come from `.env` when the containers start. To add an agent or an owner token, run the scripts inside the API container, for example `docker compose exec api python scripts/agent.py add "Muse Code" --write`.
+
+### Reach it over Tailscale
+
+[Tailscale](https://tailscale.com/kb/1312/serve) gives your other devices HTTPS access without opening a port to the internet:
+
+1. Install Tailscale on the server and on your devices, and sign in to the same tailnet.
+2. On the server: `tailscale serve --bg 8080`. It prints the address, such as `https://orin.your-tailnet.ts.net`.
+3. Set `ORIN_PUBLIC_URL` in `.env` to that address and run `docker compose up -d`. Orin then accepts MCP calls for that host and gives the browser a secure session cookie.
+
+Don't use `tailscale funnel`, which puts Orin on the public internet. Port 8080 stays bound to `127.0.0.1`, so the only way in from another device is through your tailnet.
+
+### Backups
+
+Everything Orin keeps is in the `pgdata` volume. Back it up with a dump while the stack runs, and keep the copies somewhere other than that server:
+
+```sh
+docker compose exec -T db pg_dump -U orin -Fc orin > orin-$(date +%F).dump
+# restore into a fresh stack:
+docker compose exec -T db pg_restore -U orin -d orin --clean --if-exists < orin-2026-12-16.dump
+```
+
+`docker compose down` keeps your data; `docker compose down -v` deletes it.
+
 ## Built for the Hackathon
 
 Orin was built for the [Meta Global AI Developer Hackathon](https://cerebralvalley.ai/e/meta-ai-developer-hackathon) (Indie Developer track, Oct 26 – Nov 4, 2026). All code up to Nov 4, 2026 was written during the event, and work has continued since; the git history is the record.

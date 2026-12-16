@@ -17,13 +17,15 @@ function assetsIn(html) {
 
 async function keepShell(cache, response) {
   const html = await response.clone().text()
-  await cache.put('/', response)
   const wanted = new Set(assetsIn(html))
+  // Every bundle the new page needs is cached before it replaces the kept page. If one fails,
+  // this throws and the last page that worked offline stays.
   await Promise.all(
     [...wanted].map(async (path) => {
       if (!(await cache.match(path))) await cache.add(path)
     }),
   )
+  await cache.put('/', response)
   // Drop bundles an older build used, so the cache doesn't grow with every deploy.
   for (const request of await cache.keys()) {
     const path = new URL(request.url).pathname

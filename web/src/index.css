@@ -994,3 +994,47 @@ details[open] > summary .summary-chevron {
     transition: none;
   }
 }
+
+.copy-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.35rem;
+}
+
+.copy {
+  display: inline-flex;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.copy-button {
+  display: inline-flex;
+  gap: 0.3rem;
+  align-items: center;
+  padding: 0.1rem 0.5rem;
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--text-dim);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.copy-button:hover {
+  border-color: var(--slip-rule);
+}
+
+.copy-button:focus-visible {
+  outline: 2px solid var(--cord);
+  outline-offset: 2px;
+}
+
+.copy-status {
+  font-size: 0.8rem;
+  color: var(--text-dim);
+}
+
+.copy[data-state='failed'] .copy-status {
+  color: inherit;
+}

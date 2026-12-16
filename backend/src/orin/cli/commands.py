@@ -496,3 +496,8 @@ def profile_edit() -> None:
     for label, keys in (("added", added), ("changed", changed), ("removed", removed)):
         if keys:
             err.print(f"{label}: {', '.join(keys)}", markup=False)
+
+
+from orin.cli.agents import agents_app  # noqa: E402 - agents imports this module's helpers
+
+app.add_typer(agents_app, name="agents")

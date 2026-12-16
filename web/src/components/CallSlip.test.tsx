@@ -84,6 +84,37 @@ it('renders a table in a handed-off result', () => {
   expect(screen.getByRole('cell', { name: 'api.ts' })).toBeInTheDocument()
 })
 
+it('keeps footnote links and labels inside their own reply or handoff result', () => {
+  const reply = turnWith({ text: 'Reply[^1]\n\n[^1]: Reply details' })
+  const handedOff = turnWith({
+    handoff: {
+      id: 'h3',
+      agentId: 'codex',
+      name: 'Codex',
+      status: 'done',
+      result: 'Handoff[^1]\n\n[^1]: Handoff details',
+    },
+  })
+  render(
+    <>
+      <CallSlip turn={reply} names={new Map()} />
+      <CallSlip turn={handedOff} names={new Map()} />
+    </>,
+  )
+
+  const references = screen.getAllByRole('link', { name: '1' })
+  const labels = references.map((link) => link.getAttribute('aria-describedby'))
+  expect(new Set(labels).size).toBe(2)
+
+  for (const [i, reference] of references.entries()) {
+    const note = document.getElementById(reference.getAttribute('href')!.slice(1))
+    const label = document.getElementById(labels[i]!)
+    expect(note).toHaveTextContent(i === 0 ? 'Reply details' : 'Handoff details')
+    expect(label?.closest('section')).toBe(note?.closest('section'))
+    expect(note?.querySelector('a')).toHaveAttribute('href', `#${reference.id}`)
+  }
+})
+
 const HANDOFF: HandoffView = {
   id: 'h1',
   agentId: 'codex',

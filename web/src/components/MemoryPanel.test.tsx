@@ -57,6 +57,19 @@ it('shows loading, then the profile and facts by kind', async () => {
   expect(within(notes).getByText('prefers aisle seats')).toBeInTheDocument()
 })
 
+it('loads every page of facts', async () => {
+  const server = stub((_method, path) => {
+    if (path === '/api/memory') return { status: 200, body: { profile: {}, facts: [NOTE], next: 'p 2' } }
+    if (path === '/api/memory?after=p%202') return { status: 200, body: { profile: {}, facts: [TASK], next: null } }
+    return { status: 404 }
+  })
+  open()
+
+  expect(await screen.findByText('prefers aisle seats')).toBeInTheDocument()
+  expect(screen.getByText('renew the passport')).toBeInTheDocument()
+  expect(server).toHaveBeenCalledTimes(2)
+})
+
 it('says when nothing is remembered yet', async () => {
   withMemory({ profile: {}, facts: [] })
   open()
@@ -195,4 +208,8 @@ it('round-trips profile text', () => {
 
   expect(parseProfile(profileToText(profile))).toEqual({ profile })
   expect(parseProfile('\n  \n')).toEqual({ profile: {} })
+})
+
+it('refuses profile keys that the text form cannot hold', () => {
+  expect(parseProfile('# note: x')).toEqual({ error: "Line 1: a key can't start with #." })
 })

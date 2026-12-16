@@ -87,7 +87,15 @@ class Stub:
                 json=[{"id": "h2", "agent_id": "codex", "status": "open", "task": "fix the build"}],
             )
         if path == "/api/memory":
-            return httpx.Response(200, json={"profile": dict(self.profile), "facts": self.facts})
+            # One fact a page, so every memory test also walks the pages.
+            start = int(request.url.params.get("after", "0"))
+            more = start + 1 < len(self.facts)
+            page = {
+                "profile": dict(self.profile),
+                "facts": self.facts[start : start + 1],
+                "next": str(start + 1) if more else None,
+            }
+            return httpx.Response(200, json=page)
         if path == "/api/memory/facts" and method == "POST":
             body = json.loads(request.content)
             fact = {
@@ -573,6 +581,15 @@ def test_memory_list_shows_profile_and_facts(stub: Stub):
 
 def test_memory_export_writes_markdown(stub: Stub, tmp_path: Path):
     target = tmp_path / "memory.md"
+    stub.facts.append(
+        {
+            "id": "f9",
+            "kind": "note",
+            "text": "likes aisle seats",
+            "source": "owner",
+            "updated_at": "2026-12-14",
+        }
+    )
 
     result = runner.invoke(cli.app, ["memory", "export", "--out", str(target)])
 
@@ -581,7 +598,8 @@ def test_memory_export_writes_markdown(stub: Stub, tmp_path: Path):
     assert text.startswith("# What Orin remembers")
     assert "- **name:** Sam Rivera" in text
     assert "## Open tasks\n\n- ship the CLI" in text
-    assert "## Notes\n\nNothing yet." in text
+    assert "## Notes\n\n- likes aisle seats" in text
+    assert "Wrote 2 facts" in result.stderr
 
 
 def test_profile_edit_saves_changes_and_reports_them(stub: Stub, monkeypatch: pytest.MonkeyPatch):

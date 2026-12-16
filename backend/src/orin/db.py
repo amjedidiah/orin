@@ -559,8 +559,9 @@ class Store(Protocol):
         """The profile becomes exactly `profile`; keys left out are removed."""
         ...
 
-    async def live_facts(self, limit: int) -> list[Fact]:
-        """Facts of every kind that aren't deleted, most recently updated first."""
+    async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
+        """Facts of every kind that aren't deleted, most recently updated first. `after` is the
+        (updated_at, id) of the last fact of the previous page."""
         ...
 
     async def fact(self, fact_id: str) -> Fact | None:
@@ -955,9 +956,13 @@ class SQLiteStore:
             )
             await db.commit()
 
-    async def live_facts(self, limit: int) -> list[Fact]:
+    async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
+        stamp, last_id = after or ("", "")
         rows = await self._fetch(
-            "SELECT * FROM facts WHERE deleted = 0 ORDER BY updated_at DESC, id LIMIT ?", (limit,)
+            "SELECT * FROM facts WHERE deleted = 0"
+            " AND (? = '' OR updated_at < ? OR (updated_at = ? AND id > ?))"
+            " ORDER BY updated_at DESC, id LIMIT ?",
+            (stamp, stamp, stamp, last_id, limit),
         )
         return [_fact(row) for row in rows]
 
@@ -1592,10 +1597,16 @@ class PostgresStore:
                 [(key, value, stamp) for key, value in profile.items()],
             )
 
-    async def live_facts(self, limit: int) -> list[Fact]:
+    async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
+        stamp, last_id = after or ("", "")
         pool = await self._get_pool()
         rows = await pool.fetch(
-            "SELECT * FROM facts WHERE NOT deleted ORDER BY updated_at DESC, id LIMIT $1", limit
+            "SELECT * FROM facts WHERE NOT deleted"
+            " AND ($1 = '' OR updated_at < $1 OR (updated_at = $1 AND id > $2))"
+            " ORDER BY updated_at DESC, id LIMIT $3",
+            stamp,
+            last_id,
+            limit,
         )
         return [_fact(row) for row in rows]
 

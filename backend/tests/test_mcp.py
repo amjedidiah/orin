@@ -40,6 +40,7 @@ WRITE_TOOLS = {
     "get_handoffs",
     "report_progress",
     "complete_handoff",
+    "request_approval",
 }
 
 
@@ -748,6 +749,7 @@ async def test_a_completion_needs_every_outcome_field(hub: Hub, store: Store):
         "files_changed": ["app/login.py"],
         "commands_run": ["uv run pytest"],
         "limitations": "Didn't test on Postgres",
+        "breaches": [],
     }
     assert await store.handoff_result(handoff.id) == (
         "Fixed it\n\n**Files changed**\n- app/login.py\n\n"
@@ -770,3 +772,142 @@ async def test_a_completion_after_the_deadline_is_refused(hub: Hub, store: Store
     current = await store.handoff(handoff.id)
     # The only agent ran out of time, so the task waits for the next free one.
     assert current is not None and (current.status, current.timeouts) == ("waiting", 1)
+
+
+# --- guardrails
+
+
+async def guarded_role(store: Store, **guardrails: Any) -> None:
+    from orin.roles import Role, save_roles
+
+    await store.set_agent_role("codex", "coding")
+    await save_roles(store, {"coding": Role(name="coding", **guardrails)})
+
+
+async def test_a_role_that_needs_approval_holds_the_handoff_until_the_owner_decides(
+    hub: Hub, store: Store
+):
+    from orin.handoffs import decide_approval
+
+    codex = await hub.agent("codex")
+    await guarded_role(
+        store, allowed_commands=["npm test"], allowed_paths=["src/**"], needs_approval=True
+    )
+    handoff = await hand_off(store, "Fix the login bug", "needs the repo", role="coding")
+    [given] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+
+    with pytest.raises(ToolRefused, match="request_approval"):
+        await hub.call(
+            codex, "complete_handoff", handoff_id=handoff.id, assignment=1, **finished("x")
+        )
+    held = await hub.call(
+        codex,
+        "request_approval",
+        handoff_id=handoff.id,
+        assignment=1,
+        summary="Patch the login form",
+        files=["src/login.ts", "package.json"],
+        commands=["npm test"],
+    )
+    [waiting] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+    with pytest.raises(ToolRefused, match="waiting for the owner"):
+        await hub.call(codex, "report_progress", handoff_id=handoff.id, assignment=1, note="x")
+    stored = await store.handoff(handoff.id)
+    rejected = await decide_approval(store, handoff.id, False, "Leave package.json alone")
+    [told] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+    await hub.call(
+        codex,
+        "request_approval",
+        handoff_id=handoff.id,
+        assignment=1,
+        summary="Patch the login form only",
+        files=["src/login.ts"],
+        commands=["npm test"],
+    )
+    approved = await decide_approval(store, handoff.id, True)
+    done = await hub.call(
+        codex,
+        "complete_handoff",
+        handoff_id=handoff.id,
+        assignment=1,
+        summary="Fixed it",
+        files_changed=["src/login.ts"],
+        commands_run=["npm test"],
+        limitations="None",
+    )
+
+    assert given["needs_approval"] is True and given["approval"] is None
+    assert (given["allowed_commands"], given["allowed_paths"]) == (["npm test"], ["src/**"])
+    assert held["status"] == "awaiting_approval"
+    assert held["breaches"] == ["changed package.json, outside the role's allowed paths"]
+    assert waiting["status"] == "awaiting_approval"
+    assert waiting["approval"]["state"] == "pending"
+    assert stored is not None and stored.deadline is None
+    assert rejected is not None and rejected.status == "picked_up"
+    assert rejected.deadline is not None
+    assert (told["approval"]["state"], told["approval"]["note"]) == (
+        "rejected",
+        "Leave package.json alone",
+    )
+    assert approved is not None and approved.approval is not None
+    assert approved.approval["state"] == "approved"
+    assert done["handoff"]["status"] == "done"
+    assert done["breaches"] == []
+
+
+async def test_work_outside_the_allowlist_or_the_plan_is_flagged(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    await guarded_role(store, allowed_commands=["npm test", "npm run *"], allowed_paths=["src/**"])
+    handoff = await hand_off(store, "Fix the login bug", "needs the repo", role="coding")
+
+    done = await hub.call(
+        codex,
+        "complete_handoff",
+        handoff_id=handoff.id,
+        assignment=1,
+        summary="Fixed it",
+        files_changed=["src/login.ts", ".env"],
+        commands_run=["npm run lint", "curl https://example.com"],
+        limitations="None",
+    )
+    stored = await store.handoff(handoff.id)
+    result = await store.handoff_result(handoff.id)
+
+    flagged = [
+        "ran `curl https://example.com`, which the role's allowed commands don't cover",
+        "changed .env, outside the role's allowed paths",
+    ]
+    assert done["breaches"] == flagged
+    assert stored is not None and stored.outcome is not None
+    assert stored.outcome["breaches"] == flagged
+    assert result is not None and "**Outside the guardrails**" in result
+
+
+async def test_a_plan_is_for_one_agent_only(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    await hub.agent("claude")
+    await guarded_role(store, needs_approval=True)
+    handoff = await hand_off(store, "Fix the login bug", "needs the repo", agent_id="codex")
+
+    await hub.call(
+        codex,
+        "request_approval",
+        handoff_id=handoff.id,
+        assignment=1,
+        summary="Plan",
+        files=[],
+        commands=[],
+    )
+    moved = await reassign(store, handoff.id, "claude", "the owner moved it")
+
+    assert moved is not None and (moved.status, moved.approval) == ("open", None)
+    with pytest.raises(ToolRefused, match="no open handoff"):
+        await hub.call(
+            codex,
+            "request_approval",
+            handoff_id=handoff.id,
+            assignment=1,
+            summary="Plan",
+            files=[],
+            commands=[],
+        )

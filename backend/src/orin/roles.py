@@ -31,6 +31,11 @@ class Role:
     timeout_minutes: int | None = None
     max_steps: int | None = None
     max_cost_usd: float | None = None
+    # Guardrails (see orin.guardrails). None sets no limit; [] allows nothing.
+    allowed_commands: list[str] | None = None
+    allowed_paths: list[str] | None = None
+    # The agent sends its plan with `request_approval` and waits for the owner's yes.
+    needs_approval: bool = False
 
     def limits(self) -> dict[str, Any]:
         return {
@@ -39,6 +44,9 @@ class Role:
             "max_cost_usd": self.max_cost_usd,
             "actions": list(self.actions),
             "setup": self.setup,
+            "allowed_commands": self.allowed_commands,
+            "allowed_paths": self.allowed_paths,
+            "needs_approval": self.needs_approval,
         }
 
 

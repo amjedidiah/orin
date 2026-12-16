@@ -88,3 +88,42 @@ it('polling updates a handoff and leaves unchanged turns alone', () => {
   expect(done[0].steps[0].handoff).toMatchObject({ status: 'done', result: 'Fixed it' })
   expect(unfinishedHandoffIds(done)).toEqual([])
 })
+
+it('folds a plan and breaches into the handoff, and counts a held one as unfinished', () => {
+  const approval = {
+    state: 'pending' as const,
+    summary: 'Plan',
+    files: ['src/a.ts'],
+    commands: [],
+    breaches: [],
+  }
+  const turns = [handedOff()]
+
+  const held = applyHandoff(turns, {
+    id: 'h1',
+    agent_id: 'codex',
+    status: 'awaiting_approval',
+    result: null,
+    approval,
+  })
+  const same = applyHandoff(held, {
+    id: 'h1',
+    agent_id: 'codex',
+    status: 'awaiting_approval',
+    result: null,
+    approval: { ...approval },
+  })
+  const done = applyHandoff(held, {
+    id: 'h1',
+    agent_id: 'codex',
+    status: 'done',
+    result: 'Done',
+    approval: { ...approval, state: 'approved' },
+    outcome: { breaches: ['changed .env, outside the role\'s allowed paths'] },
+  })
+
+  expect(held[0].steps[0].handoff?.approval).toEqual(approval)
+  expect(unfinishedHandoffIds(held)).toEqual(['h1'])
+  expect(same).toBe(held)
+  expect(done[0].steps[0].handoff?.breaches).toEqual(["changed .env, outside the role's allowed paths"])
+})

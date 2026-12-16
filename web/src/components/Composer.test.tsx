@@ -199,4 +199,36 @@ describe('voice input', () => {
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(message))
     expect(screen.getByRole('button', { name: MIC })).toBeEnabled()
   })
+
+  it('holds on to the pointer so letting go outside the button still stops', async () => {
+    setup()
+    const mic = screen.getByRole('button', { name: MIC })
+    const capture = vi.fn()
+    mic.setPointerCapture = capture
+
+    await act(async () => {
+      fireEvent.pointerDown(mic, { pointerId: 7 })
+    })
+
+    expect(capture).toHaveBeenCalledWith(7)
+  })
+
+  it('lets go of a microphone granted after the composer is gone', async () => {
+    let grant: (media: { getTracks: () => (typeof track)[] }) => void = () => undefined
+    getUserMedia.mockReturnValue(new Promise((resolve) => (grant = resolve)))
+    const { unmount } = render(
+      <Composer busy={false} onSend={vi.fn()} onTranscribe={vi.fn(async () => 'hi')} />,
+    )
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: MIC }), keyPress)
+    })
+    unmount()
+    await act(async () => {
+      grant({ getTracks: () => [track] })
+    })
+
+    expect(track.stop).toHaveBeenCalled()
+    expect(FakeRecorder.made).toEqual([])
+  })
 })

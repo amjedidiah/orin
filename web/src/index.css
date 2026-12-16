@@ -554,9 +554,15 @@ details[open] > summary .summary-chevron {
   text-underline-offset: 0.2em;
 }
 
+.answer-table-scroll {
+  contain: inline-size;
+  overflow-x: auto;
+  margin: 0 0 0.85em;
+}
+
 .answer-text table {
   width: 100%;
-  margin: 0 0 0.85em;
+  margin: 0;
   border-collapse: collapse;
   font-size: 0.94em;
   font-variant-numeric: tabular-nums;
@@ -572,6 +578,7 @@ details[open] > summary .summary-chevron {
 
 .answer-text th {
   background: var(--slip-rule);
+  overflow-wrap: normal;
   font-weight: 600;
 }
 

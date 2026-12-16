@@ -61,6 +61,10 @@ it('renders a Markdown table in a reply as a real table', () => {
 
   const table = screen.getByRole('table')
   expect(table).not.toHaveTextContent('|')
+  // Wide tables scroll inside their own focusable box instead of widening the call log.
+  const scroller = screen.getByRole('group', { name: 'Scrollable table' })
+  expect(scroller).toHaveAttribute('tabindex', '0')
+  expect(scroller).toContainElement(table)
   expect(screen.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
     'Model',
     'Cost',

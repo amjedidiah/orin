@@ -33,6 +33,13 @@ function AnswerMarkdown({ text }: { text: string }) {
       h2({ node: _node, id, ...props }) {
         return <h2 {...props} id={id === 'footnote-label' ? labelId : id} />
       },
+      table({ node: _node, ...props }) {
+        return (
+          <div className="answer-table-scroll" role="group" aria-label="Scrollable table" tabIndex={0}>
+            <table {...props} />
+          </div>
+        )
+      },
     }),
     [labelId],
   )

@@ -1,5 +1,5 @@
-import { Bot, ChevronRight, CircleAlert, Plug, Repeat2 } from 'lucide-react'
-import { Fragment, useId, useMemo } from 'react'
+import { Bot, ChevronRight, CircleAlert, Plug, Repeat2, ShieldAlert } from 'lucide-react'
+import { Fragment, useId, useMemo, useState } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
@@ -63,6 +63,7 @@ type Props = {
   names: Map<string, Target>
   registerPlug?: (node: HTMLElement | null) => void
   onCancelHandoff?: (id: string) => void
+  onDecideHandoff?: (id: string, approve: boolean, note: string) => void
 }
 
 function nameOf(names: Map<string, Target>, id: string) {
@@ -90,17 +91,109 @@ function handoffLine(handoff: HandoffView, name: string): string {
       return 'Stopped: it ran past its time limit twice, so Orin took it back.'
     case 'over_budget':
       return `Stopped: ${name} went past this task's step or cost limit, so Orin took it back.`
+    case 'awaiting_approval':
+      return `${name} is waiting for your yes to its plan before it changes anything.`
   }
+}
+
+function Breaches({ items, label }: { items: string[]; label: string }) {
+  if (items.length === 0) return null
+  return (
+    <div className="handoff-breaches" role="note">
+      <p className="handoff-breaches-label">
+        <ShieldAlert aria-hidden="true" size={16} />
+        {label}
+      </p>
+      <ul>
+        {items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+function Plan({
+  handoff,
+  onDecide,
+}: {
+  handoff: HandoffView
+  onDecide?: (id: string, approve: boolean, note: string) => void
+}) {
+  const [note, setNote] = useState('')
+  const noteId = useId()
+  const plan = handoff.approval
+  if (!plan) return null
+  if (handoff.status !== 'awaiting_approval') {
+    return plan.state === 'rejected' ? (
+      <p className="handoff-decision">
+        You rejected its plan{plan.note ? `: ${plan.note}` : '.'} It sends a new one.
+      </p>
+    ) : null
+  }
+  return (
+    <div className="handoff-plan">
+      <p className="handoff-plan-summary">{plan.summary}</p>
+      {plan.files.length > 0 && (
+        <p className="handoff-plan-list">
+          <strong>Files:</strong> {plan.files.join(', ')}
+        </p>
+      )}
+      {plan.commands.length > 0 && (
+        <p className="handoff-plan-list">
+          <strong>Commands:</strong>{' '}
+          {plan.commands.map((command, i) => (
+            <Fragment key={command}>
+              {i > 0 && ', '}
+              <code>{command}</code>
+            </Fragment>
+          ))}
+        </p>
+      )}
+      <Breaches items={plan.breaches} label="This plan goes outside the role's guardrails" />
+      {onDecide && (
+        <div className="handoff-decide">
+          <label className="visually-hidden" htmlFor={noteId}>
+            Note for the agent
+          </label>
+          <input
+            id={noteId}
+            className="handoff-note"
+            placeholder="Note for the agent (optional)"
+            maxLength={500}
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+          />
+          <button
+            type="button"
+            className="handoff-cancel"
+            onClick={() => onDecide(handoff.id, true, note.trim())}
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            className="handoff-cancel"
+            onClick={() => onDecide(handoff.id, false, note.trim())}
+          >
+            Reject
+          </button>
+        </div>
+      )}
+    </div>
+  )
 }
 
 function HandoffNote({
   handoff,
   name,
   onCancel,
+  onDecide,
 }: {
   handoff: HandoffView
   name: string
   onCancel?: (id: string) => void
+  onDecide?: (id: string, approve: boolean, note: string) => void
 }) {
   const unfinished = UNFINISHED.includes(handoff.status)
   return (
@@ -114,6 +207,8 @@ function HandoffNote({
           </button>
         )}
       </p>
+      <Plan handoff={handoff} onDecide={onDecide} />
+      <Breaches items={handoff.breaches ?? []} label="Outside the role's guardrails" />
       {handoff.result && (
         <>
           <AnswerMarkdown text={handoff.result} />
@@ -126,7 +221,7 @@ function HandoffNote({
   )
 }
 
-export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) {
+export function CallSlip({ turn, names, registerPlug, onCancelHandoff, onDecideHandoff }: Props) {
   const headingId = useId()
   const route = turn.route
   const activeIndex = activeStepIndex(turn)
@@ -243,6 +338,7 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
                   handoff={step.handoff}
                   name={names.get(step.target)?.name ?? step.handoff.name}
                   onCancel={onCancelHandoff}
+                  onDecide={onDecideHandoff}
                 />
               )}
               {step.imageUrl && (

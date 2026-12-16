@@ -505,6 +505,34 @@ async def test_owner_cancels_or_reassigns_a_handoff(
     assert missing.status_code == 404
 
 
+async def test_owner_approves_or_rejects_a_held_plan(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    from orin.handoffs import request_approval
+
+    store = orchestrator.store
+    await connect_agents(orchestrator)
+    handoff_id = (
+        await client.post("/api/handoffs", json={"task": "Fix the test", "agent_id": "codex"})
+    ).json()["id"]
+    not_held = await client.patch(f"/api/handoffs/{handoff_id}", json={"action": "approve"})
+    await request_approval(store, "codex", handoff_id, 1, "Edit the test", ["tests/a.py"], [])
+
+    held = (await client.get(f"/api/handoffs/{handoff_id}")).json()
+    rejected = await client.patch(
+        f"/api/handoffs/{handoff_id}", json={"action": "reject", "note": "Don't touch tests"}
+    )
+    await request_approval(store, "codex", handoff_id, 1, "Edit the code", ["src/a.py"], [])
+    approved = await client.patch(f"/api/handoffs/{handoff_id}", json={"action": "approve"})
+
+    assert not_held.status_code == 409
+    assert held["status"] == "awaiting_approval"
+    assert held["approval"]["files"] == ["tests/a.py"]
+    assert rejected.json()["status"] == "picked_up"
+    assert rejected.json()["approval"]["note"] == "Don't touch tests"
+    assert approved.json()["approval"]["state"] == "approved"
+
+
 @pytest.mark.parametrize(
     ("body", "status"),
     [

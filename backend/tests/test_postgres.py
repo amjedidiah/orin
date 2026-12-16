@@ -465,3 +465,25 @@ async def test_role_less_work_adopts_a_role_and_waiting_work_pages(store: Postgr
     # A handoff that already has a role keeps it.
     assert kept is not None and (kept.role, kept.limits) == ("coding", limits)
     assert [h.id for h in second_page] == ["h2"]
+
+
+async def test_a_plan_holds_the_handoff_until_decided(store: PostgresStore):
+    await store.create_agent("codex", "Codex", "hash", ["read", "write"], [])
+    await store.create_agent("claude", "Claude", "hash-2", ["read", "write"], [])
+    await store.create_handoff("h1", "codex", "Fix it", "repo", [], limits={"timeout_minutes": 30})
+    plan = {"state": "pending", "summary": "Plan", "files": ["src/a.py"], "commands": []}
+
+    not_theirs = await store.hold_for_approval("claude", "h1", 1, plan)
+    held = await store.hold_for_approval("codex", "h1", 1, plan)
+    again = await store.hold_for_approval("codex", "h1", 1, plan)
+    stale = await store.decide_approval("h1", {**plan, "state": "approved"}, 2)
+    decided = await store.decide_approval("h1", {**plan, "state": "approved"}, 1)
+    moved = await store.assign_handoff("h1", "claude", "owner moved it")
+
+    assert not_theirs is None and again is None and stale is None
+    assert held is not None and (held.status, held.deadline) == ("awaiting_approval", None)
+    assert held.approval == plan
+    assert decided is not None and decided.status == "picked_up"
+    assert decided.deadline is not None and decided.approval is not None
+    assert decided.approval["state"] == "approved"
+    assert moved is not None and moved.approval is None

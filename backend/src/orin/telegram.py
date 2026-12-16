@@ -156,6 +156,25 @@ async def send_unsent(store: Store, settings: Settings, bot: Telegram | None = N
         await handoff_finished(store, settings, handoff, bot)
 
 
+async def approval_needed(
+    settings: Settings, handoff: Handoff, bot: Telegram | None = None
+) -> None:
+    """Tell the owner an agent is waiting for their yes to a plan."""
+    approval = handoff.approval or {}
+    task = handoff.task if len(handoff.task) <= 200 else handoff.task[:199] + "…"
+    plan = approval.get("summary", "")
+    if len(plan) > 1000:
+        plan = plan[:999] + "…"
+    text = f"{handoff.agent_id} is waiting for your approval: {task}\n\n{plan}"
+    if approval.get("breaches"):
+        text += "\n\nOutside the guardrails:\n" + "\n".join(
+            f"- {item}" for item in approval["breaches"][:10]
+        )
+    text += "\n\nApprove or reject it on the board."
+    # The plan goes to Telegram's servers too, so secrets stay out of it.
+    await notify(settings, settings.redactor.text(text), bot)
+
+
 async def expire_and_tell(store: Store, settings: Settings) -> None:
     """Move on or take back handoffs past their deadline, and tell the owner of any that ended."""
     for handoff in await expire_overdue(store):

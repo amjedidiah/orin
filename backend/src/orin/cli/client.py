@@ -82,7 +82,8 @@ class OrinClient:
                 for line in response.iter_lines():
                     if line.startswith("data: "):
                         yield json.loads(line.removeprefix("data: "))
-        except httpx.ConnectError as error:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            # Nothing was answered yet, so a local model can still step in.
             raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
         except httpx.TransportError as error:
             raise OrinError(f"The connection to Orin broke off ({error}).") from error

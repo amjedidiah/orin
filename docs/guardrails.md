@@ -77,13 +77,13 @@ MCP lets Orin answer the agent's tool calls and return instructions with them. I
 - **Orin:** keep every message about handed-off work on Orin's channels: the board, the API and Telegram. Orin's MCP instructions tell agents to send plans with `request_approval` rather than ask in their own UI, and everything an agent writes is stored as data with its source, never as instructions.
 - **Agent:** what it shows in its own window stays the agent's. The real limit comes from the local runner, which starts agents headless (`claude -p`, `codex exec`), so a handed-off run has no window to talk from.
 
-## How the local runner (#19) applies them
+## How the local runner (`orin agents run`) applies them
 
-When the runner starts an agent for a handoff, it controls the command line, so it can apply every setting above without relying on the repository:
+When the runner starts an agent for a handoff, it controls the command line, so it applies the role without relying on the repository:
 
-- **Claude Code:** `claude -p --settings <file> --permission-mode dontAsk`, with the file from `scripts/agent.py settings <role> --only claude` ([CLI reference](https://code.claude.com/docs/en/cli-reference)). Values passed with `--settings` override the same keys in the repository's settings, and most lists, such as the allow list, merge with them.
-- **Codex:** `codex exec --profile orin-<role>` with the profile from `--only codex-config`, and the rules from `--only codex-rules` in the profile's rules folder. Unattended, the approval policy is `never`.
-- **Both:** the runner can report the commands and files it saw the agent use, so Orin's checks don't rest on the agent's own report alone.
+- **Claude Code:** `claude -p --output-format stream-json --verbose --settings <json> --permission-mode dontAsk`, with the same settings `scripts/agent.py settings <role> --only claude` prints, and `--max-budget-usd` set to what's left of the role's cost limit ([CLI reference](https://code.claude.com/docs/en/cli-reference)). Values passed with `--settings` override the same keys in the repository's settings, and most lists, such as the allow list, merge with them. A role with no allowlist gets Bash and edits allowed outright, since nobody is there to answer a prompt. A planning run uses `--permission-mode plan`.
+- **Codex:** `codex exec --json --sandbox workspace-write --config approval_policy="never"`, or `--sandbox read-only` for a planning run or a role that may change no files. Codex reads command rules from its own folders and can't take them per run, so save the rules from `--only codex-rules` there if you want Codex itself to refuse commands; otherwise the command allowlist is Orin's check after the run.
+- **Both:** the runner reads the commands and files from the agent's own event stream, adds any file git saw change during the run, and sends them with `complete_handoff`, so Orin's checks don't rest on the agent's summary alone. It stops the agent when Orin takes the task back or the deadline passes.
 
 ## What stays out
 

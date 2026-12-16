@@ -106,6 +106,13 @@ class OrinClient:
     def agents(self) -> list[dict[str, Any]]:
         return self._request("GET", "/api/agents")
 
+    def create_agent(self, name: str, role: str | None) -> dict[str, Any]:
+        """Connect an agent. The answer holds its token, shown this once."""
+        return self._request("POST", "/api/agents", json={"name": name, "role": role})
+
+    def revoke_agent(self, agent_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/agents/{agent_id}")
+
     def memory(self) -> dict[str, Any]:
         """The profile and every fact, following the pages until the last one."""
         memory = self._request("GET", "/api/memory")

@@ -146,6 +146,8 @@ async def log_in(client: AsyncClient, token: str = OWNER_TOKEN):
         ("GET", "/api/targets"),
         ("GET", f"/api/images/{'0' * 32}.png"),
         ("GET", "/api/agents"),
+        ("POST", "/api/agents"),
+        ("DELETE", "/api/agents/codex"),
         ("POST", "/api/agents/codex/limit"),
         ("DELETE", "/api/agents/codex/limit"),
         ("GET", "/api/handoffs"),
@@ -644,10 +646,64 @@ async def test_a_named_agent_with_another_role_is_refused(
     assert "takes writing work" in response.json()["detail"]
 
 
-@pytest.mark.parametrize(("method", "path"), [("GET", "/api/agents"), ("GET", "/api/handoffs")])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/agents"),
+        ("POST", "/api/agents"),
+        ("DELETE", "/api/agents/codex"),
+        ("GET", "/api/handoffs"),
+    ],
+)
 async def test_public_demo_hides_agents_and_handoffs(
     client: AsyncClient, orchestrator: Orchestrator, method: str, path: str
 ):
     orchestrator.settings.orin_public_demo = True
 
     assert (await client.request(method, path)).status_code == 404
+
+
+async def test_owner_connects_an_agent_and_gets_its_token_once(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    from orin.mcp_server import hash_token
+    from orin.roles import Role, save_roles
+
+    await save_roles(orchestrator.store, {"coding": Role("coding")})
+
+    response = await client.post(
+        "/api/agents", json={"name": "Claude Code on laptop", "role": "coding"}
+    )
+    body = response.json()
+    agent = await orchestrator.store.agent_by_token_hash(hash_token(body["token"]))
+    listed = (await client.get("/api/agents")).json()
+
+    assert response.status_code == 201
+    assert body["agent"]["id"].startswith("claude-code-on-laptop-")
+    assert (body["agent"]["role"], body["agent"]["scopes"]) == ("coding", ["read", "write"])
+    assert body["token"].startswith("orin_")
+    assert agent is not None and agent.id == body["agent"]["id"]
+    assert all("token" not in a for a in listed)  # never shown again
+
+
+async def test_connecting_an_agent_to_an_unknown_role_is_refused(client: AsyncClient):
+    response = await client.post("/api/agents", json={"name": "Codex", "role": "nobody"})
+
+    assert response.status_code == 422
+    assert "no role nobody" in response.json()["detail"]
+
+
+async def test_disconnecting_an_agent_revokes_it_and_moves_its_work(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    await connect_agents(orchestrator)
+    created = (await client.post("/api/handoffs", json={"task": "Review PR #7"})).json()
+    await orchestrator.store.take_handoffs(created["agent_id"])
+
+    response = await client.delete(f"/api/agents/{created['agent_id']}")
+    missing = await client.delete("/api/agents/nobody")
+
+    assert response.status_code == 200
+    assert response.json()["agent"]["revoked"] is True
+    assert [h["id"] for h in response.json()["moved"]] == [created["id"]]
+    assert missing.status_code == 404

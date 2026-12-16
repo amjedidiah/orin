@@ -121,11 +121,12 @@ async def require_owner(request: Request, orchestrator: OrchestratorDep) -> None
     secret = owner_secret(settings)
     if secret is None:
         return
-    token = bearer(request.headers.get("authorization"))
-    if token is not None:
-        # A client that sends a token is judged by it alone, so a bad token never falls
-        # back to a cookie that happens to ride along.
-        if await owner_token_for(orchestrator.store, token) is None:
+    authorization = request.headers.get("authorization")
+    if authorization is not None:
+        # A client that sends credentials is judged by them alone, so a bad, empty or
+        # non-bearer value never falls back to a cookie that happens to ride along.
+        token = bearer(authorization)
+        if token is None or await owner_token_for(orchestrator.store, token) is None:
             raise HTTPException(
                 status_code=401,
                 detail="owner token not recognised",

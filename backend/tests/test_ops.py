@@ -427,7 +427,7 @@ async def test_a_bad_callback_says_so(client: AsyncClient, orchestrator: Orchest
     response = await client.get("/api/calendar/callback?code=x&state=forged")
 
     assert response.status_code == 400
-    assert "start connecting again" in response.text
+    assert "Start connecting again" in response.text
 
 
 async def test_connect_without_a_client_id_is_unavailable(client: AsyncClient):

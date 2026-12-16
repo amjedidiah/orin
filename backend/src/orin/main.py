@@ -1,6 +1,7 @@
 """FastAPI application."""
 
 import json
+import logging
 import re
 import secrets
 from collections.abc import AsyncIterator
@@ -78,6 +79,8 @@ from orin.semantic import chunk_text, embedder_from_settings
 from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished, notify
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
+
+logger = logging.getLogger(__name__)
 
 IMAGE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
 
@@ -1085,9 +1088,14 @@ async def calendar_callback(
     try:
         await calendar.finish_connect(orchestrator.store, settings, code, state)
     except CalendarError as failure:
-        # Only Orin's own messages: never the token or Google's reply.
-        message = str(failure).replace("<", "&lt;")
-        return HTMLResponse(CALLBACK_PAGE.format(f"Not connected: {message}."), status_code=400)
+        # This page is public, so it gets a fixed line; the reason goes to the server log.
+        logger.warning("Google Calendar callback failed: %s", failure)
+        return HTMLResponse(
+            CALLBACK_PAGE.format(
+                "Google Calendar wasn't connected. Start connecting again from Orin."
+            ),
+            status_code=400,
+        )
     return HTMLResponse(
         CALLBACK_PAGE.format("Google Calendar is connected. You can close this page.")
     )

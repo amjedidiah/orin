@@ -21,8 +21,9 @@ API_KEY = "sk-" + "Zq7" * 10
 GITHUB = "ghp_" + "x9Y" * 13
 AWS = "AKIA" + "QX7Z" * 4
 CARD = "4111 1111 1111 1111"
+BEARER = "abcd" * 5
 PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\nMIIEv" + "Q" * 40 + "\n-----END PRIVATE KEY-----"
-SECRETS = (API_KEY, GITHUB, AWS, CARD, "hunter2-9", "MIIEv")
+SECRETS = (API_KEY, GITHUB, AWS, CARD, BEARER, "hunter2-9", "MIIEv")
 
 
 def leaked(text: str) -> list[str]:
@@ -42,7 +43,7 @@ def leaked(text: str) -> list[str]:
         ("my password: hunter2-9", "password: [redacted: password]"),
         ("the wifi password is hunter2-9", "password is [redacted: password]"),
         (f"key {PRIVATE_KEY} end", "key [redacted: private key] end"),
-        ("Authorization: Bearer abcdefghijklmnop0123", "Bearer [redacted: token]"),
+        (f"Authorization: Bearer {BEARER}", "Bearer [redacted: token]"),
     ],
 )
 def test_known_secret_shapes_are_replaced_with_a_marker(text: str, marker: str):

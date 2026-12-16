@@ -121,7 +121,7 @@ The `orin` command talks to a local or deployed Orin with an owner access token 
 
 ```sh
 uv tool install ./backend        # or: pipx install ./backend
-orin login                       # asks for the URL and token, checks them, saves them
+orin setup                       # pairs with Orin and offers to connect local agents
 orin ask "what changed in FastAPI 0.16x?"
 git diff | orin ask "write a PR description"   # piped input goes with the prompt
 orin run "fix the flaky test" --agent codex-1a2b --follow
@@ -153,6 +153,17 @@ orin vault remove ~/notes/old    # a folder, a file, or a vault path such as not
 Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores, in nested repositories too (if git can't check a repository, sync stops before sending anything). Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
 
 ### Run handoffs with the agents on this machine
+
+`orin` opens setup on the first interactive run when there is no server configured. You can also
+run `orin setup` directly. Enter your server URL and the same owner key you use to unlock the
+board. Setup saves a separate, revocable CLI token and asks which signed-in agents to connect and
+where handoffs should run.
+
+On macOS, approve the login service in setup to start processing handoffs in the background and
+after future logins. Use `orin agents service status` to find the runner log or
+`orin agents service stop` to stop it and remove it from login. If you skip the service, or use
+another platform, run the worker in a terminal. An Orin server on this machine still needs to be
+running for the worker to reach it.
 
 `orin agents` finds the agents already installed where you run it, connects them to Orin and runs the work Orin hands them:
 

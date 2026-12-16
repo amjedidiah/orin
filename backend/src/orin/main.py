@@ -59,7 +59,7 @@ from orin.mcp_server import (
     mcp_http_app,
     new_token,
 )
-from orin.owner_tokens import bearer, owner_token_for
+from orin.owner_tokens import bearer, new_owner_token, owner_token_for, owner_token_id
 from orin.privacy import NOT_SENSITIVE
 from orin.registry import MODELS
 from orin.reminders import (
@@ -242,6 +242,30 @@ class SessionRequest(BaseModel):
     token: Annotated[str, StringConstraints(min_length=1, max_length=512)]
 
 
+class CliTokenRequest(SessionRequest):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
+class CliTokenResponse(BaseModel):
+    token: str
+
+
+async def check_owner_key(key: str, request: Request, orchestrator: OrchestratorDep) -> str | None:
+    settings = orchestrator.settings
+    secret = owner_secret(settings)
+    if secret is None:
+        return None
+    await enforce_limit(
+        orchestrator.store,
+        f"login:{client_key(request, settings)}",
+        LOGIN_ATTEMPTS,
+        LOGIN_WINDOW_SECONDS,
+    )
+    if not secrets.compare_digest(key.encode(), secret.encode()):
+        raise HTTPException(status_code=401, detail="that key didn't fit")
+    return secret
+
+
 @public.get("/session")
 async def session_status(orchestrator: OrchestratorDep) -> SessionStatus:
     return SessionStatus(required=owner_secret(orchestrator.settings) is not None)
@@ -252,21 +276,11 @@ async def create_session(
     body: SessionRequest, request: Request, orchestrator: OrchestratorDep
 ) -> Response:
     """Swap the owner token for an HttpOnly session cookie that page scripts can't read."""
-    settings = orchestrator.settings
     response = Response(status_code=204)
-    secret = owner_secret(settings)
+    secret = await check_owner_key(body.token, request, orchestrator)
     if secret is None:
         return response
-    # Counted before the comparison, so a correct guess past the limit is refused too.
-    await enforce_limit(
-        orchestrator.store,
-        f"login:{client_key(request, settings)}",
-        LOGIN_ATTEMPTS,
-        LOGIN_WINDOW_SECONDS,
-    )
-    if not secrets.compare_digest(body.token.encode(), secret.encode()):
-        raise HTTPException(status_code=401, detail="that key didn't fit")
-    secure = uses_https(request, settings)
+    secure = uses_https(request, orchestrator.settings)
     response.set_cookie(
         session_cookie_name(secure),
         issue_session(secret),
@@ -277,6 +291,18 @@ async def create_session(
         samesite="strict",
     )
     return response
+
+
+@public.post("/cli/token", status_code=201, dependencies=[Depends(no_public_demo)])
+async def issue_cli_token(
+    body: CliTokenRequest, request: Request, response: Response, orchestrator: OrchestratorDep
+) -> CliTokenResponse:
+    if await check_owner_key(body.token, request, orchestrator) is None:
+        raise HTTPException(status_code=403, detail="this instance doesn't require an owner key")
+    token = new_owner_token()
+    await orchestrator.store.create_owner_token(owner_token_id(), body.name, hash_token(token))
+    response.headers["Cache-Control"] = "no-store"
+    return CliTokenResponse(token=token)
 
 
 @public.delete("/session", status_code=204)

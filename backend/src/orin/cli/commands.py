@@ -238,6 +238,9 @@ memory_app = typer.Typer(help="See and export what Orin remembers.", no_args_is_
 profile_app = typer.Typer(help="The profile Orin keeps about you.", no_args_is_help=True)
 app.add_typer(memory_app, name="memory")
 app.add_typer(profile_app, name="profile")
+from orin.cli.vault import vault_app  # noqa: E402  (vault.py imports helpers from here)
+
+app.add_typer(vault_app, name="vault")
 
 
 @app.command()

@@ -220,7 +220,8 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         query: Annotated[str, Field(min_length=1, max_length=200, description="Words to find")],
         limit: Annotated[int, Field(ge=1, le=FEED_LIMIT)] = 10,
     ) -> dict[str, Any]:
-        """Notes and conversations that mention `query`, newest first."""
+        """Notes, conversations and synced vault files about `query`: ones that contain it,
+        mixed with the closest in meaning when Orin has meaning search set up."""
         db, agent_id = await caller()
         items = await db.search_memory(query, limit)
         await record(db, agent_id, "search_memory", query_chars=len(query))

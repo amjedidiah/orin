@@ -2,7 +2,7 @@
 
 import os
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import typer
@@ -23,6 +23,9 @@ class Config:
     # An OpenAI-compatible server on this machine, such as Ollama at http://localhost:11434/v1.
     local_model_url: str | None = None
     local_model: str | None = None
+    # Folders `orin vault sync` may read, and the owner's own patterns it must skip.
+    vault_allow: tuple[str, ...] = field(default=())
+    vault_deny: tuple[str, ...] = field(default=())
 
     @property
     def has_local_model(self) -> bool:
@@ -40,7 +43,12 @@ def read_file(path: Path) -> Config:
     if not path.exists():
         return Config()
     data = tomllib.loads(path.read_text())
-    return Config(**{key: str(data[key]) for key in KEYS if data.get(key)})
+    vault = data.get("vault", {})
+    return Config(
+        **{key: str(data[key]) for key in KEYS if data.get(key)},
+        vault_allow=tuple(str(p) for p in vault.get("allow", [])),
+        vault_deny=tuple(str(p) for p in vault.get("deny", [])),
+    )
 
 
 def load() -> Config:
@@ -59,6 +67,13 @@ def save(config: Config, path: Path | None = None) -> Path:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{key} = {_quoted(value)}" for key in KEYS if (value := getattr(config, key))]
+    if config.vault_allow or config.vault_deny:
+        lines += [
+            "",
+            "[vault]",
+            f"allow = [{', '.join(_quoted(p) for p in config.vault_allow)}]",
+            f"deny = [{', '.join(_quoted(p) for p in config.vault_deny)}]",
+        ]
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as file:
         file.write("\n".join(lines) + "\n")

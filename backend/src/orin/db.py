@@ -871,6 +871,10 @@ class Store(Protocol):
         """The agent's open and picked-up handoffs, oldest first."""
         ...
 
+    async def handoffs_of(self, agent_id: str, statuses: Sequence[str]) -> list[Handoff]:
+        """The agent's handoffs in `statuses`, oldest first."""
+        ...
+
     async def take_handoffs(self, agent_id: str) -> list[Handoff]:
         """Mark the agent's open handoffs picked up; returns every active one, as of that same
         change."""
@@ -1648,9 +1652,14 @@ class SQLiteStore:
         return [_progress(row) for row in rows]
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
+        return await self.handoffs_of(agent_id, ACTIVE_HANDOFF)
+
+    async def handoffs_of(self, agent_id: str, statuses: Sequence[str]) -> list[Handoff]:
+        marks = ", ".join("?" for _ in statuses)
         rows = await self._fetch(
-            "SELECT * FROM handoffs WHERE agent_id = ? AND status IN (?, ?) ORDER BY created_at",
-            (agent_id, *ACTIVE_HANDOFF),
+            f"SELECT * FROM handoffs WHERE agent_id = ? AND status IN ({marks})"
+            " ORDER BY created_at",
+            (agent_id, *statuses),
         )
         return [_handoff(row) for row in rows]
 
@@ -2665,12 +2674,15 @@ class PostgresStore:
         return [_progress(row) for row in rows]
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
+        return await self.handoffs_of(agent_id, ACTIVE_HANDOFF)
+
+    async def handoffs_of(self, agent_id: str, statuses: Sequence[str]) -> list[Handoff]:
         pool = await self._get_pool()
         rows = await pool.fetch(
             "SELECT * FROM handoffs WHERE agent_id = $1 AND status = ANY($2::text[])"
             " ORDER BY created_at",
             agent_id,
-            list(ACTIVE_HANDOFF),
+            list(statuses),
         )
         return [_handoff(row) for row in rows]
 

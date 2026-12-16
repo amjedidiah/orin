@@ -440,3 +440,19 @@ async def test_a_plan_holds_the_handoff_until_decided(store: PostgresStore):
     assert decided.deadline is not None and decided.approval is not None
     assert decided.approval["state"] == "approved"
     assert moved is not None and moved.approval is None
+
+
+async def test_an_agents_handoffs_by_status(store: PostgresStore):
+    await store.create_agent("codex", "Codex", "hash", ["read", "write"], [])
+    await store.create_agent("claude", "Claude", "hash-2", ["read", "write"], [])
+    await store.create_handoff("h1", "codex", "Fix it", "repo", [])
+    await store.create_handoff("h2", "claude", "Draft it", "notes", [])
+    await store.create_handoff("h3", "codex", "Test it", "repo", [])
+    plan = {"state": "pending", "summary": "Plan", "files": [], "commands": []}
+    await store.hold_for_approval("codex", "h3", 1, plan)
+
+    held = await store.handoffs_of("codex", ["awaiting_approval"])
+    both = await store.handoffs_of("codex", ["open", "awaiting_approval"])
+
+    assert [h.id for h in held] == ["h3"]
+    assert [h.id for h in both] == ["h1", "h3"]

@@ -18,6 +18,7 @@ OWNER_SECRET = "synthetic-owner-token-of-32-chars-or-more"
 
 GUARDED = [
     ("POST", "/api/chat"),
+    ("POST", "/api/ask"),
     ("GET", "/api/history"),
     ("GET", "/api/targets"),
     ("GET", "/api/agents"),

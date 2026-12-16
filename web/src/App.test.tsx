@@ -229,3 +229,48 @@ describe('owner session', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('call limit')
   })
 })
+
+describe('offline', () => {
+  const READY: Routes = {
+    ...OPEN_DATA,
+    'GET /api/session': { status: 200, body: { required: false } },
+  }
+
+  function serverDown() {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+  }
+
+  it('says the server is not answering and tries again on request', async () => {
+    serverDown()
+    render(<App />)
+
+    expect(await screen.findByRole('heading', { name: "Orin isn't answering" })).toBeVisible()
+    expect(screen.queryByLabelText('Ask Orin')).toBeNull()
+
+    stubServer(READY)
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByText('The board is quiet.')).toBeVisible()
+  })
+
+  it('tries again by itself when the device reconnects', async () => {
+    serverDown()
+    render(<App />)
+    await screen.findByRole('heading', { name: "Orin isn't answering" })
+
+    stubServer(READY)
+    window.dispatchEvent(new Event('online'))
+
+    expect(await screen.findByText('The board is quiet.')).toBeVisible()
+  })
+
+  it('says the device is offline when it has no connection', async () => {
+    const onLine = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    serverDown()
+    render(<App />)
+
+    expect(await screen.findByRole('heading', { name: "You're offline" })).toBeVisible()
+    onLine.mockRestore()
+  })
+})
+

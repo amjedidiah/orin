@@ -1,6 +1,7 @@
 """Orin on Telegram: a webhook that answers you (and only you) through the same chat flow as the
 web app, plus a send helper that other features use to post results."""
 
+import json
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -90,12 +91,13 @@ def bot_for(
 
 async def notify(settings: Settings, text: str, bot: Telegram | None = None) -> bool:
     """Send `text` to the owner on Telegram, when it's set up. For scheduled jobs, reminders and
-    finished handoffs; True if it was sent."""
+    finished handoffs; True if it was sent. Telegram is a third party too, so secrets are
+    redacted first."""
     bot = bot or bot_for(settings)
     if bot is None or settings.telegram_owner_id is None:
         return False
     try:
-        await bot.send_message(settings.telegram_owner_id, text)
+        await bot.send_message(settings.telegram_owner_id, settings.redactor.text(text))
     except TelegramError:
         logger.exception("could not message the owner on Telegram")
         return False
@@ -106,6 +108,16 @@ def handoff_key(handoff_id: str) -> str:
     return f"telegram:handoff:{handoff_id}"
 
 
+# Handoffs whose result couldn't be sent, retried when the owner next writes to the bot.
+UNSENT_KEY = "telegram:unsent"
+UNSENT_LIMIT = 50
+
+
+async def _unsent(store: Store) -> list[str]:
+    raw = await store.kv_get(UNSENT_KEY)
+    return json.loads(raw) if raw else []
+
+
 async def handoff_finished(
     store: Store, settings: Settings, handoff: Handoff, bot: Telegram | None = None
 ) -> None:
@@ -114,7 +126,8 @@ async def handoff_finished(
         return
     if await store.kv_get(handoff_key(handoff.id)) is None:
         return
-    if not await store.kv_claim(handoff_key(handoff.id) + ":told", handoff.status):
+    told = handoff_key(handoff.id) + ":told"
+    if not await store.kv_claim(told, handoff.status):
         return
     task = handoff.task if len(handoff.task) <= 200 else handoff.task[:199] + "…"
     if handoff.status == "done":
@@ -122,8 +135,26 @@ async def handoff_finished(
         text = f"Done: {task}\n\n{result}"
     else:
         text = f"Not done ({handoff.status}): {task}"
-    # The agent's result goes to Telegram's servers too, so secrets stay out of it.
-    await notify(settings, settings.redactor.text(text), bot)
+    unsent = await _unsent(store)
+    if await notify(settings, text, bot):
+        if handoff.id in unsent:
+            await store.kv_set(UNSENT_KEY, json.dumps([i for i in unsent if i != handoff.id]))
+        return
+    # Not delivered: free the claim and keep it for the next try.
+    await store.kv_delete(told)
+    if handoff.id not in unsent:
+        await store.kv_set(UNSENT_KEY, json.dumps([*unsent, handoff.id][-UNSENT_LIMIT:]))
+
+
+async def send_unsent(store: Store, settings: Settings, bot: Telegram | None = None) -> None:
+    """Retry the handoff results that couldn't be sent before."""
+    for handoff_id in await _unsent(store):
+        handoff = await store.handoff(handoff_id)
+        if handoff is None:
+            remaining = [i for i in await _unsent(store) if i != handoff_id]
+            await store.kv_set(UNSENT_KEY, json.dumps(remaining))
+            continue
+        await handoff_finished(store, settings, handoff, bot)
 
 
 @dataclass
@@ -159,6 +190,8 @@ async def send_reply(orchestrator: Orchestrator, bot: Telegram, chat_id: int, re
         image = await store.load_image(name)
         if image is not None:
             await bot.send_photo(chat_id, image, name)
+    # Telegram and the speech provider are third parties: secrets in a reply stay home.
+    text = orchestrator.settings.redactor.text(text)
     if text:
         await bot.send_message(chat_id, text)
     if text and await store.kv_get(f"telegram:voice:{chat_id}") == "on":
@@ -227,7 +260,7 @@ async def _incoming_text(
         if not heard:
             await bot.send_message(chat_id, "I couldn't hear any words in that voice note.")
             return None
-        await bot.send_message(chat_id, f"Heard: {heard}")
+        await bot.send_message(chat_id, f"Heard: {orchestrator.settings.redactor.text(heard)}")
         return heard
     if photos := message.get("photo"):
         largest = max(photos, key=lambda p: p.get("file_size") or 0)
@@ -268,6 +301,8 @@ async def handle_update(orchestrator: Orchestrator, bot: Telegram, update: dict[
     # Telegram resends an update it thinks failed; answer each one once.
     if not await store.kv_claim(f"telegram:update:{update.get('update_id')}", "seen"):
         return
+    # Telegram is reachable again, so results that couldn't be sent earlier go first.
+    await send_unsent(store, orchestrator.settings, bot)
     try:
         incoming = await _incoming_text(orchestrator, bot, chat_id, message)
         if incoming is None:

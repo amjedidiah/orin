@@ -27,7 +27,6 @@ from orin.handoffs import (
     agent_status,
     clear_limit,
     dispatch_waiting,
-    expire_overdue,
     hand_off,
     mark_limited,
     reassign,
@@ -49,7 +48,7 @@ from orin.security import (
     uses_https,
 )
 from orin.semantic import chunk_text, embedder_from_settings
-from orin.telegram import bot_for, handle_update, handoff_finished
+from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
 
@@ -475,7 +474,9 @@ async def handoffs(
     status: Annotated[list[HandoffStatus] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[HandoffOut]:
-    await expire_overdue(orchestrator.store)  # the board shows what's timed out as it happens
+    await expire_and_tell(
+        orchestrator.store, orchestrator.settings
+    )  # the board shows what's timed out as it happens
     return [handoff_out(h) for h in await orchestrator.store.list_handoffs(status, limit)]
 
 
@@ -506,7 +507,7 @@ async def dispatch_handoffs(orchestrator: OrchestratorDep) -> list[HandoffOut]:
 @owner_only.get("/handoffs/{handoff_id}")
 async def handoff(handoff_id: str, orchestrator: OrchestratorDep) -> HandoffOut:
     store = orchestrator.store
-    await expire_overdue(store)
+    await expire_and_tell(store, orchestrator.settings)
     found = await store.handoff(handoff_id)
     if found is None:
         raise HTTPException(status_code=404, detail="no such handoff")

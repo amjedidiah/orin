@@ -45,6 +45,16 @@ class Stub:
         self.requests: list[httpx.Request] = []
         self.handoff_reads = 0
         self.refuse = False
+        self.profile: dict[str, str] = {"name": "Sam Rivera"}
+        self.facts: list[dict] = [
+            {
+                "id": "f0",
+                "kind": "task",
+                "text": "ship the CLI",
+                "source": "owner",
+                "updated_at": "2026-12-15",
+            }
+        ]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -76,6 +86,28 @@ class Stub:
                 200,
                 json=[{"id": "h2", "agent_id": "codex", "status": "open", "task": "fix the build"}],
             )
+        if path == "/api/memory":
+            return httpx.Response(200, json={"profile": dict(self.profile), "facts": self.facts})
+        if path == "/api/memory/facts" and method == "POST":
+            body = json.loads(request.content)
+            fact = {
+                "id": "f1",
+                "kind": body["kind"],
+                "text": body["text"],
+                "source": "owner",
+                "updated_at": "2026-12-16",
+            }
+            self.facts.append(fact)
+            return httpx.Response(201, json=fact)
+        if path.startswith("/api/memory/facts/") and method == "DELETE":
+            fact_id = path.rsplit("/", 1)[1]
+            if not any(f["id"] == fact_id for f in self.facts):
+                return httpx.Response(404, json={"detail": "no such fact"})
+            self.facts = [f for f in self.facts if f["id"] != fact_id]
+            return httpx.Response(204)
+        if path == "/api/memory/profile" and method == "PUT":
+            self.profile = json.loads(request.content)["profile"]
+            return httpx.Response(200, json={"profile": self.profile, "facts": self.facts})
         if path == "/api/agents":
             return httpx.Response(
                 200,
@@ -505,3 +537,85 @@ def test_status_with_only_revoked_agents_says_none_are_connected(
     assert result.exit_code == 0, result.output
     assert "No agents connected." in result.stdout
     assert "Old" not in result.stdout
+
+
+def test_remember_saves_and_prints_the_fact(stub: Stub):
+    result = runner.invoke(cli.app, ["remember", "prefers", "aisle", "seats"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "prefers aisle seats"
+    assert "f1" in result.stderr
+    assert stub.facts[-1]["kind"] == "note"
+
+
+def test_remember_a_task(stub: Stub):
+    runner.invoke(cli.app, ["remember", "--task", "renew passport"])
+
+    assert stub.facts[-1]["kind"] == "task"
+
+
+def test_forget_deletes_and_reports_unknown_ids(stub: Stub):
+    assert runner.invoke(cli.app, ["forget", "f0"]).exit_code == 0
+    assert stub.facts == []
+
+    missing = runner.invoke(cli.app, ["forget", "f0"])
+    assert missing.exit_code == 1
+    assert "orin memory list" in missing.stderr
+
+
+def test_memory_list_shows_profile_and_facts(stub: Stub):
+    result = runner.invoke(cli.app, ["memory", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "Sam Rivera" in result.stdout
+    assert "ship the CLI" in result.stdout
+
+
+def test_memory_export_writes_markdown(stub: Stub, tmp_path: Path):
+    target = tmp_path / "memory.md"
+
+    result = runner.invoke(cli.app, ["memory", "export", "--out", str(target)])
+
+    assert result.exit_code == 0, result.output
+    text = target.read_text()
+    assert text.startswith("# What Orin remembers")
+    assert "- **name:** Sam Rivera" in text
+    assert "## Open tasks\n\n- ship the CLI" in text
+    assert "## Notes\n\nNothing yet." in text
+
+
+def test_profile_edit_saves_changes_and_reports_them(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    seen: list[str] = []
+
+    def editor(text: str, **_: object) -> str:
+        seen.append(text)
+        return text.replace("name: Sam Rivera", "name: Sam R.") + "city: Lagos\n"
+
+    monkeypatch.setattr(cli.click, "edit", editor)
+
+    result = runner.invoke(cli.app, ["profile", "edit"])
+
+    assert result.exit_code == 0, result.output
+    assert "name: Sam Rivera" in seen[0]
+    assert stub.profile == {"name": "Sam R.", "city": "Lagos"}
+    assert "added: city" in result.stderr
+    assert "changed: name" in result.stderr
+
+
+def test_profile_edit_without_saving_changes_nothing(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(cli.click, "edit", lambda *_, **__: None)
+
+    result = runner.invoke(cli.app, ["profile", "edit"])
+
+    assert result.exit_code == 0
+    assert "No changes" in result.stderr
+    assert not any(r.method == "PUT" for r in stub.requests)
+
+
+def test_profile_edit_rejects_a_malformed_line(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(cli.click, "edit", lambda *_, **__: "name Sam\n")
+
+    result = runner.invoke(cli.app, ["profile", "edit"])
+
+    assert result.exit_code == 1
+    assert "Line 1" in result.stderr

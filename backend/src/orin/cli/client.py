@@ -125,6 +125,24 @@ class OrinClient:
     def agents(self) -> list[dict[str, Any]]:
         return self._request("GET", "/api/agents")
 
+    def memory(self) -> dict[str, Any]:
+        return self._request("GET", "/api/memory")
+
+    def remember(self, text: str, kind: str) -> dict[str, Any]:
+        return self._request("POST", "/api/memory/facts", json={"text": text, "kind": kind})
+
+    def forget(self, fact_id: str) -> None:
+        try:
+            response = self.http.delete(f"/api/memory/facts/{fact_id}")
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        if response.status_code == 404:
+            raise OrinError(f"No fact with id {fact_id}. `orin memory list` shows the ids.")
+        self._check(response)
+
+    def replace_profile(self, profile: dict[str, str]) -> dict[str, Any]:
+        return self._request("PUT", "/api/memory/profile", json={"profile": profile})
+
     def check_access(self) -> None:
         """Raise unless this URL and token can read the owner's data."""
         self._request("GET", "/api/history", params={"limit": 1})

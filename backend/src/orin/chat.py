@@ -12,6 +12,7 @@ from orin.config import Settings
 from orin.db import Conversation, Store
 from orin.gateway import Gateway, ProviderError
 from orin.handoffs import NoAgent, agent_status, hand_off, utcnow
+from orin.memory import memory_block, memory_context
 from orin.registry import MODELS, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 from orin.router import AgentOption, Step, agent_id_of, context_block, route
 
@@ -87,6 +88,12 @@ class Orchestrator:
             else format_context(await self.store.recent_conversations(CONTEXT_TURNS))
         )
 
+        # What the owner asked Orin to remember goes to the answering model, never the router.
+        memory = "" if self.settings.orin_public_demo else await memory_context(self.store, message)
+        background = "\n\n".join(
+            part for part in (context_block(context), memory_block(memory)) if part
+        )
+
         # Demo visitors never reach the owner's agents.
         agents = [] if self.settings.orin_public_demo else await self._agent_options()
         decision = await route(
@@ -100,9 +107,9 @@ class Orchestrator:
             result = StepResult(target=step.target)
             results.append(result)
             run = (
-                self._hand_off(index, step, decision.reason, context, result)
+                self._hand_off(index, step, decision.reason, background, result)
                 if agent_id_of(step.target)
-                else self._run_step(index, step, previous, context, result)
+                else self._run_step(index, step, previous, background, result)
             )
             async for event in run:
                 yield event
@@ -236,7 +243,8 @@ class Orchestrator:
             yield {"type": "image", "index": index, "url": result.image_url}
             return
 
-        prompt = f"{context_block(context)}\n\nTask:\n{step.instruction}"
+        # `context` is the prepared background: recent turns and memory, each marked as data.
+        prompt = f"{context}\n\nTask:\n{step.instruction}"
         if previous:
             prompt += f"\n\nInput from the previous step:\n{previous}"
         stream = await self.gateway.open_text_stream(target_id, PERSONA, prompt)

@@ -4,6 +4,7 @@ import sys
 import time
 from typing import Annotated, Any
 
+import click
 import httpx
 import typer
 from rich.console import Console
@@ -244,3 +245,142 @@ def status() -> None:
 
     out.print(agent_table if active_agents else "No agents connected.")
     out.print(handoff_table if handoffs else "No open handoffs.")
+
+
+memory_app = typer.Typer(help="See and export what Orin remembers.", no_args_is_help=True)
+profile_app = typer.Typer(help="The profile Orin keeps about you.", no_args_is_help=True)
+app.add_typer(memory_app, name="memory")
+app.add_typer(profile_app, name="profile")
+
+
+@app.command()
+def remember(
+    note: Annotated[list[str], typer.Argument(help="what Orin should remember")],
+    task: Annotated[bool, typer.Option(help="save it as an open task")] = False,
+) -> None:
+    """Save a fact for Orin and your agents to use."""
+    text = " ".join(note).strip()
+    if not text:
+        raise fail("Nothing to remember.")
+    with client_for(config_file.load()) as client:
+        try:
+            fact = client.remember(text, "task" if task else "note")
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Remembered {fact['kind']} {fact['id']}:")
+    out.print(fact["text"], markup=False)
+
+
+@app.command()
+def forget(fact_id: Annotated[str, typer.Argument(help="id from `orin memory list`")]) -> None:
+    """Delete a fact everywhere, so no agent can read it back."""
+    with client_for(config_file.load()) as client:
+        try:
+            client.forget(fact_id)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Forgot {fact_id}.")
+
+
+@memory_app.command("list")
+def memory_list() -> None:
+    """Show the profile and every fact, with ids."""
+    with client_for(config_file.load()) as client:
+        try:
+            memory = client.memory()
+        except OrinError as error:
+            raise fail(str(error)) from error
+    profile = Table(title="Profile", title_justify="left")
+    profile.add_column("key")
+    profile.add_column("value")
+    for key, value in memory["profile"].items():
+        profile.add_row(key, value)
+    facts = Table(title="Facts", title_justify="left")
+    for column in ("id", "kind", "text", "from", "updated"):
+        facts.add_column(column)
+    for item in memory["facts"]:
+        facts.add_row(item["id"], item["kind"], item["text"], item["source"], item["updated_at"])
+    out.print(profile if memory["profile"] else "No profile yet. Try `orin profile edit`.")
+    out.print(facts if memory["facts"] else "No facts yet. Try `orin remember`.")
+
+
+def export_markdown(memory: dict[str, Any]) -> str:
+    lines = ["# What Orin remembers", "", "## Profile", ""]
+    if memory["profile"]:
+        lines += [f"- **{key}:** {value}" for key, value in memory["profile"].items()]
+    else:
+        lines.append("Nothing yet.")
+    for kind, title in (("task", "Open tasks"), ("note", "Notes")):
+        items = [f for f in memory["facts"] if f["kind"] == kind]
+        lines += ["", f"## {title}", ""]
+        lines += [f"- {f['text']} _(from {f['source']}, {f['updated_at']})_" for f in items]
+        if not items:
+            lines.append("Nothing yet.")
+    return "\n".join(lines) + "\n"
+
+
+@memory_app.command("export")
+def memory_export(
+    output: Annotated[
+        typer.FileTextWrite | None, typer.Option("--out", "-o", help="file to write")
+    ] = None,
+) -> None:
+    """Write everything Orin remembers as Markdown, to stdout or a file."""
+    with client_for(config_file.load()) as client:
+        try:
+            memory = client.memory()
+        except OrinError as error:
+            raise fail(str(error)) from error
+    text = export_markdown(memory)
+    if output is None:
+        out.print(text, end="", markup=False)
+    else:
+        output.write(text)
+        err.print(f"Wrote {len(memory['facts'])} facts and the profile to {output.name}.")
+
+
+def parse_profile(text: str) -> dict[str, str]:
+    """`key: value` lines; blank lines and lines starting with # are skipped."""
+    profile: dict[str, str] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, value = stripped.partition(":")
+        if not sep or not key.strip():
+            raise OrinError(f"Line {number} needs the form `key: value`.")
+        profile[key.strip()] = value.strip()
+    return profile
+
+
+PROFILE_HELP = """\
+# Your Orin profile. One `key: value` per line, for example `timezone: Africa/Lagos`.
+# Lines starting with # are ignored. Delete a line to remove it. Save and close to apply.
+"""
+
+
+@profile_app.command("edit")
+def profile_edit() -> None:
+    """Open the profile in $EDITOR and save it back. The text is never kept on disk."""
+    with client_for(config_file.load()) as client:
+        try:
+            current = client.memory()["profile"]
+            body = PROFILE_HELP + "".join(f"{k}: {v}\n" for k, v in current.items())
+            # click writes a temporary file for the editor and removes it afterwards.
+            edited = click.edit(body, extension=".txt", require_save=True)
+            if edited is None:
+                err.print("No changes.")
+                return
+            profile = parse_profile(edited)
+            if profile == current:
+                err.print("No changes.")
+                return
+            saved = client.replace_profile(profile)["profile"]
+        except OrinError as error:
+            raise fail(str(error)) from error
+    added = sorted(saved.keys() - current.keys())
+    removed = sorted(current.keys() - saved.keys())
+    changed = sorted(k for k in saved.keys() & current.keys() if saved[k] != current[k])
+    for label, keys in (("added", added), ("changed", changed), ("removed", removed)):
+        if keys:
+            err.print(f"{label}: {', '.join(keys)}")

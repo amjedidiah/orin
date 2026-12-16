@@ -568,6 +568,49 @@ async def test_a_finished_handoff_shows_its_result(client: AsyncClient, orchestr
     assert (after["status"], after["result"]) == ("done", "Approved with two notes")
 
 
+async def test_a_handoff_for_a_role_shows_its_limits_and_outcome(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    from orin.roles import Role, save_roles
+
+    await connect_agents(orchestrator)
+    await orchestrator.store.set_agent_role("claude", "coding")
+    await save_roles(orchestrator.store, {"coding": Role("coding", max_steps=5)})
+    created = (
+        await client.post("/api/handoffs", json={"task": "Fix the test", "role": "coding"})
+    ).json()
+    outcome = {
+        "summary": "Fixed",
+        "files_changed": ["a.py"],
+        "commands_run": ["pytest"],
+        "limitations": "None",
+    }
+    await orchestrator.store.complete_handoff("claude", created["id"], "Fixed", outcome=outcome)
+
+    after = (await client.get(f"/api/handoffs/{created['id']}")).json()
+    agents = (await client.get("/api/agents")).json()
+
+    assert (created["agent_id"], created["role"], created["steps"]) == ("claude", "coding", 0)
+    assert created["limits"]["max_steps"] == 5
+    assert created["deadline"] is not None
+    assert (after["status"], after["outcome"], after["deadline"]) == ("done", outcome, None)
+    assert {a["id"]: a["role"] for a in agents} == {"codex": None, "claude": "coding"}
+
+
+async def test_a_named_agent_with_another_role_is_refused(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    await connect_agents(orchestrator)
+    await orchestrator.store.set_agent_role("claude", "writing")
+
+    response = await client.post(
+        "/api/handoffs", json={"task": "Fix it", "agent_id": "claude", "role": "coding"}
+    )
+
+    assert response.status_code == 409
+    assert "takes writing work" in response.json()["detail"]
+
+
 @pytest.mark.parametrize(("method", "path"), [("GET", "/api/agents"), ("GET", "/api/handoffs")])
 async def test_public_demo_hides_agents_and_handoffs(
     client: AsyncClient, orchestrator: Orchestrator, method: str, path: str

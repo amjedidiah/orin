@@ -6,7 +6,6 @@ twice, because each run first claims `job:<id>:run:<slot>` in the store.
 """
 
 import json
-import re
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -37,10 +36,17 @@ FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day of month", 1, 31), ("month",
 WEEKDAY = ("day of week", 0, 7)  # 0 and 7 are both Sunday
 
 
+def _is_range(body: str) -> bool:
+    start, dash, end = body.partition("-")
+    return bool(dash) and start.isdigit() and end.isdigit()
+
+
 def _field(text: str, name: str, low: int, high: int) -> frozenset[int]:
     values: set[int] = set()
     for part in text.split(","):
         body, _, step_text = part.partition("/")
+        if len(body) > 5 or len(step_text) > 2:  # no field value needs more than two digits
+            raise CronError(f"bad {name} field: {part[:20]}")
         if step_text and not step_text.isdigit():
             raise CronError(f"bad step in the {name} field: {part}")
         step = int(step_text) if step_text else 1
@@ -48,8 +54,9 @@ def _field(text: str, name: str, low: int, high: int) -> frozenset[int]:
             raise CronError(f"the {name} step must be at least 1")
         if body == "*":
             start, end = low, high
-        elif re.fullmatch(r"\d+-\d+", body):
-            start, end = (int(n) for n in body.split("-"))
+        elif _is_range(body):
+            start_text, _, end_text = body.partition("-")
+            start, end = int(start_text), int(end_text)
         elif body.isdigit():
             start = int(body)
             end = high if step_text else start

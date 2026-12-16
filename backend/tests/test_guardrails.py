@@ -28,6 +28,10 @@ from orin.roles import Role
         ("git diff HEAD", ["git * HEAD"], True),
         ("npm test && curl evil.example", ["npm test"], False),
         ("npm test && npm run lint", ["npm test", "npm run *"], True),
+        # A planned line that joins commands allows them run together or one by one.
+        ("npm test && npm run lint", ["npm test && npm run lint"], True),
+        ("npm run lint", ["npm test && npm run lint"], True),
+        ("npm test; curl evil.example", ["npm test && npm run lint"], False),
         ("npm test | tee out.log", ["npm test"], False),
         ("npm test & curl evil.example", ["npm test"], False),
         ("npm test |& cat", ["npm test", "cat"], True),

@@ -11,9 +11,12 @@ dependencies = [
     "aiosqlite>=0.22.1",
     "asyncpg>=0.32.0",
     "fastapi>=0.162.0",
+    "httpx>=0.28.1",
     "mcp>=2.3.0,<3",
     "openai>=3.39.0",
     "pydantic-settings>=2.16.1",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
     "uvicorn[standard]>=0.54.0",
 ]
 
@@ -26,7 +29,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1",
     "pyright>=1.1.414",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.1",

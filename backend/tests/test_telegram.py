@@ -33,8 +33,11 @@ FILES = {
 class FakeTelegram:
     def __init__(self) -> None:
         self.sent: list[tuple[str, Any]] = []
+        self.down = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            return httpx.Response(502, text="bad gateway")
         path = request.url.path
         method = path.rsplit("/", 1)[-1]
         if "/file/bot" in path:
@@ -218,6 +221,50 @@ async def test_run_hands_off_and_reports_back_once(
         "Handed to Coder. I'll message you when it's done.",
         "Done: fix the login bug\n\nfixed and tested",
     ]
+
+
+async def test_a_result_that_couldnt_be_sent_goes_when_the_owner_writes_again(
+    owner: Orchestrator, bot: Telegram, fake: FakeTelegram
+):
+    store = owner.store
+    await store.create_agent("coder-1a2b", "Coder", "hash", ["read", "write"], ["code"])
+    await handle_update(owner, bot, update(1, text="/run fix the login bug"))
+    [handoff] = await store.list_handoffs(None, 10)
+    done = await store.complete_handoff("coder-1a2b", handoff.id, "fixed and tested", 1)
+    assert done is not None
+
+    fake.down = True
+    await handoff_finished(store, owner.settings, done, bot)
+    fake.down = False
+    await handle_update(owner, bot, update(2, text="hello"))
+    await handle_update(owner, bot, update(3, text="hello"))
+
+    assert fake.texts() == [
+        "Handed to Coder. I'll message you when it's done.",
+        "Done: fix the login bug\n\nfixed and tested",
+        "Hello from Spark",
+        "Hello from Spark",
+    ]
+
+
+async def test_replies_and_results_are_redacted_before_telegram(
+    owner: Orchestrator, bot: Telegram, fake: FakeTelegram, gateway: FakeGateway
+):
+    secret = "ghp_" + "a1B2" * 9
+    gateway.text_replies[MUSE_SPARK] = [f"Your token is {secret}"]
+    store = owner.store
+    await store.create_agent("coder-1a2b", "Coder", "hash", ["read", "write"], ["code"])
+    await handle_update(owner, bot, update(1, text="what was my token?"))
+    await handle_update(owner, bot, update(2, text="/run rotate it"))
+    [handoff] = await store.list_handoffs(None, 10)
+    done = await store.complete_handoff("coder-1a2b", handoff.id, f"new one: {secret}", 1)
+    assert done is not None
+    await notify(owner.settings, f"job said {secret}", bot)
+    await handoff_finished(store, owner.settings, done, bot)
+
+    assert fake.texts()
+    assert not any(secret in text for text in fake.texts())
+    assert "[redacted: token]" in fake.texts()[0]
 
 
 async def test_run_without_agents_says_so(owner: Orchestrator, bot: Telegram, fake: FakeTelegram):

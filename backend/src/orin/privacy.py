@@ -31,6 +31,8 @@ class Rule:
     check: Callable[[str], bool] | None = None
 
 
+# A value already replaced by a marker isn't a password ("token is [redacted: token]").
+_NOT_MARKED = r"(?!\[redacted)"
 _LABEL = r"(?i)\b(?:password|passwd|passphrase|passcode|pwd|pin|secret|api[ _-]?key|token)\b"
 
 # Known secret shapes. Order matters: longer, more specific shapes go first so a private key is
@@ -59,12 +61,14 @@ SECRET_RULES = (
     # backslash, as in text that was already written out as JSON.
     Rule(
         "password",
-        re.compile(_LABEL + r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?([^\s\"'\\]{4,})"),
+        re.compile(
+            _LABEL + r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?" + _NOT_MARKED + r"([^\s\"'\\]{4,})"
+        ),
         group=1,
     ),
     Rule(
         "password",
-        re.compile(_LABEL + r"\s+is\s+[\"']?([^\s\"']{4,})"),
+        re.compile(_LABEL + r"\s+is\s+[\"']?" + _NOT_MARKED + r"([^\s\"']{4,})"),
         group=1,
         check=lambda found: len(found) >= 12 or bool(re.search(r"[\d\W_]", found)),
     ),

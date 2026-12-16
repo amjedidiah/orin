@@ -90,6 +90,14 @@ class Orchestrator:
 
         # What the owner asked Orin to remember goes to the answering model, never the router.
         memory = "" if self.settings.orin_public_demo else await memory_context(self.store, message)
+
+        # Every model is a third party: secrets never leave, whether typed now or remembered.
+        # The conversation is still saved as typed; only what goes out is redacted.
+        redactor = self.settings.redactor
+        outgoing, redactions = redactor.redact(message)
+        context, found_in_context = redactor.redact(context)
+        memory, found_in_memory = redactor.redact(memory)
+        redactions += found_in_context + found_in_memory
         background = "\n\n".join(
             part for part in (context_block(context), memory_block(memory)) if part
         )
@@ -97,9 +105,10 @@ class Orchestrator:
         # Demo visitors never reach the owner's agents.
         agents = [] if self.settings.orin_public_demo else await self._agent_options()
         decision = await route(
-            self.gateway, message, context, self.availability.available_ids(), agents
+            self.gateway, outgoing, context, self.availability.available_ids(), agents
         )
-        yield {"type": "route", **decision.model_dump()}
+        route_record = {**decision.model_dump(), "redactions": redactions}
+        yield {"type": "route", **route_record}
 
         results: list[StepResult] = []
         previous = ""
@@ -124,7 +133,7 @@ class Orchestrator:
             conversation_id,
             prompt=message,
             response=response,
-            route=decision.model_dump(),
+            route=route_record,
             steps=[r.record() for r in results],
         )
         yield {"type": "done", "conversation_id": conversation_id, "number": number}
@@ -235,6 +244,8 @@ class Orchestrator:
     ) -> AsyncIterator[Event]:
         model = MODELS[target_id]
         result.target = target_id
+        # A previous model's answer can echo a secret back; it goes no further.
+        previous = self.settings.redactor.text(previous)
         if model.output == "image":
             image = await self.gateway.generate_image(previous or step.instruction)
             result.served_by = "Meta Model API"

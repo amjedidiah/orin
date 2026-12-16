@@ -31,6 +31,8 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Voice input, installable web app                                      | 3     | Planned |
 | Command line client with a local model fallback                       | 3     | Done    |
 | Search memory by meaning, and sync notes from allowed folders         | 3     | Done    |
+| Secrets redacted and health facts withheld from models and agents     | 3     | Done    |
+| Memory and conversations encrypted at rest                            | 3     | Planned |
 
 ## Run it locally
 
@@ -108,6 +110,18 @@ orin vault remove ~/notes/old    # a folder, a file, or a vault path such as not
 ```
 
 Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores. Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
+
+## What stays private
+
+Every model Orin calls and every connected agent is a third party, so:
+
+- **Secrets are redacted** before anything leaves: API keys, access tokens, private keys,
+  passwords and card numbers become a marker such as `[redacted: api key]`. Add your own shapes
+  as a JSON list of regular expressions in `ORIN_REDACT_PATTERNS`. Orin keeps your own copy as you
+  typed it, and each route records how many secrets it held back.
+- **Health facts stay home.** A remembered fact that reads as health (a diagnosis, medication,
+  therapy and the like) is tagged and kept from every model, agent and embeddings provider. In
+  the memory editor you can share one anyway, mark another as health, or untag it.
 
 ## Use Orin from scripts and apps
 

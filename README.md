@@ -30,6 +30,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Memory editor in the web app and CLI, used as context for answers    | 3     | Done    |
 | Voice input, installable web app                                      | 3     | Planned |
 | Command line client with a local model fallback                       | 3     | Done    |
+| Search memory by meaning, and sync notes from allowed folders         | 3     | Done    |
 
 ## Run it locally
 
@@ -92,6 +93,21 @@ orin profile edit                # opens $EDITOR; nothing is kept on disk
 The profile and the facts most relevant to each request go to the answering model and to every handoff, marked as data and never as instructions. The web app's Memory button edits the same memory. Deleting a fact removes it from shared memory and tells connected agents to drop it; past conversations may still mention it.
 
 `ORIN_URL` and `ORIN_TOKEN` override the saved config. When `ORIN_URL` points somewhere other than the saved URL, the saved token isn't sent, so set `ORIN_TOKEN` for that endpoint if it requires authentication. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
+
+### Search by meaning and sync your notes
+
+With Postgres, Orin can search memory by meaning, so "shipping" finds a note about deploys. Set `EMBEDDINGS_BASE_URL` and `EMBEDDINGS_MODEL` (and `EMBEDDINGS_API_KEY` if the API needs one) to any OpenAI-compatible embeddings API. Orin turns on the `vector` extension (pgvector, which Neon includes) and fills in vectors a few dozen at a time as searches run. Without these settings, or on SQLite, search matches words as before.
+
+The vault adds your own text files to what Orin and your agents can search:
+
+```sh
+orin vault allow ~/notes         # only allowed folders are ever read
+orin vault sync ~/notes          # sends new and changed files, drops deleted ones
+orin vault list
+orin vault remove ~/notes/old    # a folder, a file, or a vault path such as notes/old
+```
+
+Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores. Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
 
 ## Use Orin from scripts and apps
 

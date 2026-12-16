@@ -7,6 +7,7 @@ prepare their schema on first use, so nothing depends on app startup hooks.
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -18,6 +19,10 @@ from typing import Any, Protocol
 
 import aiosqlite
 import asyncpg
+
+from orin.semantic import Embedder, EmbeddingError, vector_literal
+
+log = logging.getLogger(__name__)
 
 # Columns added after their table first shipped. `CREATE TABLE IF NOT EXISTS` leaves an
 # existing table alone, so each store adds these where they are missing.
@@ -125,6 +130,18 @@ CREATE TABLE IF NOT EXISTS handoff_progress (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS handoff_progress_handoff ON handoff_progress (handoff_id, event_cursor);
+CREATE TABLE IF NOT EXISTS vault_files (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vault_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL REFERENCES vault_files(path) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vault_chunks_path ON vault_chunks (path);
 """
 
 POSTGRES_SCHEMA = """
@@ -223,6 +240,18 @@ CREATE TABLE IF NOT EXISTS handoff_progress (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS handoff_progress_handoff ON handoff_progress (handoff_id, event_cursor);
+CREATE TABLE IF NOT EXISTS vault_files (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vault_chunks (
+    id BIGSERIAL PRIMARY KEY,
+    path TEXT NOT NULL REFERENCES vault_files(path) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vault_chunks_path ON vault_chunks (path);
 """ + "".join(
     # ALTER TABLE locks the table even when the column exists, so a cold start could block
     # (or deadlock with) live requests: alter only when the column is missing.
@@ -425,6 +454,36 @@ def _feed_item(row: Any) -> FeedItem:
     return FeedItem(row["cursor"], row["type"], row["source"], row["created_at"], body)
 
 
+@dataclass(frozen=True)
+class VaultFile:
+    """A text file synced from one of the owner's allowed folders, by its vault path."""
+
+    path: str
+    sha256: str
+    updated_at: str
+
+
+def _vault_item(row: Any) -> FeedItem:
+    body = {"path": row["path"], "text": row["text"]}
+    return FeedItem(0, "vault", "vault", row["updated_at"], body)
+
+
+def _item_key(item: FeedItem) -> str:
+    return json.dumps([item.kind, item.cursor, item.body], sort_keys=True)
+
+
+def interleave(*lists: list[FeedItem], limit: int) -> list[FeedItem]:
+    """Take from each list in turn, skipping repeats, so no one source crowds out the rest."""
+    seen: set[str] = set()
+    merged: list[FeedItem] = []
+    for row in range(max((len(items) for items in lists), default=0)):
+        for items in lists:
+            if row < len(items) and (key := _item_key(items[row])) not in seen:
+                seen.add(key)
+                merged.append(items[row])
+    return merged[:limit]
+
+
 def fold(text: object) -> object:
     """Unicode case folding for SQLite search (`Æther` matches `æther`); non-text passes."""
     return text.casefold() if isinstance(text, str) else text
@@ -601,7 +660,23 @@ class Store(Protocol):
         ...
 
     async def search_memory(self, query: str, limit: int) -> list[FeedItem]:
-        """Notes and conversations containing `query` (case-insensitive), newest first."""
+        """Notes, conversations and synced vault text about `query`: those containing it
+        (case-insensitive), mixed with the closest in meaning where the store can search by
+        meaning (Postgres with pgvector and an embeddings API)."""
+        ...
+
+    async def related_facts(self, query: str, limit: int) -> list[Fact] | None:
+        """Live facts closest in meaning to `query`; None where meaning search is off."""
+        ...
+
+    async def vault_files(self) -> list[VaultFile]: ...
+
+    async def put_vault_file(self, path: str, sha256: str, chunks: list[str]) -> None:
+        """Add a synced file, or replace its text if the path is already there."""
+        ...
+
+    async def remove_vault_files(self, paths: Sequence[str]) -> int:
+        """Forget these synced files and their text; returns how many were there."""
         ...
 
     async def set_agent_limit(self, agent_id: str, until: str | None, reason: str | None) -> bool:
@@ -1066,7 +1141,46 @@ class SQLiteStore:
             " ORDER BY e.cursor DESC LIMIT ?",
             (pattern, pattern, pattern, limit),
         )
-        return [_feed_item(row) for row in rows]
+        vault = await self._fetch(
+            "SELECT v.path, v.text, f.updated_at FROM vault_chunks v"
+            " JOIN vault_files f ON f.path = v.path"
+            " WHERE orin_fold(v.text) LIKE ? ESCAPE '\\'"
+            " ORDER BY f.updated_at DESC, v.path, v.position LIMIT ?",
+            (pattern, limit),
+        )
+        return interleave(
+            [_feed_item(row) for row in rows], [_vault_item(row) for row in vault], limit=limit
+        )
+
+    async def related_facts(self, query: str, limit: int) -> list[Fact] | None:
+        return None  # SQLite has no vector search; callers fall back to word overlap.
+
+    async def vault_files(self) -> list[VaultFile]:
+        rows = await self._fetch("SELECT * FROM vault_files ORDER BY path")
+        return [VaultFile(row["path"], row["sha256"], row["updated_at"]) for row in rows]
+
+    async def put_vault_file(self, path: str, sha256: str, chunks: list[str]) -> None:
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            await db.execute("DELETE FROM vault_files WHERE path = ?", (path,))
+            await db.execute(
+                "INSERT INTO vault_files (path, sha256, updated_at) VALUES (?, ?, ?)",
+                (path, sha256, now()),
+            )
+            await db.executemany(
+                "INSERT INTO vault_chunks (path, position, text) VALUES (?, ?, ?)",
+                [(path, n, text) for n, text in enumerate(chunks)],
+            )
+            await db.commit()
+
+    async def remove_vault_files(self, paths: Sequence[str]) -> int:
+        removed = 0
+        async with self._connect() as db:
+            for path in paths:
+                cursor = await db.execute("DELETE FROM vault_files WHERE path = ?", (path,))
+                removed += cursor.rowcount
+            await db.commit()
+        return removed
 
     async def set_agent_limit(self, agent_id: str, until: str | None, reason: str | None) -> bool:
         async with self._connect() as db:
@@ -1302,10 +1416,50 @@ class SQLiteStore:
         return _handoff(rows[0])
 
 
+VECTOR_SCHEMA = """
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS embeddings (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    model TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    embedding vector NOT NULL,
+    PRIMARY KEY (kind, ref, model)
+);
+"""
+
+# What meaning search covers, with the text each vector is made from. A row whose digest no
+# longer matches its text (an edited fact) counts as missing and is embedded again.
+PENDING_EMBEDDINGS = """
+SELECT t.kind, t.ref, t.text FROM (
+    SELECT 'fact' AS kind, f.id AS ref, f.text AS text FROM facts f WHERE NOT f.deleted
+    UNION ALL
+    SELECT 'conversation', c.event_cursor::text, c.prompt || E'\\n\\n' || c.response
+    FROM conversations c
+    UNION ALL
+    SELECT 'vault', v.id::text, v.text FROM vault_chunks v
+) AS t
+WHERE t.text <> '' AND NOT EXISTS (
+    SELECT 1 FROM embeddings e
+    WHERE e.kind = t.kind AND e.ref = t.ref AND e.model = $1 AND e.digest = md5(t.text)
+)
+LIMIT $2
+"""
+# Embedded per search at most, so a large backlog fills in over a few searches.
+PENDING_LIMIT = 64
+
+
 class PostgresStore:
-    def __init__(self, dsn: str, server_settings: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        server_settings: dict[str, str] | None = None,
+        embedder: Embedder | None = None,
+    ) -> None:
         self.dsn = dsn
         self.server_settings = server_settings
+        self.embedder = embedder
+        self._vectors = False
         self._pool: asyncpg.Pool | None = None
         self._lock = asyncio.Lock()
 
@@ -1325,6 +1479,7 @@ class PostgresStore:
                     try:
                         async with pool.acquire() as connection:
                             await connection.execute(POSTGRES_SCHEMA)
+                            self._vectors = await self._enable_vectors(connection)
                     except BaseException:
                         # Don't leak a pool per request while the schema keeps failing.
                         await pool.close()
@@ -1334,6 +1489,94 @@ class PostgresStore:
 
     async def init(self) -> None:
         await self._get_pool()
+
+    async def _enable_vectors(self, connection: Any) -> bool:
+        """Meaning search needs an embeddings API and pgvector; without either, words only."""
+        if self.embedder is None:
+            return False
+        try:
+            async with connection.transaction():
+                await connection.execute(VECTOR_SCHEMA)
+        except asyncpg.PostgresError as error:
+            log.warning("meaning search is off, pgvector isn't available: %s", error)
+            return False
+        return True
+
+    @staticmethod
+    async def _drop_embeddings(connection: Any, kind: str, refs: list[str]) -> None:
+        """Forgotten text must not live on as a vector, even with meaning search now off."""
+        if refs and await connection.fetchval("SELECT to_regclass('embeddings') IS NOT NULL"):
+            await connection.execute(
+                "DELETE FROM embeddings WHERE kind = $1 AND ref = ANY($2::text[])", kind, refs
+            )
+
+    async def _index_pending(self, pool: asyncpg.Pool, embedder: Embedder) -> None:
+        rows = await pool.fetch(PENDING_EMBEDDINGS, embedder.model, PENDING_LIMIT)
+        if not rows:
+            return
+        vectors = await embedder.embed([row["text"] for row in rows])
+        await pool.executemany(
+            "INSERT INTO embeddings (kind, ref, model, digest, embedding)"
+            " VALUES ($1, $2, $3, md5($4), $5::vector)"
+            " ON CONFLICT (kind, ref, model)"
+            " DO UPDATE SET digest = EXCLUDED.digest, embedding = EXCLUDED.embedding",
+            [
+                (row["kind"], row["ref"], embedder.model, row["text"], vector_literal(vector))
+                for row, vector in zip(rows, vectors, strict=True)
+            ],
+        )
+
+    async def _nearest(self, query: str, kinds: list[str], limit: int) -> list[tuple[str, str]]:
+        """(kind, ref) of the closest embedded items, nearest first. Raises EmbeddingError or
+        asyncpg.PostgresError when meaning search can't run right now."""
+        assert self.embedder is not None
+        pool = await self._get_pool()
+        await self._index_pending(pool, self.embedder)
+        [vector] = await self.embedder.embed([query])
+        rows = await pool.fetch(
+            "SELECT kind, ref FROM embeddings WHERE model = $1 AND kind = ANY($2::text[])"
+            " ORDER BY embedding <=> $3::vector LIMIT $4",
+            self.embedder.model,
+            kinds,
+            vector_literal(vector),
+            limit,
+        )
+        return [(row["kind"], row["ref"]) for row in rows]
+
+    async def _meaning_search(self, query: str, limit: int) -> list[FeedItem]:
+        hits = await self._nearest(query, ["fact", "conversation", "vault"], limit)
+        pool = await self._get_pool()
+        fact_ids = [ref for kind, ref in hits if kind == "fact"]
+        fact_rows = await pool.fetch(
+            "SELECT id, source_event_cursors FROM facts WHERE id = ANY($1::text[]) AND NOT deleted",
+            fact_ids,
+        )
+        fact_cursor = {row["id"]: json.loads(row["source_event_cursors"])[-1] for row in fact_rows}
+        cursors = [int(ref) for kind, ref in hits if kind == "conversation"]
+        events = await pool.fetch(
+            f"{FEED_SELECT} WHERE e.cursor = ANY($1::bigint[])"
+            " AND e.type IN ('conversation', 'note')",
+            cursors + list(fact_cursor.values()),
+        )
+        by_cursor = {row["cursor"]: _feed_item(row) for row in events}
+        chunk_ids = [int(ref) for kind, ref in hits if kind == "vault"]
+        chunks = await pool.fetch(
+            "SELECT v.id, v.path, v.text, f.updated_at FROM vault_chunks v"
+            " JOIN vault_files f ON f.path = v.path WHERE v.id = ANY($1::bigint[])",
+            chunk_ids,
+        )
+        by_chunk = {str(row["id"]): _vault_item(row) for row in chunks}
+        found: list[FeedItem] = []
+        for kind, ref in hits:
+            if kind == "fact" and ref in fact_cursor:
+                item = by_cursor.get(fact_cursor[ref])
+            elif kind == "conversation":
+                item = by_cursor.get(int(ref))
+            else:
+                item = by_chunk.get(ref)
+            if item is not None:
+                found.append(item)
+        return found
 
     async def close(self) -> None:
         if self._pool is not None:
@@ -1687,6 +1930,7 @@ class PostgresStore:
                 now(),
                 fact_id,
             )
+            await self._drop_embeddings(connection, "fact", [fact_id])
             await connection.execute(
                 "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = 'note'", cursors
             )
@@ -1726,7 +1970,75 @@ class PostgresStore:
             like_pattern(query),
             limit,
         )
-        return [_feed_item(row) for row in rows]
+        vault = await pool.fetch(
+            "SELECT v.path, v.text, f.updated_at FROM vault_chunks v"
+            " JOIN vault_files f ON f.path = v.path WHERE v.text ILIKE $1 ESCAPE '\\'"
+            " ORDER BY f.updated_at DESC, v.path, v.position LIMIT $2",
+            like_pattern(query),
+            limit,
+        )
+        words = interleave(
+            [_feed_item(row) for row in rows], [_vault_item(row) for row in vault], limit=limit
+        )
+        if not self._vectors:
+            return words
+        try:
+            meaning = await self._meaning_search(query, limit)
+        except (EmbeddingError, asyncpg.PostgresError) as error:
+            log.warning("meaning search failed, using word matches: %s", error)
+            return words
+        return interleave(words, meaning, limit=limit)
+
+    async def related_facts(self, query: str, limit: int) -> list[Fact] | None:
+        await self._get_pool()
+        if not self._vectors:
+            return None
+        try:
+            hits = await self._nearest(query, ["fact"], limit)
+        except (EmbeddingError, asyncpg.PostgresError) as error:
+            log.warning("meaning search failed, using word overlap: %s", error)
+            return None
+        pool = await self._get_pool()
+        ids = [ref for _, ref in hits]
+        rows = await pool.fetch(
+            "SELECT * FROM facts WHERE id = ANY($1::text[]) AND NOT deleted", ids
+        )
+        by_id = {row["id"]: _fact(row) for row in rows}
+        return [by_id[ref] for ref in ids if ref in by_id]
+
+    async def vault_files(self) -> list[VaultFile]:
+        pool = await self._get_pool()
+        rows = await pool.fetch("SELECT * FROM vault_files ORDER BY path")
+        return [VaultFile(row["path"], row["sha256"], row["updated_at"]) for row in rows]
+
+    async def put_vault_file(self, path: str, sha256: str, chunks: list[str]) -> None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            old = await connection.fetch("SELECT id FROM vault_chunks WHERE path = $1", path)
+            await self._drop_embeddings(connection, "vault", [str(row["id"]) for row in old])
+            await connection.execute("DELETE FROM vault_files WHERE path = $1", path)
+            await connection.execute(
+                "INSERT INTO vault_files (path, sha256, updated_at) VALUES ($1, $2, $3)",
+                path,
+                sha256,
+                now(),
+            )
+            await connection.executemany(
+                "INSERT INTO vault_chunks (path, position, text) VALUES ($1, $2, $3)",
+                [(path, n, text) for n, text in enumerate(chunks)],
+            )
+
+    async def remove_vault_files(self, paths: Sequence[str]) -> int:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            old = await connection.fetch(
+                "SELECT id FROM vault_chunks WHERE path = ANY($1::text[])", list(paths)
+            )
+            await self._drop_embeddings(connection, "vault", [str(row["id"]) for row in old])
+            status = await connection.execute(
+                "DELETE FROM vault_files WHERE path = ANY($1::text[])", list(paths)
+            )
+        return int(status.split()[-1])
 
     async def set_agent_limit(self, agent_id: str, until: str | None, reason: str | None) -> bool:
         pool = await self._get_pool()
@@ -1970,7 +2282,9 @@ class PostgresStore:
         return _handoff(done)
 
 
-def make_store(database_url: str | None, sqlite_path: Path) -> Store:
+def make_store(
+    database_url: str | None, sqlite_path: Path, embedder: Embedder | None = None
+) -> Store:
     if database_url:
-        return PostgresStore(database_url)
+        return PostgresStore(database_url, embedder=embedder)
     return SQLiteStore(sqlite_path)

@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 from starlette.datastructures import State
@@ -36,13 +36,14 @@ from orin.jobs import (
     MAX_JOBS,
     CronError,
     Job,
+    JobsBusy,
+    add_job,
     delete_job,
     last_run,
     load_jobs,
     new_job,
     run_due_jobs,
     run_job,
-    save_jobs,
     update_job,
 )
 from orin.mcp_server import build_mcp_server, mcp_http_app
@@ -91,6 +92,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 # The API docs are off: nothing uses them, and they'd map the API for anyone who finds them.
 app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+@app.exception_handler(JobsBusy)
+async def jobs_busy(_request: Request, error: JobsBusy) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
 app.add_middleware(SecurityHeaders)
 
 
@@ -852,9 +860,6 @@ async def jobs(orchestrator: OrchestratorDep) -> list[JobOut]:
 @owner_only.post("/jobs", status_code=201)
 async def create_job(body: JobRequest, orchestrator: OrchestratorDep) -> JobOut:
     store = orchestrator.store
-    existing = await load_jobs(store)
-    if len(existing) >= MAX_JOBS:
-        raise HTTPException(status_code=409, detail=f"Orin keeps at most {MAX_JOBS} jobs")
     if body.agent_id is not None and await store.agent(body.agent_id) is None:
         raise HTTPException(status_code=422, detail=f"no agent {body.agent_id}")
     try:
@@ -868,7 +873,8 @@ async def create_job(body: JobRequest, orchestrator: OrchestratorDep) -> JobOut:
         )
     except CronError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    await save_jobs(store, [*existing, job])
+    if not await add_job(store, job):
+        raise HTTPException(status_code=409, detail=f"Orin keeps at most {MAX_JOBS} jobs")
     return await job_out(store, job)
 
 

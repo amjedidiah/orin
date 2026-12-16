@@ -331,3 +331,17 @@ async def test_live_facts_page_without_gaps_or_repeats(store: PostgresStore):
         page = await store.live_facts(2, (page[-1].updated_at, page[-1].id))
 
     assert sorted(seen) == [f"fact {n}" for n in range(5)]
+
+
+async def test_health_facts_are_tagged_and_can_be_shared(store: PostgresStore):
+    await store.add_note("owner", "takes insulin before dinner")
+    await store.add_note("owner", "likes window seats")
+    plain, health = sorted(await store.live_facts(10), key=lambda f: f.text)
+
+    assert (health.category, health.withheld) == ("health", True)
+    assert (plain.category, plain.withheld) == (None, False)
+    shared = await store.set_fact_privacy(health.id, "health", True)
+    assert shared is not None and not shared.withheld
+    edited = await store.update_fact(plain.id, "window seats, bad knee injury", "owner")
+    assert edited is not None and edited.category == "health"
+    assert await store.set_fact_privacy("missing", None, False) is None

@@ -137,7 +137,7 @@ async def test_answers_get_the_profile_and_relevant_facts(
     client: AsyncClient, orchestrator: Orchestrator, gateway
 ):
     await orchestrator.store.replace_profile({"name": "Sam Rivera"})
-    await orchestrator.store.add_note("owner", "allergic to nothing, loves jollof rice")
+    await orchestrator.store.add_note("owner", "eats anything, loves jollof rice")
 
     await client.post("/api/chat", json={"message": "suggest a rice dish"})
 

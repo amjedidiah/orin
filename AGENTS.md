@@ -44,6 +44,11 @@ CI (`.github/workflows/ci.yml`) runs all of these on every push. Keep it green.
 - Use only code, data and assets we have the rights to: permissively licensed dependencies and icons, no vendor logos.
 - Use synthetic data for demos and tests. No real personal data.
 
+## Deferred decisions
+
+- Managed workers: agents pull handoffs over MCP, and Orin runs no workers of its own. Add an Orin-managed worker runtime, a queue (Redis/RQ or Inngest) or a local runner only when one of these holds: three or more worker types need ordering, retries or fan-out that pulled handoffs can't give; work must run with no external agent to pick it up; or Orin is hosted where long-running processes are allowed (self-hosting, #13). Vercel's serverless functions can't run them.
+- WhatsApp: skipped for now. Its Business Platform needs a Meta business account and a dedicated phone number, messages outside a 24-hour reply window need pre-approved templates, and Meta charges per template message. The Telegram bot (#9) covers the same need with a free API. Revisit if Telegram stops meeting that need.
+
 ## Model IDs
 
 - Baseten: use `meta-models/muse-spark-open-1026`, not `meta-models/muse-spark-open` from Baseten's docs.

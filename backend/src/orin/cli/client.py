@@ -112,6 +112,20 @@ class OrinClient:
             facts += memory["facts"]
         return {"profile": memory["profile"], "facts": facts}
 
+    def vault_files(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/vault")["files"]
+
+    def put_vault_file(self, path: str, sha256: str, text: str) -> None:
+        body = {"path": path, "sha256": sha256, "text": text}
+        try:
+            response = self.http.put("/api/vault/files", json=body)
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        self._check(response)
+
+    def remove_vault_files(self, paths: list[str]) -> int:
+        return self._request("POST", "/api/vault/remove", json={"paths": paths})["removed"]
+
     def remember(self, text: str, kind: str) -> dict[str, Any]:
         return self._request("POST", "/api/memory/facts", json={"text": text, "kind": kind})
 

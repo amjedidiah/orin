@@ -45,6 +45,8 @@ from orin.security import (
     session_is_valid,
     uses_https,
 )
+from orin.semantic import chunk_text, embedder_from_settings
+from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 
 IMAGE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
 
@@ -79,7 +81,7 @@ def build_orchestrator() -> Orchestrator:
     settings = get_settings()
     gateway = ModelGateway(settings)
     database_url = settings.database_url.get_secret_value() if settings.database_url else None
-    store = make_store(database_url, settings.database_path)
+    store = make_store(database_url, settings.database_path, embedder_from_settings(settings))
     return Orchestrator(settings, gateway, store, Availability(gateway))
 
 
@@ -622,6 +624,59 @@ async def replace_profile(body: ProfileRequest, orchestrator: OrchestratorDep) -
     store = orchestrator.store
     await store.replace_profile({k: v for k, v in body.profile.items() if v})
     return await memory_page(store, MEMORY_LIMIT, None)
+
+
+VaultPath = Annotated[str, StringConstraints(min_length=1, max_length=512)]
+
+
+class VaultFileOut(BaseModel):
+    path: str
+    sha256: str
+    updated_at: str
+
+
+class VaultOut(BaseModel):
+    files: list[VaultFileOut]
+
+
+class VaultFileIn(BaseModel):
+    path: VaultPath
+    sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    text: Annotated[str, StringConstraints(max_length=MAX_FILE_BYTES)]
+
+
+class VaultRemove(BaseModel):
+    paths: Annotated[
+        list[Annotated[str, StringConstraints(max_length=512)]], Field(max_length=1000)
+    ]
+
+
+class VaultRemoved(BaseModel):
+    removed: int
+
+
+@owner_only.get("/vault")
+async def vault(orchestrator: OrchestratorDep) -> VaultOut:
+    """Every synced file, so the CLI can send only what changed and drop what's gone."""
+    files = await orchestrator.store.vault_files()
+    return VaultOut(files=[VaultFileOut(**f.__dict__) for f in files])
+
+
+@owner_only.put("/vault/files", status_code=204)
+async def put_vault_file(body: VaultFileIn, orchestrator: OrchestratorDep) -> Response:
+    # The CLI already applies the denylist; the server checks again so a secret file name
+    # is never stored, whatever sends it.
+    if not valid_vault_path(body.path) or not is_text_name(body.path):
+        raise HTTPException(status_code=422, detail="not a vault text file path")
+    if denied(body.path):
+        raise HTTPException(status_code=422, detail="that file is on the vault denylist")
+    await orchestrator.store.put_vault_file(body.path, body.sha256, chunk_text(body.text))
+    return Response(status_code=204)
+
+
+@owner_only.post("/vault/remove")
+async def remove_vault_files(body: VaultRemove, orchestrator: OrchestratorDep) -> VaultRemoved:
+    return VaultRemoved(removed=await orchestrator.store.remove_vault_files(body.paths))
 
 
 @protected.get("/images/{name}")

@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     byok_api_key: SecretStr | None = None
     byok_model: str | None = None
 
+    # Meaning-based memory search (Postgres with pgvector only): any OpenAI-compatible
+    # /embeddings API. Without a URL and a model, search matches words.
+    embeddings_base_url: str | None = None
+    embeddings_api_key: SecretStr | None = None
+    embeddings_model: str | None = None
+
     # "spark": best fit → Muse Spark → Muse Spark Open. "free": best fit → Muse Spark Open.
     orin_route_fallback: Literal["spark", "free"] = "spark"
 

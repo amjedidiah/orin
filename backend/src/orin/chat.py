@@ -149,19 +149,24 @@ class Orchestrator:
         yield {"type": "done", "conversation_id": conversation_id, "number": number}
 
     async def _agent_options(self) -> list[AgentOption | RoleOption]:
-        """Free agents without a role, and each role with a free agent. An agent with a role is
-        offered only through it, so its work always runs under the role's limits."""
+        """Free agents without a role, and each role that a free agent can take: its own free
+        agents, else the free generalists, who then run it under the role's limits. An agent
+        with a role is offered only through it, so its work always runs under those limits."""
         at = utcnow()
         free = [a for a in await self.store.list_agents() if agent_status(a, at).available]
         roles = await load_roles(self.store)
+        generalists = tuple(agent.name for agent in free if agent.role is None)
         options: list[AgentOption | RoleOption] = [
             AgentOption(agent.id, agent.name, tuple(agent.strengths))
             for agent in free
             if agent.role is None
         ]
-        for name in dict.fromkeys(agent.role for agent in free if agent.role is not None):
+        held = [agent.role for agent in free if agent.role is not None]
+        for name in dict.fromkeys([*roles, *held]):
+            members = tuple(agent.name for agent in free if agent.role == name) or generalists
+            if not members:
+                continue
             role = roles.get(name)
-            members = tuple(agent.name for agent in free if agent.role == name)
             options.append(RoleOption(name, role.description if role else "", members))
         return options
 

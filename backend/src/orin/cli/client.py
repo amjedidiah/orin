@@ -104,7 +104,13 @@ class OrinClient:
         return self._request("GET", "/api/agents")
 
     def memory(self) -> dict[str, Any]:
-        return self._request("GET", "/api/memory")
+        """The profile and every fact, following the pages until the last one."""
+        memory = self._request("GET", "/api/memory")
+        facts = list(memory["facts"])
+        while memory.get("next"):
+            memory = self._request("GET", "/api/memory", params={"after": memory["next"]})
+            facts += memory["facts"]
+        return {"profile": memory["profile"], "facts": facts}
 
     def remember(self, text: str, kind: str) -> dict[str, Any]:
         return self._request("POST", "/api/memory/facts", json={"text": text, "kind": kind})

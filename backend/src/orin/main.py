@@ -513,8 +513,18 @@ MEMORY_LIMIT = 500
 OWNER_SOURCE = "owner"
 FactKind = Literal["note", "task"]
 FactText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-ProfileKey = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
-ProfileValue = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)]
+# The profile is edited as `key: value` lines, so a key holds no colon or line break and
+# doesn't start with # (a comment in the CLI editor), and a value is one line. Anything
+# accepted here then reads back exactly from that text.
+ProfileKey = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=64, pattern=r"^[^:#\r\n][^:\r\n]*$"
+    ),
+]
+ProfileValue = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=2000, pattern=r"^[^\r\n]*$")
+]
 
 
 class FactOut(BaseModel):
@@ -528,6 +538,8 @@ class FactOut(BaseModel):
 class MemoryOut(BaseModel):
     profile: dict[str, str]
     facts: list[FactOut]
+    # Pass as `after` for the next page of facts; None once every fact has been sent.
+    next: str | None = None
 
 
 class FactRequest(BaseModel):
@@ -547,13 +559,36 @@ def fact_out(fact: Fact) -> FactOut:
     return FactOut(**fact.__dict__)
 
 
-@owner_only.get("/memory")
-async def memory(orchestrator: OrchestratorDep) -> MemoryOut:
-    store = orchestrator.store
+def page_token(fact: Fact) -> str:
+    return f"{fact.updated_at}|{fact.id}"
+
+
+def parse_page_token(token: str) -> tuple[str, str]:
+    stamp, sep, fact_id = token.partition("|")
+    if not sep or not stamp or not fact_id:
+        raise HTTPException(status_code=422, detail="after is not a page token from this API")
+    return stamp, fact_id
+
+
+async def memory_page(store: Store, limit: int, after: str | None) -> MemoryOut:
+    # One extra row says whether another page follows.
+    facts = await store.live_facts(limit + 1, parse_page_token(after) if after else None)
+    page = facts[:limit]
     return MemoryOut(
         profile=await store.profile(),
-        facts=[fact_out(f) for f in await store.live_facts(MEMORY_LIMIT)],
+        facts=[fact_out(f) for f in page],
+        next=page_token(page[-1]) if len(facts) > limit else None,
     )
+
+
+@owner_only.get("/memory")
+async def memory(
+    orchestrator: OrchestratorDep,
+    after: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=MEMORY_LIMIT)] = MEMORY_LIMIT,
+) -> MemoryOut:
+    """The profile and one page of facts, newest first; follow `next` for the rest."""
+    return await memory_page(orchestrator.store, limit, after)
 
 
 @owner_only.post("/memory/facts", status_code=201)
@@ -586,7 +621,7 @@ async def replace_profile(body: ProfileRequest, orchestrator: OrchestratorDep) -
     """The profile becomes exactly what is sent; blank values are dropped."""
     store = orchestrator.store
     await store.replace_profile({k: v for k, v in body.profile.items() if v})
-    return await memory(orchestrator)
+    return await memory_page(store, MEMORY_LIMIT, None)
 
 
 @protected.get("/images/{name}")

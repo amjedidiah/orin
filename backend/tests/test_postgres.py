@@ -308,3 +308,16 @@ async def test_facts_and_profile_can_be_edited_and_forgotten(store: PostgresStor
     await store.replace_profile({"name": "Sam", "city": "Lagos"})
     await store.replace_profile({"name": "Sam Rivera"})
     assert await store.profile() == {"name": "Sam Rivera"}
+
+
+async def test_live_facts_page_without_gaps_or_repeats(store: PostgresStore):
+    for n in range(5):
+        await store.add_note("owner", f"fact {n}")
+
+    seen: list[str] = []
+    page = await store.live_facts(2)
+    while page:
+        seen += [f.text for f in page]
+        page = await store.live_facts(2, (page[-1].updated_at, page[-1].id))
+
+    assert sorted(seen) == [f"fact {n}" for n in range(5)]

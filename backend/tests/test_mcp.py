@@ -873,6 +873,23 @@ async def test_a_role_that_needs_approval_holds_the_handoff_until_the_owner_deci
     assert done["breaches"] == []
 
 
+async def test_an_agent_sees_its_held_handoff_however_many_others_are_held(hub: Hub, store: Store):
+    from orin.mcp_server import FEED_LIMIT
+
+    codex = await hub.agent("codex")
+    await hub.agent("claude")
+    plan = {"state": "pending", "summary": "Plan", "files": [], "commands": []}
+    for n in range(FEED_LIMIT + 1):
+        other = await hand_off(store, f"Draft {n}", "notes", agent_id="claude")
+        await store.hold_for_approval("claude", other.id, 1, plan)
+    mine = await hand_off(store, "Fix the login bug", "needs the repo", agent_id="codex")
+    await store.hold_for_approval("codex", mine.id, 1, plan)
+
+    handoffs = (await hub.call(codex, "get_handoffs"))["handoffs"]
+
+    assert [(h["id"], h["status"]) for h in handoffs] == [(mine.id, "awaiting_approval")]
+
+
 async def test_work_outside_the_allowlist_or_the_plan_is_flagged(hub: Hub, store: Store):
     codex = await hub.agent("codex")
     await guarded_role(store, allowed_commands=["npm test", "npm run *"], allowed_paths=["src/**"])

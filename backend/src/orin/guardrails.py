@@ -39,10 +39,16 @@ def _command_pattern(pattern: str) -> re.Pattern[str]:
 
 
 def command_allowed(command: str, patterns: list[str]) -> bool:
-    """Whether every command in this shell line matches one of `patterns`."""
+    """Whether every command in this shell line matches one of `patterns`. A pattern that joins
+    commands (as a plan's `npm test && npm run lint` does) counts as each of them."""
     if any(marker in command for marker in HIDDEN_COMMANDS):
         return False
-    compiled = [_command_pattern(p) for p in patterns]
+    compiled = [
+        _command_pattern(part)
+        for pattern in patterns
+        for part in COMMAND_SPLIT.split(pattern)
+        if part.strip()
+    ]
     parts = [" ".join(part.split()) for part in COMMAND_SPLIT.split(command)]
     parts = [part for part in parts if part]
     return bool(parts) and all(any(rx.match(part) for rx in compiled) for part in parts)

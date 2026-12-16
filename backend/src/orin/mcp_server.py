@@ -285,8 +285,7 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
             logger.exception("could not record the %s call of %s", tool, agent_id)
 
     async def held_handoffs(db: Store, agent_id: str) -> list[Handoff]:
-        held = await db.list_handoffs([AWAITING_APPROVAL], FEED_LIMIT, oldest_first=True)
-        return [h for h in held if h.agent_id == agent_id]
+        return await db.handoffs_of(agent_id, (AWAITING_APPROVAL,))
 
     async def refused(db: Store, agent_id: str, handoff_id: str) -> ToolError:
         """Why a write to this handoff was refused, in words the agent can act on."""

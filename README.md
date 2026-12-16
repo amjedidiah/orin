@@ -285,8 +285,10 @@ Every model Orin calls and every connected agent is a third party, so:
   key everything is stored as plain text and `/api/health` says `"encryption": "off"`. After you
   set a key for the first time, run `uv run python scripts/rotate_key.py` from `backend/` to seal
   what's already stored. To change the key, set the new one as `ORIN_ENCRYPTION_KEY`, put the old
-  one in `ORIN_OLD_ENCRYPTION_KEYS`, run the same script, then remove the old key. Keep the key
-  safe: without it Orin can't read what it sealed.
+  one in `ORIN_OLD_ENCRYPTION_KEYS`, run the same script, then remove the old key. The script moves
+  a connected Google Calendar's stored access to the new key too. Old keys only read: with no
+  `ORIN_ENCRYPTION_KEY`, nothing new is sealed and the health check says encryption is off. Keep
+  the key safe: without it Orin can't read what it sealed.
 
 ## Use Orin from scripts and apps
 

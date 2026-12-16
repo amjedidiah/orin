@@ -13,7 +13,9 @@ import asyncpg
 import pytest
 from cryptography.fernet import Fernet
 
-from orin.crypto import PLAIN, SEALED, Cipher, Unreadable
+from orin.calendar import TOKEN_KEY, reseal_token
+from orin.config import Settings
+from orin.crypto import PLAIN, SEALED, Cipher, Unreadable, seal, unseal
 from orin.db import SEALED_COLUMNS, PostgresStore, SQLiteStore, Store
 
 DSN = os.environ.get("TEST_DATABASE_URL")
@@ -154,3 +156,32 @@ def test_a_cipher_with_no_key_passes_text_through():
     assert PLAIN.seal("hello") == "hello"
     assert PLAIN.open("hello") == "hello"
     assert not PLAIN.on and Cipher([NEW_KEY]).on
+
+
+def keys(current: str | None, old: str | None = None) -> Settings:
+    return Settings.model_validate(
+        {"orin_encryption_key": current, "orin_old_encryption_keys": old}
+    )
+
+
+def test_old_keys_alone_read_but_never_seal():
+    sealed = Cipher([OLD_KEY]).seal(SECRET_NOTE)
+    retired = Cipher.from_settings(keys(None, OLD_KEY))
+
+    assert not retired.on
+    assert retired.open(sealed) == SECRET_NOTE
+    assert retired.seal("new text") == "new text"
+    assert retired.reseal(sealed) == sealed
+
+
+async def test_rotation_moves_the_calendar_access_to_the_new_key(open_store: Open):
+    store = open_store(PLAIN)
+    await store.kv_set(TOKEN_KEY, seal(keys(OLD_KEY), "synthetic-refresh-token"))
+
+    assert await reseal_token(store, keys(NEW_KEY, OLD_KEY))
+
+    assert unseal(keys(NEW_KEY), await store.kv_get(TOKEN_KEY) or "") == "synthetic-refresh-token"
+
+
+async def test_rotation_without_a_calendar_has_nothing_to_move(open_store: Open):
+    assert not await reseal_token(open_store(PLAIN), keys(NEW_KEY, OLD_KEY))

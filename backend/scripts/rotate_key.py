@@ -7,12 +7,14 @@ Run from `backend/` after setting a key for the first time, or after moving to a
 To rotate: make a new key, set ORIN_ENCRYPTION_KEY to it and ORIN_OLD_ENCRYPTION_KEYS to the
 old one (comma separate several), run this, then remove ORIN_OLD_ENCRYPTION_KEYS. Text written
 before a key was set is sealed too, and text the current key already sealed is left as it is,
-so running it twice is safe.
+so running it twice is safe. A connected Google Calendar's stored access moves to the new key
+too, so it keeps working once the old key is gone.
 """
 
 import asyncio
 import sys
 
+from orin.calendar import reseal_token
 from orin.config import get_settings
 from orin.crypto import Cipher, Unreadable
 from orin.db import make_store
@@ -28,6 +30,7 @@ async def main() -> int:
     store = make_store(url, settings.database_path, cipher=cipher)
     try:
         changed = await store.reseal()
+        calendar = await reseal_token(store, settings)
     except Unreadable as error:
         print(f"Stopped: {error}. Add the key that sealed it to ORIN_OLD_ENCRYPTION_KEYS.")
         return 1
@@ -36,6 +39,8 @@ async def main() -> int:
         if close is not None:
             await close()
     print(f"Sealed {changed} rows with the current key.")
+    if calendar:
+        print("Sealed the Google Calendar access with the current key.")
     return 0
 
 

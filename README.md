@@ -28,6 +28,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Memory summaries on open weights and chat history import              | 3     | Planned |
 | Dashboard of models and agents, with handoffs shown on the board      | 3     | Done    |
 | Memory editor, voice input, installable web app                       | 3     | Planned |
+| Command line client with a local model fallback                       | 3     | Done    |
 
 ## Run it locally
 
@@ -37,7 +38,7 @@ You need [uv](https://docs.astral.sh/uv/) for the backend and [Bun](https://bun.
 # backend/
 uv sync
 cp .env.example .env      # fill in MODEL_API_KEY, and ORIN_OWNER_TOKEN or ORIN_LOCAL_OPEN=true
-uv run orin               # http://127.0.0.1:8000
+uv run orin serve         # http://127.0.0.1:8000
 
 # web/
 bun install
@@ -59,6 +60,21 @@ uv run python scripts/agent.py revoke cursor-1a2b
 ```
 
 A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
+
+## Use Orin from the terminal
+
+The `orin` command talks to a local or deployed Orin with an owner access token (see the next section):
+
+```sh
+uv tool install ./backend        # or: pipx install ./backend
+orin login                       # asks for the URL and token, checks them, saves them
+orin ask "what changed in FastAPI 0.16x?"
+git diff | orin ask "write a PR description"   # piped input goes with the prompt
+orin run "fix the flaky test" --agent codex-1a2b --follow
+orin status                      # agents, and handoffs still open
+```
+
+`ORIN_URL` and `ORIN_TOKEN` override the saved config. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
 
 ## Use Orin from scripts and apps
 

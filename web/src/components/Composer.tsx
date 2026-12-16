@@ -39,6 +39,7 @@ export function Composer({ busy, onSend, onTranscribe }: Props) {
   const startedAt = useRef(0)
   const pressedAt = useRef(0)
   const stopWanted = useRef(false)
+  const mounted = useRef(true)
   const limit = useRef<ReturnType<typeof setTimeout> | null>(null)
   const ready = draft.trim().length > 0 && !busy
   const canTalk = Boolean(onTranscribe) && voiceSupported()
@@ -52,13 +53,15 @@ export function Composer({ busy, onSend, onTranscribe }: Props) {
   }
 
   // Let go of the microphone if the composer goes away mid-recording.
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      // A microphone request still waiting sees this and lets go once it's answered.
+      mounted.current = false
       if (limit.current) clearTimeout(limit.current)
       stream.current?.getTracks().forEach((track) => track.stop())
-    },
-    [],
-  )
+    }
+  }, [])
 
   function submit(event?: FormEvent) {
     event?.preventDefault()
@@ -113,8 +116,14 @@ export function Composer({ busy, onSend, onTranscribe }: Props) {
     try {
       media = await navigator.mediaDevices.getUserMedia({ audio: true })
     } catch (error) {
+      if (!mounted.current) return
       setVoice('idle')
       setVoiceNote(micProblem(error))
+      return
+    }
+    if (!mounted.current) {
+      // The composer went away while the permission prompt was open: don't start recording.
+      media.getTracks().forEach((track) => track.stop())
       return
     }
     const chunks: Blob[] = []
@@ -152,6 +161,8 @@ export function Composer({ busy, onSend, onTranscribe }: Props) {
 
   function onPointerDown(event: PointerEvent<HTMLButtonElement>) {
     if (event.button > 0) return
+    // Keep the release with this button, so letting go outside it still stops a hold.
+    event.currentTarget.setPointerCapture?.(event.pointerId)
     pressedAt.current = Date.now()
     if (voice === 'recording' || voice === 'starting') stop()
     else void start()

@@ -2,7 +2,7 @@ import type { ChatEvent, HandoffDetail, HandoffStatus, StepView, StoredConversat
 
 export const AGENT_PREFIX = 'agent:'
 export const ROLE_PREFIX = 'role:'
-export const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting']
+export const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting', 'awaiting_approval']
 
 function emptyStep(target: string): StepView {
   return {
@@ -119,10 +119,14 @@ export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
     const index = turn.steps.findIndex((step) => step.handoff?.id === detail.id)
     const handoff = turn.steps[index]?.handoff
     if (!handoff) return turn
+    const approval = detail.approval ?? null
+    const breaches = detail.outcome?.breaches ?? []
     if (
       handoff.status === detail.status &&
       handoff.result === detail.result &&
-      handoff.agentId === detail.agent_id
+      handoff.agentId === detail.agent_id &&
+      JSON.stringify(handoff.approval ?? null) === JSON.stringify(approval) &&
+      (handoff.breaches ?? []).join('\n') === breaches.join('\n')
     ) {
       return turn
     }
@@ -140,6 +144,8 @@ export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
         name: moved ? detail.agent_id : handoff.name,
         status: detail.status,
         result: detail.result,
+        approval,
+        breaches,
       },
     }))
   })

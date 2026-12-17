@@ -47,6 +47,8 @@ ADDED_COLUMNS = (
     ("handoffs", "timeouts", "INTEGER NOT NULL DEFAULT 0"),
     # The structured completion (summary, files changed, commands run, limitations), as JSON.
     ("handoffs", "outcome", "TEXT"),
+    # The plan an agent sent for the owner's approval, and the decision (JSON).
+    ("handoffs", "approval", "TEXT"),
 )
 
 SQLITE_SCHEMA = """
@@ -362,6 +364,8 @@ class Handoff:
     cost_usd: float = 0.0
     timeouts: int = 0
     outcome: dict[str, Any] | None = None
+    # state (pending, approved, rejected), summary, files, commands, breaches, note.
+    approval: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -406,7 +410,9 @@ class FeedItem:
 ACTIVE_HANDOFF = ("open", "picked_up")
 # No agent was available when it last needed one; the next dispatch assigns it.
 WAITING = "waiting"
-UNFINISHED_HANDOFF = (*ACTIVE_HANDOFF, WAITING)
+# The agent sent its plan and waits for the owner to approve or reject it.
+AWAITING_APPROVAL = "awaiting_approval"
+UNFINISHED_HANDOFF = (*ACTIVE_HANDOFF, WAITING, AWAITING_APPROVAL)
 # Taken back from an agent: it ran past its timeout twice, or past its step or cost limit.
 TIMED_OUT = "timed_out"
 OVER_BUDGET = "over_budget"
@@ -481,6 +487,7 @@ def _handoff(row: Any) -> Handoff:
         cost_usd=float(row["cost_usd"]),
         timeouts=int(row["timeouts"]),
         outcome=json.loads(row["outcome"]) if row["outcome"] else None,
+        approval=json.loads(row["approval"]) if row["approval"] else None,
     )
 
 
@@ -822,6 +829,20 @@ class Store(Protocol):
         """Active handoffs whose deadline is before `at`, oldest deadline first."""
         ...
 
+    async def hold_for_approval(
+        self, agent_id: str, handoff_id: str, assignment: int, approval: dict[str, Any]
+    ) -> Handoff | None:
+        """Hold the agent's active handoff (in `assignment`) for the owner's approval of the
+        plan in `approval`; its deadline stops. None if it isn't the agent's active handoff."""
+        ...
+
+    async def decide_approval(
+        self, handoff_id: str, approval: dict[str, Any], expect_assignment: int
+    ) -> Handoff | None:
+        """Record the owner's decision on a held handoff and give it back to its agent, picked
+        up with a fresh deadline. None unless it is still held in `expect_assignment`."""
+        ...
+
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
         """Cancel an unfinished handoff; None if it is already finished or unknown."""
         ...
@@ -848,6 +869,10 @@ class Store(Protocol):
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
         """The agent's open and picked-up handoffs, oldest first."""
+        ...
+
+    async def handoffs_of(self, agent_id: str, statuses: Sequence[str]) -> list[Handoff]:
+        """The agent's handoffs in `statuses`, oldest first."""
         ...
 
     async def take_handoffs(self, agent_id: str) -> list[Handoff]:
@@ -1488,17 +1513,21 @@ class SQLiteStore:
 
         def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
             if agent_id is None:
-                return f"status = ?, picked_up_at = NULL, deadline = NULL{counted}", (WAITING,)
+                return (
+                    f"status = ?, picked_up_at = NULL, deadline = NULL, approval = NULL{counted}",
+                    (WAITING,),
+                )
+            # A plan was approved for the last agent; the next one sends its own.
             if adopt is not None and before.role is None:
                 role, limits = adopt
                 return (
                     f"agent_id = ?, status = 'open', picked_up_at = NULL, deadline = ?,"
-                    f" role = ?, limits = ?, assignment = assignment + 1{counted}",
+                    f" approval = NULL, role = ?, limits = ?, assignment = assignment + 1{counted}",
                     (agent_id, deadline_for(limits), role, json.dumps(limits)),
                 )
             return (
                 f"agent_id = ?, status = 'open', picked_up_at = NULL, deadline = ?,"
-                f" assignment = assignment + 1{counted}",
+                f" approval = NULL, assignment = assignment + 1{counted}",
                 (agent_id, deadline_for(before.limits)),
             )
 
@@ -1522,6 +1551,37 @@ class SQLiteStore:
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
         return await self._change_unfinished(
             handoff_id, "status = 'cancelled', done_at = ?", (now(),), {"type": "handoff_cancelled"}
+        )
+
+    async def hold_for_approval(
+        self, agent_id: str, handoff_id: str, assignment: int, approval: dict[str, Any]
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = ?, approval = ?, deadline = NULL",
+            (AWAITING_APPROVAL, json.dumps(approval)),
+            {"type": "handoff_held", "reason": "waiting for the owner's approval"},
+            ACTIVE_HANDOFF,
+            expect_agent=agent_id,
+            expect_assignment=assignment,
+        )
+
+    async def decide_approval(
+        self, handoff_id: str, approval: dict[str, Any], expect_assignment: int
+    ) -> Handoff | None:
+        def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
+            return (
+                "status = 'picked_up', approval = ?, deadline = ?",
+                (json.dumps(approval), deadline_for(before.limits)),
+            )
+
+        return await self._change_unfinished(
+            handoff_id,
+            change,
+            (),
+            {"type": "handoff_decided", "decision": approval.get("state")},
+            (AWAITING_APPROVAL,),
+            expect_assignment=expect_assignment,
         )
 
     async def overdue_handoffs(self, at: str, limit: int) -> list[Handoff]:
@@ -1592,9 +1652,14 @@ class SQLiteStore:
         return [_progress(row) for row in rows]
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
+        return await self.handoffs_of(agent_id, ACTIVE_HANDOFF)
+
+    async def handoffs_of(self, agent_id: str, statuses: Sequence[str]) -> list[Handoff]:
+        marks = ", ".join("?" for _ in statuses)
         rows = await self._fetch(
-            "SELECT * FROM handoffs WHERE agent_id = ? AND status IN (?, ?) ORDER BY created_at",
-            (agent_id, *ACTIVE_HANDOFF),
+            f"SELECT * FROM handoffs WHERE agent_id = ? AND status IN ({marks})"
+            " ORDER BY created_at",
+            (agent_id, *statuses),
         )
         return [_handoff(row) for row in rows]
 
@@ -2461,17 +2526,22 @@ class PostgresStore:
 
         def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
             if agent_id is None:
-                return f"status = $1, picked_up_at = NULL, deadline = NULL{counted}", (WAITING,)
+                return (
+                    f"status = $1, picked_up_at = NULL, deadline = NULL, approval = NULL{counted}",
+                    (WAITING,),
+                )
+            # A plan was approved for the last agent; the next one sends its own.
             if adopt is not None and before.role is None:
                 role, limits = adopt
                 return (
                     f"agent_id = $1, status = 'open', picked_up_at = NULL, deadline = $2,"
-                    f" role = $3, limits = $4, assignment = assignment + 1{counted}",
+                    f" approval = NULL, role = $3, limits = $4,"
+                    f" assignment = assignment + 1{counted}",
                     (agent_id, deadline_for(limits), role, json.dumps(limits)),
                 )
             return (
                 f"agent_id = $1, status = 'open', picked_up_at = NULL, deadline = $2,"
-                f" assignment = assignment + 1{counted}",
+                f" approval = NULL, assignment = assignment + 1{counted}",
                 (agent_id, deadline_for(before.limits)),
             )
 
@@ -2498,6 +2568,37 @@ class PostgresStore:
             "status = 'cancelled', done_at = $1",
             (now(),),
             {"type": "handoff_cancelled"},
+        )
+
+    async def hold_for_approval(
+        self, agent_id: str, handoff_id: str, assignment: int, approval: dict[str, Any]
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = $1, approval = $2, deadline = NULL",
+            (AWAITING_APPROVAL, json.dumps(approval)),
+            {"type": "handoff_held", "reason": "waiting for the owner's approval"},
+            ACTIVE_HANDOFF,
+            expect_agent=agent_id,
+            expect_assignment=assignment,
+        )
+
+    async def decide_approval(
+        self, handoff_id: str, approval: dict[str, Any], expect_assignment: int
+    ) -> Handoff | None:
+        def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
+            return (
+                "status = 'picked_up', approval = $1, deadline = $2",
+                (json.dumps(approval), deadline_for(before.limits)),
+            )
+
+        return await self._change_unfinished(
+            handoff_id,
+            change,
+            (),
+            {"type": "handoff_decided", "decision": approval.get("state")},
+            (AWAITING_APPROVAL,),
+            expect_assignment=expect_assignment,
         )
 
     async def overdue_handoffs(self, at: str, limit: int) -> list[Handoff]:
@@ -2573,12 +2674,15 @@ class PostgresStore:
         return [_progress(row) for row in rows]
 
     async def active_handoffs(self, agent_id: str) -> list[Handoff]:
+        return await self.handoffs_of(agent_id, ACTIVE_HANDOFF)
+
+    async def handoffs_of(self, agent_id: str, statuses: Sequence[str]) -> list[Handoff]:
         pool = await self._get_pool()
         rows = await pool.fetch(
             "SELECT * FROM handoffs WHERE agent_id = $1 AND status = ANY($2::text[])"
             " ORDER BY created_at",
             agent_id,
-            list(ACTIVE_HANDOFF),
+            list(statuses),
         )
         return [_handoff(row) for row in rows]
 

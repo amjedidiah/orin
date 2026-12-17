@@ -36,6 +36,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Telegram bot with voice notes, files and `/run` handoffs             | 4     | Done    |
 | Agent roles, with time, step and cost limits on each handoff          | 4     | Done    |
 | Scheduled jobs, with results in history or on Telegram                | 4     | Done    |
+| Guardrails: allowlists per role, plan approval and breach flags       | 4     | Done    |
 
 ## Run it locally
 
@@ -82,6 +83,26 @@ uv run python scripts/agent.py roles
 ```
 
 The router sees each role as one option and Orin gives the work to the preferred agent when it's free, then to the role's other agents, then to a generalist. Each handoff carries its role's setup, allowed actions and limits. A handoff that runs past its timeout moves to the next agent once, and the second time Orin takes it back as timed out. One that goes past its step or cost limit is taken back as over budget. Every handoff ends with a summary, the files changed, the commands run and any limitations, and that report joins your prompt history.
+
+### Guardrails for agents
+
+A role can limit the commands an agent runs and the files it changes, and can make each handoff wait for your yes to the agent's plan:
+
+```sh
+# backend/
+uv run python scripts/agent.py define-role coding --allow-command "npm test" \
+  --allow-command "npm run *" --allow-path "src/**" --needs-approval
+uv run python scripts/agent.py settings coding   # Claude Code and Codex settings for it
+```
+
+Command patterns and paths use Claude Code's syntax: `*` matches anything in a command, and paths are gitignore-style from the repository root. `--no-commands` and `--no-writes` allow none.
+
+What Orin enforces:
+
+- Each handoff carries the allowlists. Every command and file the agent reports is checked against them, and anything outside is flagged on the board, in the result and on Telegram.
+- With `--needs-approval`, the agent sends its plan with `request_approval`. Orin holds the handoff, with its deadline paused, until you approve or reject it on the board or with `PATCH /api/handoffs/{id}` and `{"action": "approve"}` or `{"action": "reject", "note": "..."}`. It refuses to finish without an approved plan and flags work beyond it.
+
+What the agent must do: Orin can't stop a command on the agent's machine. Save the printed settings in the agent's repository (Claude Code's `.claude/settings.json`, a Codex profile and rules), so the agent refuses what the role doesn't allow. [docs/guardrails.md](docs/guardrails.md) covers what each agent can enforce and what stays Orin's check.
 
 ## Use Orin from the terminal
 

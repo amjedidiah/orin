@@ -605,6 +605,58 @@ details[open] > summary .summary-chevron {
   cursor: pointer;
 }
 
+.handoff[data-status='awaiting_approval'] .handoff-line {
+  font-weight: 600;
+}
+
+.handoff-plan,
+.handoff-breaches {
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--slip-rule);
+  border-radius: 3px;
+}
+
+.handoff-plan p,
+.handoff-breaches p,
+.handoff-decision {
+  margin: 0 0 0.35rem;
+}
+
+.handoff-breaches-label {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  font-weight: 600;
+}
+
+.handoff-breaches ul {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.handoff-decide {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.handoff-decide .handoff-cancel {
+  margin-left: 0;
+}
+
+.handoff-note {
+  flex: 1 1 12rem;
+  padding: 0.15rem 0.5rem;
+  font: inherit;
+  font-size: 0.85rem;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--slip-rule);
+  border-radius: 3px;
+}
+
 .handoff-cancel:focus-visible {
   outline: 2px solid var(--cord);
   outline-offset: 2px;

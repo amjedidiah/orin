@@ -21,10 +21,13 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import Tool as MCPTool
 from mcp_types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field, StringConstraints
 from starlette.applications import Starlette
 
+from orin import calendar
+from orin.calendar import CalendarError
 from orin.chat import clip
 from orin.config import Settings
 from orin.db import (
@@ -40,6 +43,14 @@ from orin.db import (
 from orin.guardrails import breaches
 from orin.handoffs import dispatch_waiting, needs_approval, record_progress, request_approval
 from orin.memory import memory_context
+from orin.reminders import (
+    ReminderError,
+    add_reminder,
+    load_reminders,
+    owner_zone,
+    pending,
+    when,
+)
 from orin.roles import over_budget
 from orin.telegram import approval_needed, expire_and_tell, handoff_finished
 
@@ -57,6 +68,13 @@ HELD_HANDOFF = (
 )
 
 StoreProvider = Callable[[], Awaitable[Store]]
+
+# Reminders and the calendar are the owner's own; only agents in this role get these tools.
+OPS_ROLE = "ops"
+OPS_TOOLS = frozenset(
+    {"list_reminders", "create_reminder", "calendar_events", "create_calendar_event"}
+)
+NOT_OPS = f"this tool is only for agents in the {OPS_ROLE} role"
 
 INSTRUCTIONS = """Orin holds the user's shared memory and prompt history across every AI \
 model and agent they use.
@@ -218,9 +236,32 @@ def _progress(note: ProgressNote) -> dict[str, Any]:
     }
 
 
+async def in_ops_role(store: StoreProvider) -> bool:
+    token = get_access_token()
+    if token is None:
+        return False
+    agent = await (await store()).agent(token.client_id)
+    return agent is not None and agent.role == OPS_ROLE
+
+
+class OrinMCPServer(MCPServer):
+    """Lists the ops tools only to agents in the ops role; the tools refuse everyone else."""
+
+    def __init__(self, store: StoreProvider, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._orin_store = store
+
+    async def list_tools(self) -> list[MCPTool]:
+        tools = await super().list_tools()
+        if await in_ops_role(self._orin_store):
+            return tools
+        return [tool for tool in tools if tool.name not in OPS_TOOLS]
+
+
 def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
     """A fresh server: its session manager can only be started once, so build one per app run."""
-    server = MCPServer(
+    server = OrinMCPServer(
+        store,
         "Orin",
         instructions=INSTRUCTIONS,
         token_verifier=AgentTokens(store),
@@ -622,6 +663,81 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
                 "next": "Change nothing yet. Call get_handoffs later to see the user's decision.",
             }
         )
+
+    async def ops_caller(scope: str = READ_SCOPE) -> tuple[Store, str]:
+        db, agent_id = await caller(scope)
+        agent = await db.agent(agent_id)
+        if agent is None or agent.role != OPS_ROLE:
+            raise ToolError(NOT_OPS)
+        return db, agent_id
+
+    @server.tool(annotations=read_only)
+    async def list_reminders() -> dict[str, Any]:
+        """The user's reminders still to come, soonest first, with times in their time zone."""
+        db, agent_id = await ops_caller()
+        zone = await owner_zone(db, settings)
+        waiting = pending(await load_reminders(db))
+        await record(db, agent_id, "list_reminders")
+        return scrubbed(
+            {
+                "timezone": zone.key,
+                "reminders": [
+                    {"id": r.id, "text": r.text, "due_at": r.due_at, "due": when(r, zone)}
+                    for r in waiting
+                ],
+            }
+        )
+
+    @server.tool(annotations=writes)
+    async def create_reminder(
+        text: Annotated[str, StringConstraints(min_length=1, max_length=500)],
+        at: Annotated[
+            datetime, Field(description="When it is due, ISO 8601 with a time zone offset")
+        ],
+    ) -> dict[str, Any]:
+        """Remind the user of something at a time; Orin sends it to them once, when due."""
+        db, agent_id = await ops_caller(WRITE_SCOPE)
+        try:
+            reminder = await add_reminder(db, text, at)
+        except ReminderError as error:
+            raise ToolError(str(error)) from error
+        zone = await owner_zone(db, settings)
+        await record(db, agent_id, "create_reminder", wrote=True, text_chars=len(text))
+        return scrubbed({"id": reminder.id, "due": when(reminder, zone), "text": reminder.text})
+
+    @server.tool(annotations=read_only)
+    async def calendar_events(
+        days: Annotated[int, Field(ge=1, le=31, description="How many days ahead")] = 7,
+    ) -> dict[str, Any]:
+        """The user's upcoming Google Calendar events, soonest first."""
+        db, agent_id = await ops_caller()
+        try:
+            events = await calendar.upcoming(db, settings, days=days)
+        except CalendarError as error:
+            raise ToolError(str(error)) from error
+        await record(db, agent_id, "calendar_events", events=len(events))
+        return scrubbed(
+            {
+                "events": [
+                    {"id": e.id, "title": e.title, "start": e.start, "end": e.end} for e in events
+                ]
+            }
+        )
+
+    @server.tool(annotations=writes)
+    async def create_calendar_event(
+        title: Annotated[str, StringConstraints(min_length=1, max_length=200)],
+        start: Annotated[datetime, Field(description="ISO 8601 with a time zone offset")],
+        end: Annotated[datetime, Field(description="ISO 8601 with a time zone offset")],
+    ) -> dict[str, Any]:
+        """Add an event to the user's primary Google Calendar. No guests can be invited."""
+        db, agent_id = await ops_caller(WRITE_SCOPE)
+        try:
+            event = await calendar.create_event(db, settings, title.strip(), start, end)
+        except CalendarError as error:
+            raise ToolError(str(error)) from error
+        await record(db, agent_id, "create_calendar_event", wrote=True)
+        return scrubbed({"id": event.id, "title": event.title, "start": event.start})
 
     return server
 

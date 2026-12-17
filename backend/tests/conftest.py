@@ -33,7 +33,10 @@ class FakeGateway:
     def __init__(self) -> None:
         self.configured_ids = {MUSE_SPARK, MUSE_SPARK_OPEN, MUSE_IMAGE}
         self.route_requests: list[tuple[str, Any]] = []
-        self.route_reply: str | ProviderError = route_json(MUSE_SPARK, [(MUSE_SPARK, "answer")])
+        # One reply for every call, or a list answered in turn (the router, then a tool).
+        self.route_reply: str | ProviderError | list[str] = route_json(
+            MUSE_SPARK, [(MUSE_SPARK, "answer")]
+        )
         self.text_replies: dict[str, Reply] = {
             MUSE_SPARK: ["Hello", " from Spark"],
             MUSE_SPARK_OPEN: ["Hello", " from Spark Open"],
@@ -56,9 +59,10 @@ class FakeGateway:
     async def route_json(self, instructions: str, prompt: str, schema: Any, name: str) -> str:
         self.route_prompts.append(prompt)
         self.route_requests.append((instructions, schema))
-        if isinstance(self.route_reply, ProviderError):
-            raise self.route_reply
-        return self.route_reply
+        reply = self.route_reply.pop(0) if isinstance(self.route_reply, list) else self.route_reply
+        if isinstance(reply, ProviderError):
+            raise reply
+        return reply
 
     async def open_text_stream(self, target_id: str, instructions: str, prompt: str) -> TextStream:
         self.text_calls.append((target_id, instructions, prompt))

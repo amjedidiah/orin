@@ -617,3 +617,57 @@ async def test_concurrent_completions_finish_a_handoff_once(store: Store):
 
     assert sum(r is not None for r in results) == 1
     assert len(await store.recent_conversations(10, source="muse-code")) == 1
+
+
+async def test_handoffs_carry_the_owners_memory_as_data(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    await store.replace_profile({"name": "Sam Rivera", "timezone": "Africa/Lagos"})
+    await store.add_note("owner", "prefers pytest over unittest")
+    await hand_off(store, "Write pytest tests for the parser", "needs the repo")
+
+    [taken] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+
+    assert taken["memory"]["profile"]["name"] == "Sam Rivera"
+    assert taken["memory"]["facts"][0]["text"] == "prefers pytest over unittest"
+
+
+async def test_forgotten_facts_never_reach_agents(hub: Hub, store: Store):
+    cursor_agent = await hub.agent("cursor")
+    await store.add_note("owner", "the spare key is under the blue pot")
+    fact = (await store.live_facts(10))[0]
+
+    assert await store.delete_fact(fact.id) is True
+
+    new = await hub.call(cursor_agent, "whats_new")
+    found = await hub.call(cursor_agent, "search_memory", query="blue pot")
+    assert "blue pot" not in json.dumps(new)
+    assert "blue pot" not in json.dumps(found)
+
+
+async def test_edited_facts_read_back_with_the_new_text(hub: Hub, store: Store):
+    cursor_agent = await hub.agent("cursor")
+    await store.add_note("owner", "standup is at 9")
+    fact = (await store.live_facts(10))[0]
+
+    await store.update_fact(fact.id, "standup is at 10", "owner")
+
+    found = await hub.call(cursor_agent, "search_memory", query="standup")
+    assert "standup is at 10" in json.dumps(found)
+    assert "standup is at 9" not in json.dumps(found)
+
+
+async def test_an_agent_that_read_a_fact_gets_its_correction(hub: Hub, store: Store):
+    cursor_agent = await hub.agent("cursor")
+    old = await store.add_note("owner", "standup is at 9")
+    first = await hub.call(cursor_agent, "whats_new")
+    assert [i["note"] for i in first["items"]] == ["standup is at 9"]
+    fact = (await store.live_facts(10))[0]
+
+    await store.update_fact(fact.id, "standup is at 10", "owner")
+
+    new = await hub.call(cursor_agent, "whats_new", ack=first["cursor"])
+    [item] = new["items"]
+    assert item["note"] == "standup is at 10"
+    assert item["replaces"] == [old]
+    reread = await hub.call(cursor_agent, "whats_new", since=0)
+    assert [i["note"] for i in reread["items"]] == ["standup is at 10"]

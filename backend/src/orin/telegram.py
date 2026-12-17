@@ -10,8 +10,8 @@ import httpx
 
 from orin.chat import Orchestrator, Reply, gather_reply
 from orin.config import Settings
-from orin.db import Handoff, Store
-from orin.handoffs import NoAgent, hand_off
+from orin.db import UNFINISHED_HANDOFF, Handoff, Store
+from orin.handoffs import NoAgent, expire_overdue, hand_off
 from orin.voice import NotConfigured, VoiceError, speak, speech_configured, transcribe
 
 logger = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ async def handoff_finished(
     store: Store, settings: Settings, handoff: Handoff, bot: Telegram | None = None
 ) -> None:
     """Tell the owner how a handoff that started on Telegram ended, once."""
-    if handoff.status not in ("done", "cancelled") and not handoff.status.startswith("failed"):
+    if handoff.status in UNFINISHED_HANDOFF:
         return
     if await store.kv_get(handoff_key(handoff.id)) is None:
         return
@@ -133,7 +133,7 @@ async def handoff_finished(
         result = await store.handoff_result(handoff.id) or "(no result)"
         text = f"Done: {task}\n\n{result}"
     else:
-        text = f"Not done ({handoff.status}): {task}"
+        text = f"Not done ({handoff.status.replace('_', ' ')}): {task}"
     unsent = await _unsent(store)
     if await notify(settings, text, bot):
         if handoff.id in unsent:
@@ -154,6 +154,12 @@ async def send_unsent(store: Store, settings: Settings, bot: Telegram | None = N
             await store.kv_set(UNSENT_KEY, json.dumps(remaining))
             continue
         await handoff_finished(store, settings, handoff, bot)
+
+
+async def expire_and_tell(store: Store, settings: Settings) -> None:
+    """Move on or take back handoffs past their deadline, and tell the owner of any that ended."""
+    for handoff in await expire_overdue(store):
+        await handoff_finished(store, settings, handoff)
 
 
 async def answer(orchestrator: Orchestrator, message: str, chat_id: int) -> Reply:

@@ -2,7 +2,7 @@ from conftest import FakeGateway, route_json
 
 from orin.gateway import ProviderError
 from orin.registry import MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
-from orin.router import AgentOption, route, schema
+from orin.router import AgentOption, RoleOption, route, schema
 
 ALL = [MUSE_SPARK, MUSE_SPARK_OPEN, MUSE_IMAGE]
 
@@ -111,3 +111,25 @@ async def test_an_agent_target_with_model_steps_falls_back_to_default(gateway: F
     decision = await route(gateway, "fix the test", "", ALL, [CODEX])
 
     assert decision.routed_by == "default"
+
+
+async def test_a_role_can_take_a_one_step_task(gateway: FakeGateway):
+    coding = RoleOption("coding", "Changes code", ("Codex", "Claude"))
+    gateway.route_reply = route_json("role:coding", [("role:coding", "fix the test")])
+
+    decision = await route(gateway, "fix the test", "", ALL, [coding])
+
+    assert (decision.target, decision.routed_by) == ("role:coding", "router")
+    assert coding.line() == "- role:coding (Codex, Claude): Changes code"
+
+
+async def test_a_role_in_a_multi_step_plan_falls_back_to_default(gateway: FakeGateway):
+    coding = RoleOption("coding", "", ("Codex",))
+    gateway.route_reply = route_json(
+        "role:coding", [(MUSE_SPARK, "plan it"), ("role:coding", "fix the test")]
+    )
+
+    decision = await route(gateway, "fix the test", "", ALL, [coding])
+
+    assert decision.routed_by == "default"
+    assert coding.line() == "- role:coding (Codex): coding work"

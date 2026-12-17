@@ -5,7 +5,7 @@ import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -46,7 +46,7 @@ from orin.security import (
     uses_https,
 )
 from orin.semantic import chunk_text, embedder_from_settings
-from orin.telegram import bot_for, handle_update, handoff_finished
+from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
 
@@ -357,6 +357,7 @@ class AgentOut(BaseModel):
     limited_reason: str | None
     available: bool
     reason: str | None
+    role: str | None = None
 
 
 def agent_out(agent: Agent) -> AgentOut:
@@ -372,6 +373,7 @@ def agent_out(agent: Agent) -> AgentOut:
         limited_reason=agent.limited_reason,
         available=status.available,
         reason=status.reason,
+        role=agent.role,
     )
 
 
@@ -392,6 +394,13 @@ class HandoffOut(BaseModel):
     picked_up_at: str | None
     done_at: str | None
     assignment: int
+    role: str | None
+    limits: dict[str, Any]
+    deadline: str | None
+    steps: int
+    cost_usd: float
+    timeouts: int
+    outcome: dict[str, Any] | None
     progress: list[ProgressOut] | None = None
     result: str | None = None
 
@@ -452,7 +461,9 @@ async def unlimit_agent(agent_id: str, orchestrator: OrchestratorDep) -> AgentOu
     return agent_out(await agent_or_404(store, agent_id))
 
 
-HandoffStatus = Literal["open", "picked_up", "waiting", "done", "cancelled"]
+HandoffStatus = Literal[
+    "open", "picked_up", "waiting", "done", "cancelled", "timed_out", "over_budget"
+]
 
 
 @owner_only.get("/handoffs")
@@ -461,6 +472,9 @@ async def handoffs(
     status: Annotated[list[HandoffStatus] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[HandoffOut]:
+    await expire_and_tell(
+        orchestrator.store, orchestrator.settings
+    )  # the board shows what's timed out as it happens
     return [handoff_out(h) for h in await orchestrator.store.list_handoffs(status, limit)]
 
 
@@ -468,12 +482,15 @@ class HandoffRequest(BaseModel):
     task: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
     reason: Reason = "handed off by the owner"
     agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+    role: Annotated[str, StringConstraints(min_length=1, max_length=32)] | None = None
 
 
 @owner_only.post("/handoffs", status_code=201)
 async def create_handoff(body: HandoffRequest, orchestrator: OrchestratorDep) -> HandoffOut:
     try:
-        handoff = await hand_off(orchestrator.store, body.task, body.reason, body.agent_id)
+        handoff = await hand_off(
+            orchestrator.store, body.task, body.reason, body.agent_id, role=body.role
+        )
     except NoAgent as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return handoff_out(handoff)
@@ -488,6 +505,7 @@ async def dispatch_handoffs(orchestrator: OrchestratorDep) -> list[HandoffOut]:
 @owner_only.get("/handoffs/{handoff_id}")
 async def handoff(handoff_id: str, orchestrator: OrchestratorDep) -> HandoffOut:
     store = orchestrator.store
+    await expire_and_tell(store, orchestrator.settings)
     found = await store.handoff(handoff_id)
     if found is None:
         raise HTTPException(status_code=404, detail="no such handoff")

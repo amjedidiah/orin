@@ -76,3 +76,24 @@ it("shows the agent's result once it finishes, with nothing left to cancel", () 
   expect(screen.getByText('two').tagName).toBe('STRONG')
   expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
 })
+
+it.each([
+  ['timed_out', 'ran past its time limit twice'],
+  ['over_budget', 'Codex went past this task'],
+] as const)('says why Orin took back a %s task, with nothing left to cancel', (status, text) => {
+  const handoff: HandoffView = { ...HANDOFF, status }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onCancelHandoff={vi.fn()} />)
+
+  expect(screen.getByRole('status')).toHaveTextContent(text)
+  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+})
+
+it('names a role in the route as one of its agents', () => {
+  const turn = turnWith({})
+  turn.steps = [{ ...turn.steps[0], target: 'role:coding' }]
+
+  render(<CallSlip turn={turn} names={new Map()} />)
+
+  expect(screen.getByText('a coding agent')).toBeInTheDocument()
+})

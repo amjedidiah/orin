@@ -10,10 +10,10 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -36,6 +36,17 @@ ADDED_COLUMNS = (
     # A privacy category such as "health", and whether the owner shared that fact anyway.
     ("facts", "category", "TEXT"),
     ("facts", "shared", "INTEGER NOT NULL DEFAULT 0"),
+    # What kind of work an agent takes (coder, researcher, ops); None takes any.
+    ("agents", "role", "TEXT"),
+    # The role a handoff was routed for, its limits (JSON), and what it has used so far.
+    ("handoffs", "role", "TEXT"),
+    ("handoffs", "limits", "TEXT"),
+    ("handoffs", "deadline", "TEXT"),
+    ("handoffs", "steps", "INTEGER NOT NULL DEFAULT 0"),
+    ("handoffs", "cost_usd", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
+    ("handoffs", "timeouts", "INTEGER NOT NULL DEFAULT 0"),
+    # The structured completion (summary, files changed, commands run, limitations), as JSON.
+    ("handoffs", "outcome", "TEXT"),
 )
 
 SQLITE_SCHEMA = """
@@ -324,6 +335,7 @@ class Agent:
     # The end of the last `whats_new` page sent and not yet acknowledged, and when it was sent.
     pending_cursor: int | None = None
     pending_at: str | None = None
+    role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +353,15 @@ class Handoff:
     # Goes up each time the handoff is given to an agent. A run quotes the number it was given,
     # so a run that was moved off can't write into a later assignment, even of the same agent.
     assignment: int = 1
+    role: str | None = None
+    # timeout_minutes, max_steps, max_cost_usd, actions and setup, as set by the role.
+    limits: dict[str, Any] = field(default_factory=dict)
+    # When the current assignment runs out (ISO, UTC); None for no timeout or no agent.
+    deadline: str | None = None
+    steps: int = 0
+    cost_usd: float = 0.0
+    timeouts: int = 0
+    outcome: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +407,17 @@ ACTIVE_HANDOFF = ("open", "picked_up")
 # No agent was available when it last needed one; the next dispatch assigns it.
 WAITING = "waiting"
 UNFINISHED_HANDOFF = (*ACTIVE_HANDOFF, WAITING)
+# Taken back from an agent: it ran past its timeout twice, or past its step or cost limit.
+TIMED_OUT = "timed_out"
+OVER_BUDGET = "over_budget"
+
+
+def deadline_for(limits: dict[str, Any], start: datetime | None = None) -> str | None:
+    """When an assignment that starts now runs out, under these limits."""
+    minutes = limits.get("timeout_minutes")
+    if not minutes:
+        return None
+    return ((start or datetime.now(UTC)) + timedelta(minutes=minutes)).isoformat()
 
 
 def _agent(row: Any) -> Agent:
@@ -404,6 +436,7 @@ def _agent(row: Any) -> Agent:
         limited_reason=row["limited_reason"],
         pending_cursor=row["pending_cursor"],
         pending_at=row["pending_at"],
+        role=row["role"],
     )
 
 
@@ -441,6 +474,13 @@ def _handoff(row: Any) -> Handoff:
         picked_up_at=row["picked_up_at"],
         done_at=row["done_at"],
         assignment=row["assignment"],
+        role=row["role"],
+        limits=json.loads(row["limits"]) if row["limits"] else {},
+        deadline=row["deadline"],
+        steps=int(row["steps"]),
+        cost_usd=float(row["cost_usd"]),
+        timeouts=int(row["timeouts"]),
+        outcome=json.loads(row["outcome"]) if row["outcome"] else None,
     )
 
 
@@ -621,6 +661,10 @@ class Store(Protocol):
         """What the router reads to decide when a task suits this agent; False if unknown."""
         ...
 
+    async def set_agent_role(self, agent_id: str, role: str | None) -> bool:
+        """The kind of work the agent takes (None: any); False if unknown."""
+        ...
+
     async def touch_agent(
         self, agent_id: str, read_cursor: int | None = None, wrote: bool = False
     ) -> None:
@@ -724,14 +768,23 @@ class Store(Protocol):
         reason: str,
         context_refs: list[str],
         status: str = "open",
-    ) -> Handoff: ...
+        role: str | None = None,
+        limits: dict[str, Any] | None = None,
+    ) -> Handoff:
+        """A new handoff; an open one's deadline starts now, under `limits`."""
+        ...
 
     async def handoff(self, handoff_id: str) -> Handoff | None: ...
 
     async def list_handoffs(
-        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+        self,
+        statuses: Sequence[str] | None,
+        limit: int,
+        oldest_first: bool = False,
+        offset: int = 0,
     ) -> list[Handoff]:
-        """Newest first (or oldest first), optionally only those in `statuses`."""
+        """Newest first (or oldest first), optionally only those in `statuses`, skipping the
+        first `offset`."""
         ...
 
     async def assign_handoff(
@@ -742,11 +795,26 @@ class Store(Protocol):
         expect_statuses: Sequence[str] = UNFINISHED_HANDOFF,
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
+        timed_out: bool = False,
+        adopt: tuple[str, dict[str, Any]] | None = None,
     ) -> Handoff | None:
-        """Give the handoff to `agent_id` (open again), or with None leave it waiting for any
-        agent. Logs a `handoff_assigned` event. None, changing nothing, unless the handoff is
-        still in one of `expect_statuses` and, if given, still with `expect_agent` in
-        `expect_assignment` (so a decision made on a stale read never applies)."""
+        """Give the handoff to `agent_id` (open again, with a fresh deadline), or with None
+        leave it waiting for any agent. Logs a `handoff_assigned` event. None, changing nothing,
+        unless the handoff is still in one of `expect_statuses` and, if given, still with
+        `expect_agent` in `expect_assignment` (so a decision made on a stale read never
+        applies). `timed_out` counts the move as one caused by a timeout. `adopt` gives a
+        handoff with no role the new agent's role and limits."""
+        ...
+
+    async def take_back_handoff(
+        self, handoff_id: str, status: str, reason: str, expect_assignment: int
+    ) -> Handoff | None:
+        """End an active handoff as `status` (timed out or over budget) and invalidate its
+        assignment, so the agent's late calls are refused; None if it moved meanwhile."""
+        ...
+
+    async def overdue_handoffs(self, at: str, limit: int) -> list[Handoff]:
+        """Active handoffs whose deadline is before `at`, oldest deadline first."""
         ...
 
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
@@ -754,10 +822,15 @@ class Store(Protocol):
         ...
 
     async def add_handoff_progress(
-        self, agent_id: str, handoff_id: str, note: str, assignment: int | None = None
+        self,
+        agent_id: str,
+        handoff_id: str,
+        note: str,
+        assignment: int | None = None,
+        cost_usd: float = 0.0,
     ) -> int | None:
-        """Record a finished step on the agent's active handoff (in `assignment`, if given);
-        None if it isn't theirs."""
+        """Record a finished step on the agent's active handoff (in `assignment`, if given),
+        counting it and its cost against the handoff's limits; None if it isn't theirs."""
         ...
 
     async def handoff_result(self, handoff_id: str) -> str | None:
@@ -778,10 +851,15 @@ class Store(Protocol):
         ...
 
     async def complete_handoff(
-        self, agent_id: str, handoff_id: str, result: str, assignment: int | None = None
+        self,
+        agent_id: str,
+        handoff_id: str,
+        result: str,
+        assignment: int | None = None,
+        outcome: dict[str, Any] | None = None,
     ) -> Handoff | None:
         """Finish an active handoff of this agent (in `assignment`, if given); the result joins
-        the prompt history."""
+        the prompt history and `outcome` is kept on the handoff."""
         ...
 
 
@@ -1017,6 +1095,12 @@ class SQLiteStore:
             cursor = await db.execute(
                 "UPDATE agents SET strengths = ? WHERE id = ?", (json.dumps(strengths), agent_id)
             )
+            await db.commit()
+        return cursor.rowcount == 1
+
+    async def set_agent_role(self, agent_id: str, role: str | None) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute("UPDATE agents SET role = ? WHERE id = ?", (role, agent_id))
             await db.commit()
         return cursor.rowcount == 1
 
@@ -1273,13 +1357,27 @@ class SQLiteStore:
         reason: str,
         context_refs: list[str],
         status: str = "open",
+        role: str | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> Handoff:
+        limits = limits or {}
+        deadline = deadline_for(limits) if status == "open" else None
         async with self._connect() as db:
             await db.execute(
-                "INSERT INTO handoffs"
-                " (id, agent_id, task, context_refs, reason, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (handoff_id, agent_id, task, json.dumps(context_refs), reason, status, now()),
+                "INSERT INTO handoffs (id, agent_id, task, context_refs, reason, status,"
+                " created_at, role, limits, deadline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    handoff_id,
+                    agent_id,
+                    task,
+                    json.dumps(context_refs),
+                    reason,
+                    status,
+                    now(),
+                    role,
+                    json.dumps(limits),
+                    deadline,
+                ),
             )
             await db.commit()
         handoff = await self.handoff(handoff_id)
@@ -1291,7 +1389,11 @@ class SQLiteStore:
         return _handoff(rows[0]) if rows else None
 
     async def list_handoffs(
-        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+        self,
+        statuses: Sequence[str] | None,
+        limit: int,
+        oldest_first: bool = False,
+        offset: int = 0,
     ) -> list[Handoff]:
         where, params = "", ()
         if statuses is not None:
@@ -1299,14 +1401,15 @@ class SQLiteStore:
             params = tuple(statuses)
         order = "created_at, id" if oldest_first else "created_at DESC, id"
         rows = await self._fetch(
-            f"SELECT * FROM handoffs {where} ORDER BY {order} LIMIT ?", (*params, limit)
+            f"SELECT * FROM handoffs {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         )
         return [_handoff(row) for row in rows]
 
     async def _change_unfinished(
         self,
         handoff_id: str,
-        set_sql: str,
+        set_sql: str | Callable[[Handoff], tuple[str, tuple[Any, ...]]],
         params: tuple[Any, ...],
         event: dict[str, Any],
         statuses: Sequence[str] = UNFINISHED_HANDOFF,
@@ -1338,6 +1441,8 @@ class SQLiteStore:
                 await db.rollback()
                 return None
             before = _handoff(rows[0])
+            if callable(set_sql):
+                set_sql, params = set_sql(before)
             await db.execute(f"UPDATE handoffs SET {set_sql} WHERE id = ?", (*params, handoff_id))
             await self._insert_event(
                 db,
@@ -1360,17 +1465,42 @@ class SQLiteStore:
         expect_statuses: Sequence[str] = UNFINISHED_HANDOFF,
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
+        timed_out: bool = False,
+        adopt: tuple[str, dict[str, Any]] | None = None,
     ) -> Handoff | None:
-        if agent_id is None:
-            set_sql, params = "status = ?, picked_up_at = NULL", (WAITING,)
-        else:
-            set_sql = (
-                "agent_id = ?, status = 'open', picked_up_at = NULL, assignment = assignment + 1"
+        counted = ", timeouts = timeouts + 1" if timed_out else ""
+
+        def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
+            if agent_id is None:
+                return f"status = ?, picked_up_at = NULL, deadline = NULL{counted}", (WAITING,)
+            if adopt is not None and before.role is None:
+                role, limits = adopt
+                return (
+                    f"agent_id = ?, status = 'open', picked_up_at = NULL, deadline = ?,"
+                    f" role = ?, limits = ?, assignment = assignment + 1{counted}",
+                    (agent_id, deadline_for(limits), role, json.dumps(limits)),
+                )
+            return (
+                f"agent_id = ?, status = 'open', picked_up_at = NULL, deadline = ?,"
+                f" assignment = assignment + 1{counted}",
+                (agent_id, deadline_for(before.limits)),
             )
-            params = (agent_id,)
+
         event = {"type": "handoff_assigned", "to": agent_id, "reason": reason}
         return await self._change_unfinished(
-            handoff_id, set_sql, params, event, expect_statuses, expect_agent, expect_assignment
+            handoff_id, change, (), event, expect_statuses, expect_agent, expect_assignment
+        )
+
+    async def take_back_handoff(
+        self, handoff_id: str, status: str, reason: str, expect_assignment: int
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = ?, done_at = ?, deadline = NULL, assignment = assignment + 1",
+            (status, now()),
+            {"type": "handoff_taken_back", "status": status, "reason": reason},
+            ACTIVE_HANDOFF,
+            expect_assignment=expect_assignment,
         )
 
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
@@ -1378,8 +1508,21 @@ class SQLiteStore:
             handoff_id, "status = 'cancelled', done_at = ?", (now(),), {"type": "handoff_cancelled"}
         )
 
+    async def overdue_handoffs(self, at: str, limit: int) -> list[Handoff]:
+        rows = await self._fetch(
+            "SELECT * FROM handoffs WHERE status IN (?, ?) AND deadline IS NOT NULL"
+            " AND deadline < ? ORDER BY deadline LIMIT ?",
+            (*ACTIVE_HANDOFF, at, limit),
+        )
+        return [_handoff(row) for row in rows]
+
     async def add_handoff_progress(
-        self, agent_id: str, handoff_id: str, note: str, assignment: int | None = None
+        self,
+        agent_id: str,
+        handoff_id: str,
+        note: str,
+        assignment: int | None = None,
+        cost_usd: float = 0.0,
     ) -> int | None:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
@@ -1406,6 +1549,10 @@ class SQLiteStore:
                 " (event_cursor, handoff_id, agent_id, note, created_at)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (cursor, handoff_id, agent_id, note, created_at),
+            )
+            await db.execute(
+                "UPDATE handoffs SET steps = steps + 1, cost_usd = cost_usd + ? WHERE id = ?",
+                (cost_usd, handoff_id),
             )
             await db.commit()
         return cursor
@@ -1457,7 +1604,12 @@ class SQLiteStore:
         return [_handoff(row) for row in rows]
 
     async def complete_handoff(
-        self, agent_id: str, handoff_id: str, result: str, assignment: int | None = None
+        self,
+        agent_id: str,
+        handoff_id: str,
+        result: str,
+        assignment: int | None = None,
+        outcome: dict[str, Any] | None = None,
     ) -> Handoff | None:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
@@ -1480,8 +1632,9 @@ class SQLiteStore:
                 db, uuid.uuid4().hex, handoff.task, result, handoff_route(handoff), [], agent_id
             )
             await db.execute(
-                "UPDATE handoffs SET result_event_cursor = ? WHERE id = ?",
-                (event_cursor, handoff_id),
+                "UPDATE handoffs SET result_event_cursor = ?, outcome = ?, deadline = NULL"
+                " WHERE id = ?",
+                (event_cursor, json.dumps(outcome) if outcome else None, handoff_id),
             )
             await db.commit()
             rows = list(
@@ -1868,6 +2021,11 @@ class PostgresStore:
         )
         return status == "UPDATE 1"
 
+    async def set_agent_role(self, agent_id: str, role: str | None) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute("UPDATE agents SET role = $1 WHERE id = $2", role, agent_id)
+        return status == "UPDATE 1"
+
     async def revoke_agent(self, agent_id: str) -> bool:
         pool = await self._get_pool()
         status = await pool.execute(
@@ -2174,12 +2332,14 @@ class PostgresStore:
         reason: str,
         context_refs: list[str],
         status: str = "open",
+        role: str | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> Handoff:
+        limits = limits or {}
         pool = await self._get_pool()
         row = await pool.fetchrow(
-            "INSERT INTO handoffs"
-            " (id, agent_id, task, context_refs, reason, status, created_at)"
-            " VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+            "INSERT INTO handoffs (id, agent_id, task, context_refs, reason, status, created_at,"
+            " role, limits, deadline) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *",
             handoff_id,
             agent_id,
             task,
@@ -2187,6 +2347,9 @@ class PostgresStore:
             reason,
             status,
             now(),
+            role,
+            json.dumps(limits),
+            deadline_for(limits) if status == "open" else None,
         )
         return _handoff(row)
 
@@ -2196,22 +2359,27 @@ class PostgresStore:
         return _handoff(row) if row else None
 
     async def list_handoffs(
-        self, statuses: Sequence[str] | None, limit: int, oldest_first: bool = False
+        self,
+        statuses: Sequence[str] | None,
+        limit: int,
+        oldest_first: bool = False,
+        offset: int = 0,
     ) -> list[Handoff]:
         pool = await self._get_pool()
         order = "created_at, id" if oldest_first else "created_at DESC, id"
         rows = await pool.fetch(
             "SELECT * FROM handoffs WHERE ($1::text[] IS NULL OR status = ANY($1::text[]))"
-            f" ORDER BY {order} LIMIT $2",
+            f" ORDER BY {order} LIMIT $2 OFFSET $3",
             list(statuses) if statuses is not None else None,
             limit,
+            offset,
         )
         return [_handoff(row) for row in rows]
 
     async def _change_unfinished(
         self,
         handoff_id: str,
-        set_sql: str,
+        set_sql: str | Callable[[Handoff], tuple[str, tuple[Any, ...]]],
         params: tuple[Any, ...],
         event: dict[str, Any],
         statuses: Sequence[str] = UNFINISHED_HANDOFF,
@@ -2234,6 +2402,8 @@ class PostgresStore:
             if row is None:
                 return None
             before = _handoff(row)
+            if callable(set_sql):
+                set_sql, params = set_sql(before)
             after = await connection.fetchrow(
                 f"UPDATE handoffs SET {set_sql} WHERE id = ${len(params) + 1} RETURNING *",
                 *params,
@@ -2255,17 +2425,42 @@ class PostgresStore:
         expect_statuses: Sequence[str] = UNFINISHED_HANDOFF,
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
+        timed_out: bool = False,
+        adopt: tuple[str, dict[str, Any]] | None = None,
     ) -> Handoff | None:
-        if agent_id is None:
-            set_sql, params = "status = $1, picked_up_at = NULL", (WAITING,)
-        else:
-            set_sql = (
-                "agent_id = $1, status = 'open', picked_up_at = NULL, assignment = assignment + 1"
+        counted = ", timeouts = timeouts + 1" if timed_out else ""
+
+        def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
+            if agent_id is None:
+                return f"status = $1, picked_up_at = NULL, deadline = NULL{counted}", (WAITING,)
+            if adopt is not None and before.role is None:
+                role, limits = adopt
+                return (
+                    f"agent_id = $1, status = 'open', picked_up_at = NULL, deadline = $2,"
+                    f" role = $3, limits = $4, assignment = assignment + 1{counted}",
+                    (agent_id, deadline_for(limits), role, json.dumps(limits)),
+                )
+            return (
+                f"agent_id = $1, status = 'open', picked_up_at = NULL, deadline = $2,"
+                f" assignment = assignment + 1{counted}",
+                (agent_id, deadline_for(before.limits)),
             )
-            params = (agent_id,)
+
         event = {"type": "handoff_assigned", "to": agent_id, "reason": reason}
         return await self._change_unfinished(
-            handoff_id, set_sql, params, event, expect_statuses, expect_agent, expect_assignment
+            handoff_id, change, (), event, expect_statuses, expect_agent, expect_assignment
+        )
+
+    async def take_back_handoff(
+        self, handoff_id: str, status: str, reason: str, expect_assignment: int
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = $1, done_at = $2, deadline = NULL, assignment = assignment + 1",
+            (status, now()),
+            {"type": "handoff_taken_back", "status": status, "reason": reason},
+            ACTIVE_HANDOFF,
+            expect_assignment=expect_assignment,
         )
 
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
@@ -2276,8 +2471,24 @@ class PostgresStore:
             {"type": "handoff_cancelled"},
         )
 
+    async def overdue_handoffs(self, at: str, limit: int) -> list[Handoff]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM handoffs WHERE status = ANY($1::text[]) AND deadline IS NOT NULL"
+            " AND deadline < $2 ORDER BY deadline LIMIT $3",
+            list(ACTIVE_HANDOFF),
+            at,
+            limit,
+        )
+        return [_handoff(row) for row in rows]
+
     async def add_handoff_progress(
-        self, agent_id: str, handoff_id: str, note: str, assignment: int | None = None
+        self,
+        agent_id: str,
+        handoff_id: str,
+        note: str,
+        assignment: int | None = None,
+        cost_usd: float = 0.0,
     ) -> int | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
@@ -2308,6 +2519,11 @@ class PostgresStore:
                 agent_id,
                 note,
                 created_at,
+            )
+            await connection.execute(
+                "UPDATE handoffs SET steps = steps + 1, cost_usd = cost_usd + $1 WHERE id = $2",
+                cost_usd,
+                handoff_id,
             )
         return cursor
 
@@ -2364,7 +2580,12 @@ class PostgresStore:
         )
 
     async def complete_handoff(
-        self, agent_id: str, handoff_id: str, result: str, assignment: int | None = None
+        self,
+        agent_id: str,
+        handoff_id: str,
+        result: str,
+        assignment: int | None = None,
+        outcome: dict[str, Any] | None = None,
     ) -> Handoff | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
@@ -2389,10 +2610,11 @@ class PostgresStore:
                 agent_id,
             )
             done = await connection.fetchrow(
-                "UPDATE handoffs SET status = 'done', done_at = $1, result_event_cursor = $2"
-                " WHERE id = $3 RETURNING *",
+                "UPDATE handoffs SET status = 'done', done_at = $1, result_event_cursor = $2,"
+                " outcome = $3, deadline = NULL WHERE id = $4 RETURNING *",
                 now(),
                 event_cursor,
+                json.dumps(outcome) if outcome else None,
                 handoff_id,
             )
         return _handoff(done)

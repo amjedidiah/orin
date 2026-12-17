@@ -3,7 +3,7 @@
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -281,3 +281,41 @@ class Orchestrator:
         name = f"{uuid.uuid4().hex}.png"
         await self.store.save_image(name, image)
         return f"/api/images/{name}"
+
+
+@dataclass
+class Reply:
+    """One answer gathered whole, for clients that can't read a stream."""
+
+    text: list[str] = field(default_factory=list)
+    images: list[str] = field(default_factory=list)
+
+    @property
+    def joined(self) -> str:
+        return "\n\n".join(part for part in self.text if part.strip())
+
+
+async def gather_reply(
+    orchestrator: Orchestrator,
+    message: str,
+    on_handoff: Callable[[str, str], Awaitable[None]] | None = None,
+) -> Reply:
+    """Run one message through the chat flow and collect the answer, images and handoff notes."""
+    tokens: dict[int, str] = {}
+    notes: list[str] = []
+    images: list[str] = []
+    async for event in orchestrator.chat(message):
+        kind = event["type"]
+        if kind == "token":
+            tokens[event["index"]] = tokens.get(event["index"], "") + event["text"]
+        elif kind == "image":
+            images.append(event["url"].rsplit("/", 1)[-1])
+        elif kind == "handoff":
+            if on_handoff is not None:
+                await on_handoff(event["handoff_id"], event["name"])
+                notes.append(f"Handed to {event['name']}. I'll message you when it's done.")
+            else:
+                notes.append(f"Handed to {event['name']}. Its result will show in Orin.")
+        elif kind == "step_error":
+            notes.append(f"That step failed: {event['reason']}")
+    return Reply(text=[tokens[i] for i in sorted(tokens)] + notes, images=images)

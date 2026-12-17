@@ -4,12 +4,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import route_json
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
 from orin.chat import Orchestrator
 from orin.main import app
-from orin.registry import BYOK, MUSE_SPARK_OPEN
+from orin.registry import BYOK, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 from orin.security import SECURITY_HEADERS, SESSION_SECONDS, session_is_valid
 
 
@@ -59,6 +60,31 @@ async def test_chat_trims_the_message(client: AsyncClient, orchestrator: Orchest
 
     [stored] = await orchestrator.store.recent_conversations(1)
     assert stored.prompt == "hello"
+
+
+async def test_ask_returns_the_whole_answer_at_once(client: AsyncClient):
+    response = await client.post("/api/ask", json={"message": "hello"})
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": "Hello from Spark", "images": []}
+
+
+async def test_ask_rejects_a_blank_message(client: AsyncClient):
+    response = await client.post("/api/ask", json={"message": "  "})
+
+    assert response.status_code == 422
+
+
+async def test_ask_links_the_images_it_made(client: AsyncClient, gateway):
+    gateway.route_reply = route_json(
+        MUSE_IMAGE, [(MUSE_SPARK, "write an image prompt"), (MUSE_IMAGE, "draw it")]
+    )
+
+    body = (await client.post("/api/ask", json={"message": "draw a lighthouse"})).json()
+
+    [image] = body["images"]
+    assert image.startswith("/api/images/")
+    assert (await client.get(image)).status_code == 200
 
 
 async def test_history_lists_stored_conversations(client: AsyncClient):
@@ -115,6 +141,7 @@ async def log_in(client: AsyncClient, token: str = OWNER_TOKEN):
     ("method", "path"),
     [
         ("POST", "/api/chat"),
+        ("POST", "/api/ask"),
         ("GET", "/api/history"),
         ("GET", "/api/targets"),
         ("GET", f"/api/images/{'0' * 32}.png"),
@@ -390,9 +417,11 @@ async def test_chat_stream_keeps_its_own_cache_header(client: AsyncClient):
 
 def test_vercel_serves_the_web_app_the_same_security_headers():
     config = json.loads((Path(__file__).parents[2] / "vercel.json").read_text())
-    [rule] = config["services"]["web"]["headers"]
+    rules = {rule["source"]: rule["headers"] for rule in config["services"]["web"]["headers"]}
 
-    assert {h["key"]: h["value"] for h in rule["headers"]} == SECURITY_HEADERS
+    assert {h["key"]: h["value"] for h in rules["/(.*)"]} == SECURITY_HEADERS
+    # A cached service worker would keep serving an old build after a deploy.
+    assert rules["/sw.js"] == [{"key": "Cache-Control", "value": "no-cache"}]
 
 
 @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])

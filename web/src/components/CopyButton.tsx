@@ -37,7 +37,7 @@ export function CopyButton({ text, label, short }: Props) {
         : ''
 
   return (
-    <span className="copy" data-state={state}>
+    <span className="copy">
       <button type="button" className="copy-button" onClick={copy} aria-label={label} title={label}>
         <Icon aria-hidden="true" size={14} />
         {short && <span>{short}</span>}

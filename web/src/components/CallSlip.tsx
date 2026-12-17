@@ -3,7 +3,7 @@ import { Fragment, useId } from 'react'
 import Markdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import { AGENT_PREFIX, activeStepIndex } from '../board'
-import { exchangeMarkdown, replyMarkdown, tidyMarkdown } from '../copy'
+import { exchangeMarkdown, replyMarkdown } from '../copy'
 import { CopyButton } from './CopyButton'
 import type { HandoffView, Target, Turn } from '../types'
 
@@ -88,7 +88,7 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
   const reply = turn.status === 'done' ? replyMarkdown(turn) : ''
 
   return (
-    <article className="call" aria-labelledby={headingId} aria-busy={turn.status !== 'done'}>
+    <article className="call" aria-labelledby={headingId}>
       <div className="ask-slip">
         <h2 id={headingId} className="call-number">
           {turn.number === null ? 'Call' : `Call ${turn.number}`}
@@ -100,7 +100,7 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
         </div>
       </div>
 
-      <div className="answer-slip">
+      <div className="answer-slip" aria-busy={turn.status !== 'done'}>
         <div className="patch">
           <span className="patch-plug" ref={registerPlug}>
             <Plug className="patch-icon" aria-hidden="true" size={16} strokeWidth={2} />
@@ -189,9 +189,9 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
                   </Markdown>
                 </div>
               )}
-              {last && turn.status === 'done' && step.text && (
+              {last && turn.status === 'done' && step.text.trim() && (
                 <div className="copy-row">
-                  <CopyButton text={tidyMarkdown(step.text)} label="Copy reply as Markdown" short="Copy" />
+                  <CopyButton text={step.text} label="Copy reply as Markdown" short="Copy" />
                 </div>
               )}
               {step.handoff && (
@@ -224,7 +224,7 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
           <div className="copy-row copy-row-both">
             <CopyButton
               text={exchangeMarkdown(turn.prompt, reply)}
-              label="Copy call and reply as Markdown"
+              label="Copy both: call and reply as Markdown"
               short="Copy both"
             />
           </div>

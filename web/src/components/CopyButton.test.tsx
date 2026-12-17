@@ -59,7 +59,7 @@ it('copies the call and reply together under headings', async () => {
   const writeText = stubClipboard(async () => {})
   render(<CallSlip turn={doneTurn()} names={new Map()} />)
 
-  await userEvent.click(screen.getByRole('button', { name: 'Copy call and reply as Markdown' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Copy both: call and reply as Markdown' }))
 
   expect(writeText).toHaveBeenCalledWith(
     `## Call\n\nsynthetic **prompt**\n\n## Reply\n\n${REPLY}\n`,
@@ -79,7 +79,7 @@ it('uses the handed-off result as the reply once it arrives', async () => {
   await userEvent.click(screen.getByRole('button', { name: "Copy Codex's result as Markdown" }))
   expect(writeText).toHaveBeenLastCalledWith('Fixed `x`.')
 
-  await userEvent.click(screen.getByRole('button', { name: 'Copy call and reply as Markdown' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Copy both: call and reply as Markdown' }))
   expect(writeText).toHaveBeenLastCalledWith(exchangeMarkdown('synthetic **prompt**', 'Fixed `x`.'))
 })
 
@@ -87,7 +87,7 @@ it('offers no reply copy while the reply is still arriving', () => {
   render(<CallSlip turn={doneTurn({ status: 'answering' })} names={new Map()} />)
 
   expect(screen.queryByRole('button', { name: 'Copy reply as Markdown' })).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Copy call and reply as Markdown' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Copy both: call and reply as Markdown' })).toBeNull()
   expect(screen.getByRole('button', { name: 'Copy call as Markdown' })).toBeInTheDocument()
 })
 
@@ -119,4 +119,35 @@ it('can be used from the keyboard', async () => {
   await userEvent.keyboard('{Enter}')
 
   expect(writeText).toHaveBeenCalledWith('synthetic **prompt**')
+})
+
+it('keeps leading blank lines and trailing spaces in the copied reply', async () => {
+  const writeText = stubClipboard(async () => {})
+  const reply = '\n\n    indented code  \n    more  \n'
+  const turn = doneTurn()
+  turn.steps[0] = { ...turn.steps[0], text: reply }
+  render(<CallSlip turn={turn} names={new Map()} />)
+
+  await userEvent.click(screen.getByRole('button', { name: 'Copy reply as Markdown' }))
+  expect(writeText).toHaveBeenLastCalledWith(reply)
+
+  await userEvent.click(screen.getByRole('button', { name: 'Copy both: call and reply as Markdown' }))
+  expect(writeText).toHaveBeenLastCalledWith(`## Call\n\nsynthetic **prompt**\n\n## Reply\n\n${reply}\n`)
+})
+
+it('offers only the reply copy when the reply ended in an error', () => {
+  const turn = doneTurn()
+  turn.steps[0] = { ...turn.steps[0], error: 'The provider stopped.' }
+  render(<CallSlip turn={turn} names={new Map()} />)
+
+  expect(screen.getByRole('button', { name: 'Copy reply as Markdown' })).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Copy both: call and reply as Markdown' })).toBeNull()
+})
+
+it('marks only the answer as busy while it streams, so Copy call is still announced', () => {
+  const { container } = render(<CallSlip turn={doneTurn({ status: 'answering' })} names={new Map()} />)
+
+  expect(container.querySelector('article')).not.toHaveAttribute('aria-busy')
+  expect(container.querySelector('.ask-slip')?.closest('[aria-busy="true"]')).toBeNull()
+  expect(container.querySelector('.answer-slip')).toHaveAttribute('aria-busy', 'true')
 })

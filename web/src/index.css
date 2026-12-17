@@ -1014,7 +1014,7 @@ details[open] > summary .summary-chevron {
   padding: 0.1rem 0.5rem;
   font: inherit;
   font-size: 0.8rem;
-  color: var(--text-dim);
+  color: inherit;
   background: none;
   border: 1px solid transparent;
   border-radius: 3px;
@@ -1032,9 +1032,4 @@ details[open] > summary .summary-chevron {
 
 .copy-status {
   font-size: 0.8rem;
-  color: var(--text-dim);
-}
-
-.copy[data-state='failed'] .copy-status {
-  color: inherit;
 }

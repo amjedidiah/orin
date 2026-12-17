@@ -1,14 +1,32 @@
 import { expect, it } from 'vitest'
-import { exchangeMarkdown, tidyMarkdown } from './copy'
+import { exchangeMarkdown, replyMarkdown } from './copy'
+import type { Turn } from './types'
 
-it('keeps the indent of a reply that opens with a code block', () => {
-  const reply = '\n    const x = 1\n    const y = 2\n\n'
-  expect(tidyMarkdown(reply)).toBe('    const x = 1\n    const y = 2')
-  expect(exchangeMarkdown('synthetic call', reply)).toBe(
-    '## Call\n\nsynthetic call\n\n## Reply\n\n    const x = 1\n    const y = 2\n',
+function turnWith(text: string, error: string | null = null): Turn {
+  return {
+    key: 'turn',
+    number: 1,
+    prompt: 'synthetic call',
+    route: null,
+    status: 'done',
+    steps: [
+      { id: 's', target: 't', servedBy: null, text, imageUrl: null, fallbacks: [], error, handoff: null },
+    ],
+  }
+}
+
+it('keeps the call and reply exactly as stored', () => {
+  const reply = '\n    const x = 1  \n    const y = 2  \n\n'
+  expect(exchangeMarkdown('  synthetic call\n', reply)).toBe(
+    `## Call\n\n  synthetic call\n\n\n## Reply\n\n${reply}\n`,
   )
+  expect(replyMarkdown(turnWith(reply))).toBe(reply)
 })
 
-it('drops blank lines at the start and whitespace at the end', () => {
-  expect(tidyMarkdown('\n\n  \nHello **there**  \n\n')).toBe('Hello **there**')
+it('has nothing to copy when the reply is only whitespace', () => {
+  expect(replyMarkdown(turnWith(' \n\n '))).toBe('')
+})
+
+it('has nothing to copy when the last step ended in an error', () => {
+  expect(replyMarkdown(turnWith('partial ```ts\nconst', 'The provider stopped.'))).toBe('')
 })

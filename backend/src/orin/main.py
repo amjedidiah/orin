@@ -5,10 +5,11 @@ import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 from starlette.datastructures import State
@@ -30,6 +31,20 @@ from orin.handoffs import (
     mark_limited,
     reassign,
     utcnow,
+)
+from orin.jobs import (
+    MAX_JOBS,
+    CronError,
+    Job,
+    JobsBusy,
+    add_job,
+    delete_job,
+    last_run,
+    load_jobs,
+    new_job,
+    run_due_jobs,
+    run_job,
+    update_job,
 )
 from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.owner_tokens import bearer, owner_token_for
@@ -76,6 +91,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 # The API docs are off: nothing uses them, and they'd map the API for anyone who finds them.
 app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+@app.exception_handler(JobsBusy)
+async def jobs_busy(_request: Request, error: JobsBusy) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
 app.add_middleware(SecurityHeaders)
 
 
@@ -776,6 +798,125 @@ async def telegram_webhook(request: Request, orchestrator: OrchestratorDep) -> d
         await handle_update(orchestrator, bot, update)
     # Always 200 once the secret checks out, or Telegram resends the update.
     return {"ok": True}
+
+
+# --- scheduled jobs
+
+JobName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+JobPrompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
+
+
+class JobRequest(BaseModel):
+    name: JobName
+    schedule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    prompt: JobPrompt
+    timezone: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+    agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+    telegram: bool = False
+
+
+class JobChange(BaseModel):
+    paused: bool
+
+
+class RunOut(BaseModel):
+    slot: str
+    ran_at: str
+    ok: bool
+    summary: str
+    conversation_id: str | None
+    handoff_id: str | None
+    sent_to_telegram: bool
+
+
+class JobOut(BaseModel):
+    id: str
+    name: str
+    schedule: str
+    prompt: str
+    timezone: str
+    agent_id: str | None
+    telegram: bool
+    paused: bool
+    created_at: str
+    last_run: RunOut | None
+
+
+async def job_out(store: Store, job: Job) -> JobOut:
+    run = await last_run(store, job.id)
+    fields = asdict(job)
+    return JobOut(
+        **fields,
+        last_run=RunOut(**{k: v for k, v in asdict(run).items() if k != "job_id"}) if run else None,
+    )
+
+
+@owner_only.get("/jobs")
+async def jobs(orchestrator: OrchestratorDep) -> list[JobOut]:
+    store = orchestrator.store
+    return [await job_out(store, job) for job in await load_jobs(store)]
+
+
+@owner_only.post("/jobs", status_code=201)
+async def create_job(body: JobRequest, orchestrator: OrchestratorDep) -> JobOut:
+    store = orchestrator.store
+    if body.agent_id is not None and await store.agent(body.agent_id) is None:
+        raise HTTPException(status_code=422, detail=f"no agent {body.agent_id}")
+    try:
+        job = new_job(
+            body.name,
+            body.schedule,
+            body.prompt,
+            body.timezone or orchestrator.settings.orin_timezone,
+            body.agent_id,
+            body.telegram,
+        )
+    except CronError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if not await add_job(store, job):
+        raise HTTPException(status_code=409, detail=f"Orin keeps at most {MAX_JOBS} jobs")
+    return await job_out(store, job)
+
+
+@owner_only.patch("/jobs/{job_id}")
+async def change_job(job_id: str, body: JobChange, orchestrator: OrchestratorDep) -> JobOut:
+    job = await update_job(orchestrator.store, job_id, paused=body.paused)
+    if job is None:
+        raise HTTPException(status_code=404, detail="no such job")
+    return await job_out(orchestrator.store, job)
+
+
+@owner_only.delete("/jobs/{job_id}", status_code=204)
+async def remove_job(job_id: str, orchestrator: OrchestratorDep) -> Response:
+    if not await delete_job(orchestrator.store, job_id):
+        raise HTTPException(status_code=404, detail="no such job")
+    return Response(status_code=204)
+
+
+@owner_only.post("/jobs/{job_id}/run")
+async def run_job_now(job_id: str, orchestrator: OrchestratorDep) -> RunOut:
+    """Run a job once now, outside its schedule (paused or not)."""
+    found = next((j for j in await load_jobs(orchestrator.store) if j.id == job_id), None)
+    if found is None:
+        raise HTTPException(status_code=404, detail="no such job")
+    run = await run_job(orchestrator, found, utcnow())
+    return RunOut(**{k: v for k, v in asdict(run).items() if k != "job_id"})
+
+
+@public.api_route("/cron/jobs", methods=["GET", "POST"])
+async def cron_jobs(request: Request, orchestrator: OrchestratorDep) -> dict[str, int]:
+    """Run due jobs. Vercel Cron calls it with `Authorization: Bearer $CRON_SECRET`; any other
+    scheduler can do the same. Off (404) until CRON_SECRET is set, and in the public demo."""
+    settings = orchestrator.settings
+    secret = settings.cron_secret
+    if secret is None or not secret.get_secret_value() or settings.orin_public_demo:
+        raise HTTPException(status_code=404, detail="Not Found")
+    sent = request.headers.get("authorization", "")
+    expected = f"Bearer {secret.get_secret_value()}"
+    if not secrets.compare_digest(sent.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="bad cron secret")
+    await expire_and_tell(orchestrator.store, settings)  # handoffs past their deadline, too
+    return {"ran": len(await run_due_jobs(orchestrator))}
 
 
 @protected.get("/images/{name}")

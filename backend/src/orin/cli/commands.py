@@ -1,10 +1,15 @@
 """The `orin` command: talk to Orin from any terminal."""
 
+import os
 import re
+import socket
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 import click
 import httpx
@@ -13,7 +18,8 @@ from rich.console import Console
 from rich.table import Table
 
 from orin.cli import config as config_file
-from orin.cli.client import OrinClient, OrinError, Unreachable, local_answer
+from orin.cli import connections, service
+from orin.cli.client import AuthenticationError, OrinClient, OrinError, Unreachable, local_answer
 from orin.cli.config import Config
 
 app = typer.Typer(
@@ -77,12 +83,7 @@ def login(
         hide_input=True,
         show_default=False,
     ).strip()
-    new = Config(
-        url=url,
-        token=token or None,
-        local_model_url=current.local_model_url,
-        local_model=current.local_model,
-    )
+    new = replace(current, url=url, token=token or None)
     with client_for(new) as client:
         try:
             client.check_access()
@@ -90,6 +91,76 @@ def login(
             raise fail(str(error)) from error
     path = config_file.save(new)
     err.print(f"Signed in to {url}. Saved to {path}.")
+
+
+def _setup_config(url: str | None) -> Config:
+    current = config_file.load()
+    url = (url or current.url or typer.prompt("Orin URL", default="http://127.0.0.1:8000")).rstrip(
+        "/"
+    )
+    try:
+        address = urlsplit(url)
+        _ = address.port
+    except ValueError as error:
+        raise OrinError("Enter the base URL of your Orin server.") from error
+    loopback = address.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not address.hostname
+        or address.username
+        or address.password
+        or address.query
+        or address.fragment
+    ):
+        raise OrinError("Enter the base URL of your Orin server.")
+    if address.scheme != "https" and not (address.scheme == "http" and loopback):
+        raise OrinError("Use HTTPS to pair with Orin, or HTTP for a loopback address.")
+
+    stored = config_file.read_file(config_file.config_path())
+    token = stored.token if stored.url and url == stored.url.rstrip("/") else None
+    if current.url and url == current.url.rstrip("/"):
+        token = os.environ.get("ORIN_TOKEN") or token
+    config = replace(current, url=url, token=token)
+    with client_for(config) as client:
+        try:
+            client.agents()  # Only a private Orin accepts agent connections.
+        except AuthenticationError:
+            key = typer.prompt(f"Board owner key for {url}", hide_input=True).strip()
+            token = client.pair_cli(key, f"Orin CLI on {socket.gethostname()}"[:120])
+            config = replace(config, token=token)
+    config_file.save(config)
+    return config
+
+
+@app.command()
+def setup(
+    url: Annotated[str | None, typer.Option(help="where Orin runs")] = None,
+    workdir: Annotated[Path | None, typer.Option(help="folder where handoffs may run")] = None,
+    role: Annotated[str | None, typer.Option(help="role for new agent connections")] = None,
+) -> None:
+    """Pair with Orin, connect local agents and offer to start the background runner."""
+    try:
+        config = _setup_config(url)
+        if workdir is None:
+            workdir = Path(typer.prompt("Folder for handoffs", default=str(Path.cwd())))
+        workdir = workdir.expanduser().resolve()
+        if not workdir.is_dir():
+            raise OrinError("Choose an existing folder for handoffs, or rerun with `--workdir`.")
+        err.print(f"Paired with {config.url}.")
+        scan_agents(config, role, workdir, yes=False)
+
+        if not any(connection.url == config.url for connection in connections.load().values()):
+            err.print("No local agents are connected. Run `orin setup` to connect one.")
+            return
+        if service.supported() and typer.confirm(
+            f"Run handoffs in {workdir} in the background now and at macOS login?", default=False
+        ):
+            assert config.url is not None
+            service.start(config.url, workdir)
+            err.print("The runner is registered to start at login.")
+        else:
+            err.print("Run `orin agents run` to pick up handoffs from a terminal.")
+    except OrinError as error:
+        raise fail(str(error)) from error
 
 
 def _describe(event: dict[str, Any]) -> str | None:
@@ -481,3 +552,8 @@ def profile_edit() -> None:
     for label, keys in (("added", added), ("changed", changed), ("removed", removed)):
         if keys:
             err.print(f"{label}: {', '.join(keys)}")
+
+
+from orin.cli.agents import agents_app, scan_agents  # noqa: E402 - agents imports these helpers
+
+app.add_typer(agents_app, name="agents")

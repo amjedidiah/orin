@@ -38,6 +38,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Scheduled jobs, with results in history or on Telegram                | 4     | Done    |
 | Guardrails: allowlists per role, plan approval and breach flags       | 4     | Done    |
 | Reminders and Google Calendar, from chat, Telegram, the CLI and MCP   | 4     | Done    |
+| Find local agents and models, and run handoffs with them              | 4     | Done    |
 
 ## Run it locally
 
@@ -111,7 +112,7 @@ The `orin` command talks to a local or deployed Orin with an owner access token 
 
 ```sh
 uv tool install ./backend        # or: pipx install ./backend
-orin login                       # asks for the URL and token, checks them, saves them
+orin setup                       # pairs with Orin and offers to connect local agents
 orin ask "what changed in FastAPI 0.16x?"
 git diff | orin ask "write a PR description"   # piped input goes with the prompt
 orin run "fix the flaky test" --agent codex-1a2b --follow
@@ -141,6 +142,34 @@ orin vault remove ~/notes/old    # a folder, a file, or a vault path such as not
 ```
 
 Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores. Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
+
+### Run handoffs with the agents on this machine
+
+`orin` opens setup on the first interactive run when there is no server configured. You can also
+run `orin setup` directly. Enter your server URL and the same owner key you use to unlock the
+board. Setup saves a separate, revocable CLI token and asks which signed-in agents to connect and
+where handoffs should run.
+
+On macOS, approve the login service in setup to start processing handoffs in the background and
+after future logins. Use `orin agents service status` to find the runner log or
+`orin agents service stop` to stop it and remove it from login. If you skip the service, or use
+another platform, run the worker in a terminal. An Orin server on this machine still needs to be
+running for the worker to reach it.
+
+`orin agents` finds the agents already installed where you run it, connects them to Orin and runs the work Orin hands them:
+
+```sh
+orin agents scan --role coding --workdir ~/code/app   # asks before connecting each one
+orin agents run                  # picks up their handoffs until you press Ctrl-C
+orin agents list
+orin agents disconnect claude    # revokes its token; its open work moves on
+```
+
+`scan` looks for Claude Code (`claude`) and Codex (`codex`) on your PATH and checks each is signed in with its own command (`claude auth status`, `codex login status`). Each one you say yes to becomes an Orin agent with its own token, kept in the OS keychain (macOS Keychain, Windows Credential Locker, or a Secret Service keyring such as GNOME Keyring on Linux) and never written to disk. Where no keychain is available, `scan` refuses rather than store the token in a file. If Ollama is running, `scan` offers one of its models as the local model `orin ask` falls back to.
+
+`run` checks Orin for each agent's handoffs and runs each one with the agent's official non-interactive mode, `claude -p` or `codex exec`, in the folder you chose. The handoff's role becomes the agent's own settings for that run: Claude Code gets the role's allowlists with `dontAsk`, so it refuses anything else instead of waiting on a prompt, and its cost limit as `--max-budget-usd`. Codex runs in its sandbox with `approval_policy="never"`, read-only when the role may change no files. Codex can't take per-run command rules, so for Codex the command allowlist is Orin's check after the run. A role that needs approval gets a read-only planning run first, and the work starts once you approve the plan. While an agent works, the runner keeps checking Orin and stops it when Orin takes the task back or its deadline passes. Every handoff ends with the agent's summary, the commands it ran and the files it changed, plus any file git saw change.
+
+Grok Build (`grok`) is found and named, but not run, since it has no documented sign-in check yet. You can use Grok today as a model: set `BYOK_BASE_URL=https://api.x.ai/v1`, `BYOK_API_KEY` and `BYOK_MODEL` to xAI's OpenAI-compatible API. Phones are out of scope for `orin agents`.
 
 ## Schedule jobs
 

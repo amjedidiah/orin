@@ -15,6 +15,10 @@ class OrinError(Exception):
     """Something the person can fix; the message says what."""
 
 
+class AuthenticationError(OrinError):
+    """The server requires a valid owner credential."""
+
+
 REMOVE_BATCH = 1000
 
 
@@ -46,12 +50,12 @@ class OrinClient:
         if response.status_code < 400:
             return
         if response.status_code == 401 and not self.has_token:
-            raise OrinError(
+            raise AuthenticationError(
                 "This Orin instance needs an owner token. Make one with "
                 "`scripts/owner_token.py add`, then run `orin login` or set ORIN_TOKEN."
             )
         if response.status_code == 401:
-            raise OrinError(
+            raise AuthenticationError(
                 "Orin refused the token. Make one with `scripts/owner_token.py add`, "
                 "then run `orin login` or set ORIN_TOKEN."
             )
@@ -105,6 +109,13 @@ class OrinClient:
 
     def agents(self) -> list[dict[str, Any]]:
         return self._request("GET", "/api/agents")
+
+    def create_agent(self, name: str, role: str | None) -> dict[str, Any]:
+        """Connect an agent. The answer holds its token, shown this once."""
+        return self._request("POST", "/api/agents", json={"name": name, "role": role})
+
+    def revoke_agent(self, agent_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/agents/{agent_id}")
 
     def memory(self) -> dict[str, Any]:
         """The profile and every fact, following the pages until the last one."""
@@ -169,6 +180,18 @@ class OrinClient:
     def check_access(self) -> None:
         """Raise unless this URL and token can read the owner's data."""
         self._request("GET", "/api/history", params={"limit": 1})
+
+    def pair_cli(self, key: str, name: str) -> str:
+        try:
+            response = self.http.post("/api/cli/token", json={"token": key, "name": name})
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        if response.status_code == 401:
+            raise OrinError("Orin refused the board key. Run `orin setup` to try again.")
+        self._check(response)
+        if response.status_code != 201:
+            raise OrinError("Orin returned an unexpected response while pairing the CLI.")
+        return response.json()["token"]
 
 
 def local_answer(

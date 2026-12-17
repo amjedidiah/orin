@@ -133,6 +133,17 @@ export async function saveProfile(profile: Record<string, string>): Promise<Memo
   return response.json()
 }
 
+/** The words in a recording, from the server's speech-to-text. */
+export async function transcribe(audio: Blob): Promise<string> {
+  const response = await request('/transcribe', {
+    method: 'POST',
+    body: audio,
+    headers: { 'Content-Type': audio.type || 'application/octet-stream' },
+  })
+  const { text } = (await response.json()) as { text: string }
+  return text
+}
+
 /** POST a message and yield each server-sent event as it arrives. */
 export async function* streamChat(message: string, signal?: AbortSignal): AsyncGenerator<ChatEvent> {
   const response = await request('/chat', {

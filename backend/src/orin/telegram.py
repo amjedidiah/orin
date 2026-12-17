@@ -4,12 +4,11 @@ web app, plus a send helper that other features use to post results."""
 import json
 import logging
 import uuid
-from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from orin.chat import Orchestrator
+from orin.chat import Orchestrator, Reply, gather_reply
 from orin.config import Settings
 from orin.db import Handoff, Store
 from orin.handoffs import NoAgent, hand_off
@@ -157,35 +156,18 @@ async def send_unsent(store: Store, settings: Settings, bot: Telegram | None = N
         await handoff_finished(store, settings, handoff, bot)
 
 
-@dataclass
-class Reply:
-    text: list[str] = field(default_factory=list)
-    images: list[str] = field(default_factory=list)
-
-
 async def answer(orchestrator: Orchestrator, message: str, chat_id: int) -> Reply:
     """Run one message through Orin's chat flow and gather what to send back."""
-    tokens: dict[int, str] = {}
-    notes: list[str] = []
-    images: list[str] = []
-    async for event in orchestrator.chat(message):
-        kind = event["type"]
-        if kind == "token":
-            tokens[event["index"]] = tokens.get(event["index"], "") + event["text"]
-        elif kind == "image":
-            images.append(event["url"].rsplit("/", 1)[-1])
-        elif kind == "handoff":
-            await orchestrator.store.kv_set(handoff_key(event["handoff_id"]), str(chat_id))
-            notes.append(f"Handed to {event['name']}. I'll message you when it's done.")
-        elif kind == "step_error":
-            notes.append(f"That step failed: {event['reason']}")
-    text = [tokens[i] for i in sorted(tokens)] + notes
-    return Reply(text=text, images=images)
+
+    async def tell_when_done(handoff_id: str, _name: str) -> None:
+        await orchestrator.store.kv_set(handoff_key(handoff_id), str(chat_id))
+
+    return await gather_reply(orchestrator, message, on_handoff=tell_when_done)
 
 
 async def send_reply(orchestrator: Orchestrator, bot: Telegram, chat_id: int, reply: Reply) -> None:
     store = orchestrator.store
-    text = "\n\n".join(part for part in reply.text if part.strip())
+    text = reply.joined
     for name in reply.images:
         image = await store.load_image(name)
         if image is not None:

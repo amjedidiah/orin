@@ -285,3 +285,39 @@ async def test_owner_tokens_round_trip_and_revoke(store: PostgresStore):
     assert await store.revoke_owner_token("owner-1") is True
     assert await store.revoke_owner_token("owner-1") is False
     assert await store.owner_token_by_hash("hash-1") is None
+
+
+async def test_facts_and_profile_can_be_edited_and_forgotten(store: PostgresStore):
+    cursor = await store.add_note("owner", "standup is at 9")
+    await store.add_note("owner", "ship the CLI", kind="task")
+    fact = await store.fact_by_cursor(cursor)
+    assert fact is not None and fact.kind == "note"
+
+    changed = await store.update_fact(fact.id, "standup is at 10", "owner")
+    assert changed is not None and changed.text == "standup is at 10"
+    [found] = await store.search_memory("standup", 10)
+    assert found.body == {"note": "standup is at 10", "replaces": [cursor]}
+    assert [f.text for f in await store.facts("task", 10)] == ["ship the CLI"]
+
+    assert await store.delete_fact(fact.id) is True
+    assert await store.delete_fact(fact.id) is False
+    assert await store.update_fact(fact.id, "again", "owner") is None
+    assert await store.search_memory("standup", 10) == []
+    assert [f.text for f in await store.live_facts(10)] == ["ship the CLI"]
+
+    await store.replace_profile({"name": "Sam", "city": "Lagos"})
+    await store.replace_profile({"name": "Sam Rivera"})
+    assert await store.profile() == {"name": "Sam Rivera"}
+
+
+async def test_live_facts_page_without_gaps_or_repeats(store: PostgresStore):
+    for n in range(5):
+        await store.add_note("owner", f"fact {n}")
+
+    seen: list[str] = []
+    page = await store.live_facts(2)
+    while page:
+        seen += [f.text for f in page]
+        page = await store.live_facts(2, (page[-1].updated_at, page[-1].id))
+
+    assert sorted(seen) == [f"fact {n}" for n in range(5)]

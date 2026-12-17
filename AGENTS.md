@@ -19,7 +19,7 @@ Stack:
 ```sh
 # backend/
 uv sync
-uv run orin                                            # dev server on :8000
+uv run orin serve                                      # dev server on :8000
 uv run pytest
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 

@@ -64,6 +64,8 @@ class Settings(BaseSettings):
 
     # Seals secrets Orin stores, such as the Google Calendar token (see orin.crypto).
     orin_encryption_key: SecretStr | None = None
+    # Earlier keys, comma separated, kept only while a rotation re-seals what they sealed.
+    orin_old_encryption_keys: SecretStr | None = None
     # Google Calendar: an OAuth client of type "Web application" whose redirect URI is
     # <ORIN_PUBLIC_URL>/api/calendar/callback.
     google_client_id: str | None = None

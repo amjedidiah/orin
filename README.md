@@ -11,8 +11,8 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 ## What Orin does
 
 - **Holds your context and prompts.** One memory and one prompt history across every model and agent you use, so you never re-explain yourself when you switch.
-- **Picks the best-fit model or agent for each task.** Meta's Muse models decide where each task goes and what context it needs. Muse Spark handles reasoning, code and long writing, Muse Spark Open handles quick answers and summaries, and Muse Image draws images from a prompt that a text model writes first. You can also add your own model through any OpenAI-compatible API. Every answer shows where it went and why.
-- **Hands work to your agents.** Tasks that need an agent's own tools, such as editing your repository in Cursor, become handoffs over MCP. The agent picks them up the next time it checks Orin, reports progress after each step and sends the result back. If an agent hits its usage limit or its token is revoked, its unfinished work moves to the next available agent with its progress notes.
+- **Picks the best-fit model or agent for each task.** Meta's Muse models decide where each task goes and what context it needs. Muse Spark handles reasoning, code and long writing, Muse Spark Open handles quick answers and summaries, and Muse Image draws images from a prompt that a text model writes first. You can also add your own model through an OpenAI-compatible streaming Chat Completions API. Every answer shows where it went and why.
+- **Hands work to your agents.** Tasks that need an agent's own tools, such as editing your repository in Cursor, become handoffs over MCP. Connected agents can pick up tasks, report progress and send results back. If you report a usage limit or revoke an agent's token, Orin moves its unfinished work and progress notes to the next available agent. The task waits if no agent is available.
 - **Falls back to a free model.** When no paid model or agent is available, Orin answers with Muse Spark Open, an open-weights model.
 - **Works with agents that accept custom MCP servers.** It is designed for persistent agents such as xAI's Grok Bot and OpenAI's dots, but not yet tested with them; what each can do depends on the vendor's plan.
 
@@ -26,20 +26,28 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Shared memory and prompt history over MCP with connected agents       | 2     | Done    |
 | Agent handoffs with automatic pickup and completion                   | 2     | Done    |
 | Memory summaries on open weights and chat history import              | 3     | Planned |
-| Dashboard of models and agents, with handoffs shown on the board      | 3     | Done    |
+| Model and agent availability and handoff status on the board          | 3     | Done    |
 | Memory editor, voice input, installable web app                       | 3     | Planned |
 
 ## Run it locally
 
 You need [uv](https://docs.astral.sh/uv/) for the backend and [Bun](https://bun.sh/) for the web app.
 
-```sh
-# backend/
-uv sync
-cp .env.example .env      # fill in MODEL_API_KEY, and ORIN_OWNER_TOKEN or ORIN_LOCAL_OPEN=true
-uv run orin               # http://127.0.0.1:8000
+From the repository root, start the backend in one terminal.
 
-# web/
+```sh
+cd backend
+uv sync
+cp .env.example .env      # set MODEL_API_KEY and either ORIN_OWNER_TOKEN or ORIN_LOCAL_OPEN=true
+uv run orin               # http://127.0.0.1:8000
+```
+
+For the Muse Spark Open fallback, set `BASETEN_BASE_URL` and `BASETEN_API_KEY` or `MODAL_BASE_URL` and `MODAL_API_KEY` in `backend/.env`.
+
+From the repository root, start the web app in a second terminal.
+
+```sh
+cd web
 bun install
 bun run dev               # http://localhost:5173, proxies /api to the backend
 ```
@@ -48,21 +56,24 @@ Orin stores its data in SQLite under `backend/data` by default, or in Postgres w
 
 ## Connect an agent
 
-Agents reach Orin's MCP hub at `/mcp` over streamable HTTP, each with its own bearer token:
+Run these commands from `backend/`. For a hosted instance, set `DATABASE_URL` to the same Postgres database the API uses. Replace `YOUR_AGENT_ID` with the ID from `list`.
 
 ```sh
-# backend/
 uv run python scripts/agent.py add "Cursor" --write   # prints the token once
 uv run python scripts/agent.py list
-uv run python scripts/agent.py strengths cursor-1a2b --strength "repo edits"
-uv run python scripts/agent.py revoke cursor-1a2b
+uv run python scripts/agent.py strengths YOUR_AGENT_ID --strength "repo edits"
+uv run python scripts/agent.py revoke YOUR_AGENT_ID
 ```
+
+To connect, configure a Streamable HTTP MCP server in your client. Use `http://127.0.0.1:8000/mcp` locally or append `/mcp` to your deployed HTTPS URL. Configure the `Authorization: Bearer <token>` header with the token printed by `add`. Keep the token in your client's private configuration.
 
 A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
 
 ## Deploy
 
-`vercel.json` deploys the web app and the FastAPI API as two Vercel services, with `/api/*` and `/mcp` sent to the API. A hosted instance stays locked until `ORIN_OWNER_TOKEN` is set, unless `ORIN_PUBLIC_DEMO=true` opens a rate-limited demo on purpose.
+`vercel.json` deploys the web app and the FastAPI API as two Vercel services, with `/api/*` and `/mcp` routed to the API. In Vercel, set `DATABASE_URL` to a Postgres connection string, such as a Neon connection string, and set `MODEL_API_KEY` and `ORIN_OWNER_TOKEN` for a private instance.
+
+For a rate-limited public demo, use a separate deployment with its own database and spend-capped key. Set `ORIN_PUBLIC_DEMO=true` and leave `ORIN_OWNER_TOKEN` unset.
 
 ## Built for the Hackathon
 

@@ -11,25 +11,73 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 ## What Orin does
 
 - **Holds your context and prompts.** One memory and one prompt history across every model and agent you use, so you never re-explain yourself when you switch.
-- **Picks the best-fit model or agent for each task.** Meta's Muse models decide where each task goes and what context it needs. Models answer through Orin. Tasks that need an agent's own tools, such as editing your repository in Cursor, are handed off over MCP; the agent picks them up automatically and reports the result back to Orin.
+- **Picks the best-fit model or agent for each task.** Meta's Muse models decide where each task goes and what context it needs. Muse Spark handles reasoning, code and long writing, Muse Spark Open handles quick answers and summaries, and Muse Image draws images from a prompt that a text model writes first. You can also add your own model through an OpenAI-compatible streaming Chat Completions API. Every answer shows where it went and why.
+- **Hands work to your agents.** Tasks that need an agent's own tools, such as editing your repository in Cursor, become handoffs over MCP. Connected agents can pick up tasks, report progress and send results back. If you report a usage limit or revoke an agent's token, Orin moves its unfinished work and progress notes to the next available agent. The task waits if no agent is available.
 - **Falls back to a free model.** When no paid model or agent is available, Orin answers with Muse Spark Open, an open-weights model.
 - **Works with agents that accept custom MCP servers.** It is designed for persistent agents such as xAI's Grok Bot and OpenAI's dots, but not yet tested with them; what each can do depends on the vendor's plan.
 
 ## Progress
 
-| Capability                                                                      | Stage | Status  |
-| ------------------------------------------------------------------------------- | ----- | ------- |
-| Route each request to the best-fit Meta model and answer through Orin           | 1     | Planned |
-| Prompt history for everything that passes through Orin                          | 1     | Planned |
-| Free fallback to Muse Spark Open                                                | 1     | Planned |
-| Shared memory and prompt history over MCP with connected agents                 | 2     | Planned |
-| Agent handoffs with automatic pickup and completion                             | 2     | Planned |
-| Memory summaries on open weights and chat history import                        | 3     | Planned |
-| Dashboard of models and agents, memory editor, voice input, installable web app | 3     | Planned |
+| Capability                                                            | Stage | Status  |
+| --------------------------------------------------------------------- | ----- | ------- |
+| Route each request to the best-fit Meta model and answer through Orin | 1     | Done    |
+| Prompt history for everything that passes through Orin                | 1     | Done    |
+| Free fallback to Muse Spark Open                                      | 1     | Done    |
+| Shared memory and prompt history over MCP with connected agents       | 2     | Done    |
+| Agent handoffs with automatic pickup and completion                   | 2     | Done    |
+| Memory summaries on open weights and chat history import              | 3     | Planned |
+| Model and agent availability and handoff status on the board          | 3     | Done    |
+| Memory editor, voice input, installable web app                       | 3     | Planned |
 
-## Built during the Hackathon
+## Run it locally
 
-Orin is being built for the [Meta Global AI Developer Hackathon](https://cerebralvalley.ai/e/meta-ai-developer-hackathon) (Indie Developer track, Oct 26 – Nov 4, 2026). All code in this repository was written during the event; the git history is the record.
+You need [uv](https://docs.astral.sh/uv/) for the backend and [Bun](https://bun.sh/) for the web app.
+
+From the repository root, start the backend in one terminal.
+
+```sh
+cd backend
+uv sync
+cp .env.example .env      # set MODEL_API_KEY and either ORIN_OWNER_TOKEN or ORIN_LOCAL_OPEN=true
+uv run orin               # http://127.0.0.1:8000
+```
+
+For the Muse Spark Open fallback, set `BASETEN_BASE_URL` and `BASETEN_API_KEY` or `MODAL_BASE_URL` and `MODAL_API_KEY` in `backend/.env`.
+
+From the repository root, start the web app in a second terminal.
+
+```sh
+cd web
+bun install
+bun run dev               # http://localhost:5173, proxies /api to the backend
+```
+
+Orin stores its data in SQLite under `backend/data` by default, or in Postgres when `DATABASE_URL` is set. See [backend/README.md](backend/README.md) and [web/README.md](web/README.md) for tests, checks and smoke scripts.
+
+## Connect an agent
+
+Run these commands from `backend/`. For a hosted instance, set `DATABASE_URL` to the same Postgres database the API uses. Replace `YOUR_AGENT_ID` with the ID from `list`.
+
+```sh
+uv run python scripts/agent.py add "Cursor" --write   # prints the token once
+uv run python scripts/agent.py list
+uv run python scripts/agent.py strengths YOUR_AGENT_ID --strength "repo edits"
+uv run python scripts/agent.py revoke YOUR_AGENT_ID
+```
+
+To connect, configure a Streamable HTTP MCP server in your client. Use `http://127.0.0.1:8000/mcp` locally or append `/mcp` to your deployed HTTPS URL. Configure the `Authorization: Bearer <token>` header with the token printed by `add`. Keep the token in your client's private configuration.
+
+A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
+
+## Deploy
+
+`vercel.json` deploys the web app and the FastAPI API as two Vercel services, with `/api/*` and `/mcp` routed to the API. In Vercel, set `DATABASE_URL` to a Postgres connection string, such as a Neon connection string, and set `MODEL_API_KEY` and `ORIN_OWNER_TOKEN` for a private instance.
+
+For a rate-limited public demo, use a separate deployment with its own database and spend-capped key. Set `ORIN_PUBLIC_DEMO=true` and leave `ORIN_OWNER_TOKEN` unset.
+
+## Built for the Hackathon
+
+Orin was built for the [Meta Global AI Developer Hackathon](https://cerebralvalley.ai/e/meta-ai-developer-hackathon) (Indie Developer track, Oct 26 – Nov 4, 2026). All code up to Nov 4, 2026 was written during the event, and work has continued since; the git history is the record.
 
 ## License
 

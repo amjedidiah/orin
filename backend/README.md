@@ -13,6 +13,7 @@ uv run python scripts/smoke_open.py      # one live Muse Spark Open call on the 
 uv run python scripts/smoke_byok.py      # one live call to your own model (BYOK_* in .env)
 uv run python scripts/agent.py add "Muse Code" --write   # connect an agent to /mcp (token shown once)
 uv run python scripts/agent.py list                     # see connected agents
-uv run python scripts/agent.py revoke cursor-1a2b       # cut one off (ids come from list)
+uv run python scripts/agent.py strengths YOUR_AGENT_ID --strength "repo edits"   # use the id from list
+uv run python scripts/agent.py revoke YOUR_AGENT_ID     # cut one off (ids come from list)
 uv run python scripts/eval_router.py     # live router accuracy on evals/router_cases.json
 ```

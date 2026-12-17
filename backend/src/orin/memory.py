@@ -34,8 +34,12 @@ def relevant_facts(facts: list[Fact], query: str, limit: int = FACT_LIMIT) -> li
 async def memory_context(store: Store, query: str) -> str:
     """The profile and the facts most relevant to `query`, as JSON within MEMORY_CHARS."""
     profile = await store.profile()
-    facts = relevant_facts(await store.live_facts(FACT_POOL), query)
-    related = await store.related_facts(query, FACT_LIMIT)
+    # A health fact the owner hasn't shared never reaches a model or an agent.
+    pool = [fact for fact in await store.live_facts(FACT_POOL) if not fact.withheld]
+    facts = relevant_facts(pool, query)
+    related = [
+        fact for fact in await store.related_facts(query, FACT_LIMIT) or [] if not fact.withheld
+    ]
     if related:
         # Closest in meaning first, then the word matches and open tasks.
         ids = {fact.id for fact in related}

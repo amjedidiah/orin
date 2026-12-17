@@ -107,6 +107,9 @@ export type Fact = {
   text: string
   source: string
   updated_at: string
+  /** `health` keeps the fact from every model and agent unless `shared` is true. */
+  category: 'health' | null
+  shared: boolean
 }
 
 export type Memory = {

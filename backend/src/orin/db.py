@@ -20,6 +20,7 @@ from typing import Any, Protocol
 import aiosqlite
 import asyncpg
 
+from orin.privacy import health_category, withheld
 from orin.semantic import Embedder, EmbeddingError, vector_literal
 
 log = logging.getLogger(__name__)
@@ -32,6 +33,9 @@ ADDED_COLUMNS = (
     ("agents", "pending_cursor", "BIGINT"),
     ("agents", "pending_at", "TEXT"),
     ("handoffs", "assignment", "INTEGER NOT NULL DEFAULT 1"),
+    # A privacy category such as "health", and whether the owner shared that fact anyway.
+    ("facts", "category", "TEXT"),
+    ("facts", "shared", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 SQLITE_SCHEMA = """
@@ -347,6 +351,13 @@ class Fact:
     text: str
     source: str
     updated_at: str
+    category: str | None = None
+    shared: bool = False
+
+    @property
+    def withheld(self) -> bool:
+        """Kept from models and agents: a health fact the owner hasn't shared."""
+        return withheld(self.category, self.shared)
 
 
 @dataclass(frozen=True)
@@ -430,7 +441,15 @@ def _progress(row: Any) -> ProgressNote:
 
 
 def _fact(row: Any) -> Fact:
-    return Fact(row["id"], row["kind"], row["text"], row["source"], row["updated_at"])
+    return Fact(
+        row["id"],
+        row["kind"],
+        row["text"],
+        row["source"],
+        row["updated_at"],
+        row["category"],
+        bool(row["shared"]),
+    )
 
 
 def _feed_item(row: Any) -> FeedItem:
@@ -624,6 +643,12 @@ class Store(Protocol):
 
     async def fact_by_cursor(self, cursor: int) -> Fact | None:
         """The live fact derived from the note at `cursor`."""
+        ...
+
+    async def set_fact_privacy(
+        self, fact_id: str, category: str | None, shared: bool
+    ) -> Fact | None:
+        """Tag a fact (e.g. as health) and say whether models and agents may see it anyway."""
         ...
 
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
@@ -1002,9 +1027,18 @@ class SQLiteStore:
         async with self._connect() as db:
             cursor = await self._insert_event(db, "note", source, {"text": text})
             await db.execute(
-                "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex, kind, text, source, json.dumps([cursor]), now()),
+                "INSERT INTO facts"
+                " (id, kind, text, source, source_event_cursors, updated_at, category)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    uuid.uuid4().hex,
+                    kind,
+                    text,
+                    source,
+                    json.dumps([cursor]),
+                    now(),
+                    health_category(text),
+                ),
             )
             await db.commit()
         return cursor
@@ -1054,6 +1088,17 @@ class SQLiteStore:
         )
         return [int(c) for c in json.loads(rows[0][0])] if rows else None
 
+    async def set_fact_privacy(
+        self, fact_id: str, category: str | None, shared: bool
+    ) -> Fact | None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE facts SET category = ?, shared = ? WHERE id = ? AND deleted = 0",
+                (category, int(shared), fact_id),
+            )
+            await db.commit()
+        return await self.fact(fact_id)
+
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
@@ -1065,9 +1110,11 @@ class SQLiteStore:
                 "DELETE FROM events WHERE cursor = ? AND type = 'note'", [(c,) for c in cursors]
             )
             note = await self._insert_event(db, "note", source, {"text": text, "replaces": cursors})
+            # A fact that now reads as health becomes one; the owner's own choice otherwise stays.
             await db.execute(
-                "UPDATE facts SET text = ?, source_event_cursors = ?, updated_at = ? WHERE id = ?",
-                (text, json.dumps([note]), now(), fact_id),
+                "UPDATE facts SET text = ?, source_event_cursors = ?, updated_at = ?,"
+                " category = COALESCE(category, ?) WHERE id = ?",
+                (text, json.dumps([note]), now(), health_category(text), fact_id),
             )
             await db.commit()
         return await self.fact(fact_id)
@@ -1407,7 +1454,9 @@ CREATE TABLE IF NOT EXISTS embeddings (
 # longer matches its text (an edited fact) counts as missing and is embedded again.
 PENDING_EMBEDDINGS = """
 SELECT t.kind, t.ref, t.text FROM (
-    SELECT 'fact' AS kind, f.id AS ref, f.text AS text FROM facts f WHERE NOT f.deleted
+    SELECT 'fact' AS kind, f.id AS ref, f.text AS text FROM facts f
+    -- A withheld health fact never goes to the embeddings provider.
+    WHERE NOT f.deleted AND (f.category IS DISTINCT FROM 'health' OR f.shared = 1)
     UNION ALL
     SELECT 'conversation', c.event_cursor::text, c.prompt || E'\\n\\n' || c.response
     FROM conversations c
@@ -1802,14 +1851,16 @@ class PostgresStore:
         async with pool.acquire() as connection, connection.transaction():
             cursor = await self._insert_event(connection, "note", source, {"text": text})
             await connection.execute(
-                "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at)"
-                " VALUES ($1, $6, $2, $3, $4, $5)",
+                "INSERT INTO facts"
+                " (id, kind, text, source, source_event_cursors, updated_at, category)"
+                " VALUES ($1, $6, $2, $3, $4, $5, $7)",
                 uuid.uuid4().hex,
                 text,
                 source,
                 json.dumps([cursor]),
                 now(),
                 kind,
+                health_category(text),
             )
         return cursor
 
@@ -1864,6 +1915,22 @@ class PostgresStore:
         )
         return [int(c) for c in json.loads(raw)] if raw is not None else None
 
+    async def set_fact_privacy(
+        self, fact_id: str, category: str | None, shared: bool
+    ) -> Fact | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "UPDATE facts SET category = $1, shared = $2 WHERE id = $3 AND NOT deleted"
+                " RETURNING *",
+                category,
+                int(shared),
+                fact_id,
+            )
+            if row is not None and withheld(category, shared) and self.embedder is not None:
+                await self._drop_embeddings(connection, "fact", [fact_id])
+        return _fact(row) if row else None
+
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
@@ -1877,12 +1944,13 @@ class PostgresStore:
                 connection, "note", source, {"text": text, "replaces": cursors}
             )
             row = await connection.fetchrow(
-                "UPDATE facts SET text = $1, source_event_cursors = $2, updated_at = $3"
-                " WHERE id = $4 RETURNING *",
+                "UPDATE facts SET text = $1, source_event_cursors = $2, updated_at = $3,"
+                " category = COALESCE(category, $5) WHERE id = $4 RETURNING *",
                 text,
                 json.dumps([note]),
                 now(),
                 fact_id,
+                health_category(text),
             )
         return _fact(row)
 

@@ -11,6 +11,8 @@ const NOTE: Fact = {
   text: 'prefers aisle seats',
   source: 'owner',
   updated_at: '2026-12-16T01:00:00+00:00',
+  category: null,
+  shared: false,
 }
 const TASK: Fact = { ...NOTE, id: 'f2', kind: 'task', text: 'renew the passport' }
 
@@ -137,6 +139,27 @@ it('edits a fact', async () => {
 
   expect(await screen.findByText('prefers window seats')).toBeInTheDocument()
   expect(screen.queryByText('prefers aisle seats')).toBeNull()
+})
+
+it('keeps health facts from models until shared', async () => {
+  const health: Fact = { ...NOTE, id: 'f3', text: 'takes insulin', category: 'health' }
+  const server = withMemory({ profile: {}, facts: [health] }, (method, path, body) =>
+    method === 'PUT' && path === '/api/memory/facts/f3/privacy'
+      ? { status: 200, body: { ...health, ...(body as object) } }
+      : undefined,
+  )
+  open()
+
+  expect(await screen.findByText(/Health, kept from models and agents/)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Share: takes insulin' }))
+
+  expect(await screen.findByText(/Health, shared/)).toBeInTheDocument()
+  expect(server).toHaveBeenCalledWith(
+    '/api/memory/facts/f3/privacy',
+    expect.objectContaining({ body: JSON.stringify({ category: 'health', shared: true }) }),
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Not health: takes insulin' }))
+  expect(await screen.findByRole('button', { name: 'Mark as health: takes insulin' })).toBeInTheDocument()
 })
 
 it('deletes a fact only after confirming', async () => {

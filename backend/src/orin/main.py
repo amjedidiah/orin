@@ -535,6 +535,9 @@ class FactOut(BaseModel):
     text: str
     source: str
     updated_at: str
+    # "health" keeps a fact from every model and agent unless `shared` is true.
+    category: Literal["health"] | None = None
+    shared: bool = False
 
 
 class MemoryOut(BaseModel):
@@ -551,6 +554,11 @@ class FactRequest(BaseModel):
 
 class FactChange(BaseModel):
     text: FactText
+
+
+class FactPrivacy(BaseModel):
+    category: Literal["health"] | None
+    shared: bool = False
 
 
 class ProfileRequest(BaseModel):
@@ -606,6 +614,17 @@ async def add_fact(body: FactRequest, orchestrator: OrchestratorDep) -> FactOut:
 @owner_only.patch("/memory/facts/{fact_id}")
 async def change_fact(fact_id: str, body: FactChange, orchestrator: OrchestratorDep) -> FactOut:
     changed = await orchestrator.store.update_fact(fact_id, body.text, OWNER_SOURCE)
+    if changed is None:
+        raise HTTPException(status_code=404, detail="no such fact")
+    return fact_out(changed)
+
+
+@owner_only.put("/memory/facts/{fact_id}/privacy")
+async def set_fact_privacy(
+    fact_id: str, body: FactPrivacy, orchestrator: OrchestratorDep
+) -> FactOut:
+    """Tag a fact as health (kept from models and agents) or not, and share one anyway."""
+    changed = await orchestrator.store.set_fact_privacy(fact_id, body.category, body.shared)
     if changed is None:
         raise HTTPException(status_code=404, detail="no such fact")
     return fact_out(changed)

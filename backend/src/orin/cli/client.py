@@ -15,6 +15,9 @@ class OrinError(Exception):
     """Something the person can fix; the message says what."""
 
 
+REMOVE_BATCH = 1000
+
+
 class Unreachable(OrinError):
     """The server didn't answer at all, so a local model may stand in."""
 
@@ -111,6 +114,24 @@ class OrinClient:
             memory = self._request("GET", "/api/memory", params={"after": memory["next"]})
             facts += memory["facts"]
         return {"profile": memory["profile"], "facts": facts}
+
+    def vault_files(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/vault")["files"]
+
+    def put_vault_file(self, path: str, sha256: str, text: str) -> None:
+        body = {"path": path, "sha256": sha256, "text": text}
+        try:
+            response = self.http.put("/api/vault/files", json=body)
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        self._check(response)
+
+    def remove_vault_files(self, paths: list[str]) -> int:
+        removed = 0
+        for start in range(0, len(paths), REMOVE_BATCH):  # the API takes 1,000 at a time
+            batch = paths[start : start + REMOVE_BATCH]
+            removed += self._request("POST", "/api/vault/remove", json={"paths": batch})["removed"]
+        return removed
 
     def remember(self, text: str, kind: str) -> dict[str, Any]:
         return self._request("POST", "/api/memory/facts", json={"text": text, "kind": kind})

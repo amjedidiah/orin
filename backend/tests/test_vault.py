@@ -1,0 +1,204 @@
+"""The vault: the denylist, the API's own checks, and `orin vault` syncing a folder through
+the real API into SQLite. Synthetic files only."""
+
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from typer.testing import CliRunner
+
+from orin.chat import Orchestrator
+from orin.cli import commands as cli
+from orin.main import app
+from orin.mcp_server import hash_token
+from orin.owner_tokens import new_owner_token, owner_token_id
+from orin.vault import denied, valid_vault_path
+
+runner = CliRunner()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "notes/.env",
+        "notes/.env.local",
+        "notes/prod.env",
+        "notes/server.pem",
+        "notes/.ssh/config.md",
+        "notes/.git/info.txt",
+        "notes/id_ed25519",
+        "notes/api-token.txt",
+        "notes/my-secrets.md",
+        "notes/node_modules/pkg/readme.md",
+    ],
+)
+def test_denylist_catches_secret_files(path: str):
+    assert denied(path)
+
+
+def test_denylist_lets_ordinary_notes_through_and_takes_extra_patterns():
+    assert not denied("notes/plans/q1.md")
+    assert denied("notes/private/diary.md", ["notes/private/*"])
+    assert denied("notes/draft.md", ["draft*"])
+
+
+@pytest.mark.parametrize("path", ["", "/abs/x.md", "a/../b.md", "a//b.md", "a/./b.md", "a\\b.md"])
+def test_vault_paths_must_be_plain_and_relative(path: str):
+    assert not valid_vault_path(path)
+
+
+@pytest.fixture
+async def api(orchestrator: Orchestrator):
+    app.state.orchestrator = orchestrator
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+
+
+async def test_api_refuses_denied_and_odd_paths(api: AsyncClient):
+    sha = "0" * 64
+    for path in ("notes/.env", "notes/key.pem", "../x.md", "notes/photo.png"):
+        response = await api.put(
+            "/api/vault/files", json={"path": path, "sha256": sha, "text": "x"}
+        )
+        assert response.status_code == 422, path
+
+    ok = await api.put("/api/vault/files", json={"path": "notes/a.md", "sha256": sha, "text": "hi"})
+    assert ok.status_code == 204
+    assert [f["path"] for f in (await api.get("/api/vault")).json()["files"]] == ["notes/a.md"]
+
+
+class Bridge(httpx.BaseTransport):
+    """Lets the CLI's own httpx client call the app in-process through TestClient."""
+
+    def __init__(self, client: TestClient) -> None:
+        self.client = client
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = self.client.request(
+            request.method, str(request.url), headers=request.headers, content=request.read()
+        )
+        return httpx.Response(response.status_code, content=response.content)
+
+
+@pytest.fixture
+async def live(orchestrator: Orchestrator, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The CLI talking to the real API (and its SQLite store) with an owner token."""
+    token = new_owner_token()
+    await orchestrator.store.create_owner_token(owner_token_id(), "tests", hash_token(token))
+    app.state.orchestrator = orchestrator
+    monkeypatch.setattr(cli, "transport", Bridge(TestClient(app)))
+    monkeypatch.setenv("ORIN_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ORIN_URL", "http://testserver")
+    monkeypatch.setenv("ORIN_TOKEN", token)
+    return orchestrator
+
+
+def folder(tmp_path: Path) -> Path:
+    notes = tmp_path / "home" / "notes"
+    (notes / "plans").mkdir(parents=True)
+    (notes / "plans" / "q1.md").write_text("Ship the CLI.\n\nThen the vault.")
+    (notes / "groceries.txt").write_text("oat milk")
+    (notes / ".env").write_text("SECRET=synthetic")
+    (notes / "server.key").write_text("synthetic key")
+    (notes / ".git").mkdir()
+    (notes / ".git" / "notes.md").write_text("git internals")
+    (notes / "photo.png").write_bytes(b"\x89PNG")
+    (notes / "ignored.md").write_text("build output")
+    (notes / ".gitignore").write_text("ignored.md\n")
+    (notes / "link.md").symlink_to(tmp_path / "outside.md")
+    (tmp_path / "outside.md").write_text("not in the vault")
+    subprocess.run(["git", "init", "-q", str(notes)], check=True)
+    return notes
+
+
+async def test_sync_sends_only_allowed_text_and_follows_changes(live: Orchestrator, tmp_path: Path):
+    notes = folder(tmp_path)
+    store = live.store
+
+    refused = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+    assert refused.exit_code == 1
+    assert "allowed folder" in refused.stderr
+
+    assert runner.invoke(cli.app, ["vault", "allow", str(notes)]).exit_code == 0
+    first = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+    assert first.exit_code == 0, first.output
+    assert [f.path for f in await store.vault_files()] == [
+        "notes/groceries.txt",
+        "notes/plans/q1.md",
+    ]
+    [hit] = await store.search_memory("vault", 5)
+    assert (hit.kind, hit.body["path"]) == ("vault", "notes/plans/q1.md")
+
+    (notes / "plans" / "q1.md").write_text("Ship the vault first.")
+    (notes / "groceries.txt").unlink()
+    again = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+    assert again.exit_code == 0, again.output
+    assert "1 sent, 1 removed" in again.stderr
+    assert [f.path for f in await store.vault_files()] == ["notes/plans/q1.md"]
+    [hit] = await store.search_memory("first", 5)
+    assert hit.body["text"] == "Ship the vault first."
+
+
+async def test_remove_drops_a_folder_from_the_vault(live: Orchestrator, tmp_path: Path):
+    notes = folder(tmp_path)
+    runner.invoke(cli.app, ["vault", "allow", str(notes)])
+    runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    result = runner.invoke(cli.app, ["vault", "remove", str(notes / "plans")])
+
+    assert result.exit_code == 0, result.output
+    assert [f.path for f in await live.store.vault_files()] == ["notes/groceries.txt"]
+    assert await live.store.search_memory("vault", 5) == []
+    missing = runner.invoke(cli.app, ["vault", "remove", "notes/plans"])
+    assert missing.exit_code == 1
+
+
+async def test_extra_deny_patterns_from_the_config_win(live: Orchestrator, tmp_path: Path):
+    notes = folder(tmp_path)
+    config = tmp_path / "config.toml"
+    config.write_text(f'[vault]\nallow = ["{notes}"]\ndeny = ["plans/*"]\n')
+
+    result = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    assert result.exit_code == 0, result.output
+    assert [f.path for f in await live.store.vault_files()] == ["notes/groceries.txt"]
+
+
+def test_credential_files_are_denied_whatever_their_prefix():
+    assert denied("notes/gcp-credentials.yaml")
+    assert denied("notes/db-credential.txt")
+
+
+async def test_two_allowed_folders_cannot_share_a_name(live: Orchestrator, tmp_path: Path):
+    first = tmp_path / "a" / "notes"
+    second = tmp_path / "b" / "notes"
+    for folder in (first, second):
+        folder.mkdir(parents=True)
+        (folder / "x.md").write_text("synthetic")
+    assert runner.invoke(cli.app, ["vault", "allow", str(first)]).exit_code == 0
+
+    refused = runner.invoke(cli.app, ["vault", "allow", str(second)])
+
+    assert refused.exit_code == 1
+    assert "Rename one folder" in refused.stderr
+    config = tmp_path / "config.toml"
+    config.write_text(f'[vault]\nallow = ["{first}", "{second}"]\n')
+    assert runner.invoke(cli.app, ["vault", "sync", str(second)]).exit_code == 1
+    assert await live.store.vault_files() == []
+
+
+async def test_large_removals_go_in_batches(live: Orchestrator, monkeypatch: pytest.MonkeyPatch):
+    from orin.cli import client as client_module
+
+    monkeypatch.setattr(client_module, "REMOVE_BATCH", 2)
+    for n in range(5):
+        await live.store.put_vault_file(f"notes/{n}.md", "0" * 64, [f"note {n}"])
+
+    result = runner.invoke(cli.app, ["vault", "remove", "notes"])
+
+    assert result.exit_code == 0, result.output
+    assert "Removed 5 files" in result.stderr
+    assert await live.store.vault_files() == []

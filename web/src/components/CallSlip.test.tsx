@@ -47,6 +47,78 @@ it("still shows the image Orin generated", () => {
   expect(screen.getByRole('img')).toHaveAttribute('src', imageUrl)
 })
 
+it('renders a Markdown table in a reply as a real table', () => {
+  const text = [
+    'Here is the comparison:',
+    '',
+    '| Model | Cost | Speed |',
+    '| :---- | ---: | :---: |',
+    '| Muse Spark | Paid | Fast |',
+    '| Spark Open | Free | Slower |',
+  ].join('\n')
+
+  render(<CallSlip turn={turnWith({ text })} names={new Map()} />)
+
+  const table = screen.getByRole('table')
+  expect(table).not.toHaveTextContent('|')
+  // Wide tables scroll inside their own focusable box instead of widening the call log.
+  const scroller = screen.getByRole('group', { name: 'Scrollable table' })
+  expect(scroller).toHaveAttribute('tabindex', '0')
+  expect(scroller).toContainElement(table)
+  expect(screen.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+    'Model',
+    'Cost',
+    'Speed',
+  ])
+  expect(screen.getAllByRole('row')).toHaveLength(3)
+  expect(screen.getByRole('cell', { name: 'Free' })).toHaveStyle({ textAlign: 'right' })
+})
+
+it('renders a table in a handed-off result', () => {
+  const handoff: HandoffView = {
+    id: 'h2',
+    agentId: 'codex',
+    name: 'Codex',
+    status: 'done',
+    result: '| File | Status |\n| --- | --- |\n| api.ts | changed |',
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} />)
+
+  expect(screen.getByRole('cell', { name: 'api.ts' })).toBeInTheDocument()
+})
+
+it('keeps footnote links and labels inside their own reply or handoff result', () => {
+  const reply = turnWith({ text: 'Reply[^1]\n\n[^1]: Reply details' })
+  const handedOff = turnWith({
+    handoff: {
+      id: 'h3',
+      agentId: 'codex',
+      name: 'Codex',
+      status: 'done',
+      result: 'Handoff[^1]\n\n[^1]: Handoff details',
+    },
+  })
+  render(
+    <>
+      <CallSlip turn={reply} names={new Map()} />
+      <CallSlip turn={handedOff} names={new Map()} />
+    </>,
+  )
+
+  const references = screen.getAllByRole('link', { name: '1' })
+  const labels = references.map((link) => link.getAttribute('aria-describedby'))
+  expect(new Set(labels).size).toBe(2)
+
+  for (const [i, reference] of references.entries()) {
+    const note = document.getElementById(reference.getAttribute('href')!.slice(1))
+    const label = document.getElementById(labels[i]!)
+    expect(note).toHaveTextContent(i === 0 ? 'Reply details' : 'Handoff details')
+    expect(label?.closest('section')).toBe(note?.closest('section'))
+    expect(note?.querySelector('a')).toHaveAttribute('href', `#${reference.id}`)
+  }
+})
+
 const HANDOFF: HandoffView = {
   id: 'h1',
   agentId: 'codex',

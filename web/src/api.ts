@@ -107,6 +107,19 @@ export async function editFact(id: string, text: string): Promise<Fact> {
   return response.json()
 }
 
+export async function setFactPrivacy(
+  id: string,
+  category: Fact['category'],
+  shared: boolean,
+): Promise<Fact> {
+  const response = await request(`/memory/facts/${encodeURIComponent(id)}/privacy`, {
+    method: 'PUT',
+    body: JSON.stringify({ category, shared }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
 export async function deleteFact(id: string): Promise<void> {
   await request(`/memory/facts/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }

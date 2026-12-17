@@ -2,6 +2,7 @@
 Postgres (with pgvector) finds the nearest ones. Without both, Orin keeps its word match."""
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -27,17 +28,20 @@ class Embedder:
         model: str,
         api_key: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        redact: Callable[[str], str] = str,
     ) -> None:
         self.url = base_url.rstrip("/") + "/embeddings"
         self.model = model
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.transport = transport
+        # The provider is a third party, so secrets are redacted before anything is sent.
+        self.redact = redact
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         async with httpx.AsyncClient(timeout=TIMEOUT, transport=self.transport) as http:
             for start in range(0, len(texts), BATCH):
-                batch = [text[:INPUT_CHARS] for text in texts[start : start + BATCH]]
+                batch = [self.redact(text)[:INPUT_CHARS] for text in texts[start : start + BATCH]]
                 vectors += await self._embed_batch(http, batch)
         return vectors
 
@@ -65,6 +69,7 @@ def embedder_from_settings(settings: Settings) -> Embedder | None:
         settings.embeddings_base_url,
         settings.embeddings_model,
         key.get_secret_value() if key else None,
+        redact=settings.redactor.text,
     )
 
 

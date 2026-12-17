@@ -32,6 +32,7 @@ from orin.handoffs import (
     utcnow,
 )
 from orin.mcp_server import build_mcp_server, mcp_http_app
+from orin.owner_tokens import bearer, owner_token_for
 from orin.registry import MODELS
 from orin.router import AGENT_PREFIX
 from orin.security import (
@@ -115,10 +116,22 @@ def owner_secret(settings: Settings) -> str | None:
     return secret
 
 
-def require_owner(request: Request, orchestrator: OrchestratorDep) -> None:
+async def require_owner(request: Request, orchestrator: OrchestratorDep) -> None:
     settings = orchestrator.settings
     secret = owner_secret(settings)
     if secret is None:
+        return
+    authorization = request.headers.get("authorization")
+    if authorization is not None:
+        # A client that sends credentials is judged by them alone, so a bad, empty or
+        # non-bearer value never falls back to a cookie that happens to ride along.
+        token = bearer(authorization)
+        if token is None or await owner_token_for(orchestrator.store, token) is None:
+            raise HTTPException(
+                status_code=401,
+                detail="owner token not recognised",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return
     session = request.cookies.get(session_cookie_name(uses_https(request, settings)))
     if session is None or not session_is_valid(session, secret):

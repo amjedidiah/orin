@@ -3,6 +3,8 @@ import { Fragment, useId } from 'react'
 import Markdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import { AGENT_PREFIX, activeStepIndex } from '../board'
+import { exchangeMarkdown, replyMarkdown } from '../copy'
+import { CopyButton } from './CopyButton'
 import type { HandoffView, Target, Turn } from '../types'
 
 // Models often separate lines with single newlines; keep them as line breaks.
@@ -59,11 +61,16 @@ function HandoffNote({
         )}
       </p>
       {handoff.result && (
-        <div className="answer-text">
-          <Markdown remarkPlugins={REMARK_PLUGINS} disallowedElements={BLOCKED_MARKDOWN}>
-            {handoff.result}
-          </Markdown>
-        </div>
+        <>
+          <div className="answer-text">
+            <Markdown remarkPlugins={REMARK_PLUGINS} disallowedElements={BLOCKED_MARKDOWN}>
+              {handoff.result}
+            </Markdown>
+          </div>
+          <div className="copy-row">
+            <CopyButton text={handoff.result} label={`Copy ${name}'s result as Markdown`} short="Copy" />
+          </div>
+        </>
       )}
     </div>
   )
@@ -78,18 +85,22 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
   const multiStep = turn.steps.length > 1
   // After a re-patch the route reason explains the original pick, so name it.
   const repatched = turn.steps.some((step) => step.fallbacks.length > 0)
+  const reply = turn.status === 'done' ? replyMarkdown(turn) : ''
 
   return (
-    <article className="call" aria-labelledby={headingId} aria-busy={turn.status !== 'done'}>
+    <article className="call" aria-labelledby={headingId}>
       <div className="ask-slip">
         <h2 id={headingId} className="call-number">
           {turn.number === null ? 'Call' : `Call ${turn.number}`}
           <span className="visually-hidden">: {turn.prompt}</span>
         </h2>
         <p className="ask-text">{turn.prompt}</p>
+        <div className="copy-row">
+          <CopyButton text={turn.prompt} label="Copy call as Markdown" short="Copy" />
+        </div>
       </div>
 
-      <div className="answer-slip">
+      <div className="answer-slip" aria-busy={turn.status !== 'done'}>
         <div className="patch">
           <span className="patch-plug" ref={registerPlug}>
             <Plug className="patch-icon" aria-hidden="true" size={16} strokeWidth={2} />
@@ -178,6 +189,11 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
                   </Markdown>
                 </div>
               )}
+              {last && turn.status === 'done' && step.text.trim() && (
+                <div className="copy-row">
+                  <CopyButton text={step.text} label="Copy reply as Markdown" short="Copy" />
+                </div>
+              )}
               {step.handoff && (
                 <HandoffNote
                   handoff={step.handoff}
@@ -203,6 +219,15 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff }: Props) 
         })}
         {turn.status === 'answering' && !turn.steps.some((s) => s.text || s.imageUrl || s.handoff) && (
           <p className="ringing">Ringing…</p>
+        )}
+        {reply && (
+          <div className="copy-row copy-row-both">
+            <CopyButton
+              text={exchangeMarkdown(turn.prompt, reply)}
+              label="Copy both: call and reply as Markdown"
+              short="Copy both"
+            />
+          </div>
         )}
       </div>
     </article>

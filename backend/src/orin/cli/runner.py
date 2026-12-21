@@ -153,7 +153,10 @@ def prompt_for(handoff: dict[str, Any], plan_only: bool) -> str:
 
 def claude_command(path: str, role: Role, plan_only: bool, budget: float | None) -> list[str]:
     settings = claude_settings(role)
-    if not limited(role):
+    if plan_only:
+        # Nothing may run or change before the owner approves: only Orin's tools are allowed.
+        settings["permissions"]["allow"] = ["mcp__orin"]
+    elif not limited(role):
         # No limit on the role: allow the shell and edits outright, since nobody is there
         # to answer a prompt.
         settings["permissions"]["allow"] += ["Bash", "Edit"]
@@ -265,6 +268,27 @@ def parse_codex(lines: list[str], workdir: Path) -> Outcome:
     return outcome
 
 
+CODEX_NEEDS_GIT = (
+    "Codex runs only in a Git repository, and the work folder {workdir} isn't one. "
+    "Run `git init` there, or run the agents with a --workdir inside a repository."
+)
+
+
+def in_git_repo(workdir: Path) -> bool:
+    """Whether `workdir` is inside a Git working tree, as `codex exec` requires."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=workdir,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == b"true"
+
+
 def git_dirty(workdir: Path) -> set[str] | None:
     """Changed and new files, from git; None outside a repository."""
     try:
@@ -340,8 +364,8 @@ class Runner:
         self.clock = clock
         # Tasks this session gave up on (the agent failed); Orin moves them on at the deadline.
         self.skipped: set[tuple[str, int]] = set()
-        # Planning runs already sent, so a pending plan isn't made twice.
-        self.planned: set[tuple[str, int, str | None]] = set()
+        # Planning runs already sent, so a plan isn't made twice before Orin answers it.
+        self.planned: set[tuple[str, int]] = set()
 
     def tick(self, agent: Agent) -> int:
         """Check Orin once for this agent and run what it can. Returns the tasks it worked on."""
@@ -350,17 +374,23 @@ class Runner:
             key = (handoff["id"], int(handoff["assignment"]))
             if key in self.skipped or handoff["status"] != "picked_up":
                 continue  # waiting on the owner, or given up on
+            if agent.kind == "codex" and not in_git_repo(agent.workdir):
+                self._give_up(agent, handoff, CODEX_NEEDS_GIT.format(workdir=agent.workdir))
+                worked += 1
+                continue
             approval = handoff.get("approval") or {}
             state = approval.get("state")
             if handoff.get("needs_approval") and state != "approved":
                 if state == "pending":
                     continue
-                planned = (*key, approval.get("note"))
-                if planned in self.planned:
+                if state == "rejected":
+                    # Every rejection asks for a new plan, with or without a note.
+                    self.planned.discard(key)
+                if key in self.planned:
                     continue
                 if self._plan(agent, handoff):
                     # Only once Orin has the plan: a failed send is tried again next tick.
-                    self.planned.add(planned)
+                    self.planned.add(key)
             else:
                 self._work(agent, handoff)
             worked += 1
@@ -531,6 +561,15 @@ class Runner:
 
     @staticmethod
     def _stop(process: subprocess.Popen[str]) -> None:
+        if os.name == "nt":
+            # Windows has no process groups to signal: stop the agent itself.
+            process.terminate()
+            try:
+                process.wait(STOP_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            return
         try:
             os.killpg(process.pid, signal.SIGTERM)
             process.wait(STOP_GRACE_SECONDS)

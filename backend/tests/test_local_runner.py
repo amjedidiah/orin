@@ -26,6 +26,7 @@ from orin.cli import agents as agents_cli
 from orin.cli import commands as cli
 from orin.cli import config as config_file
 from orin.cli import connections, discovery, service
+from orin.cli import runner as runner_module
 from orin.cli.runner import (
     Agent,
     Runner,
@@ -354,6 +355,18 @@ def test_claude_runs_with_the_roles_allowlist_and_budget():
     assert command[-2:] == ["--max-budget-usd", "1.50"]
 
 
+def test_claude_plans_with_only_orins_tools_allowed():
+    role = Role("coding", allowed_commands=["npm test"], allowed_paths=["src/**"])
+
+    for plan in (
+        claude_command("/bin/claude", role, plan_only=True, budget=None),
+        claude_command("/bin/claude", Role("open"), plan_only=True, budget=None),
+    ):
+        settings = json.loads(plan[plan.index("--settings") + 1])
+        assert settings["permissions"]["allow"] == ["mcp__orin"]
+        assert plan[plan.index("--permission-mode") + 1] == "plan"
+
+
 def test_claude_with_no_limits_may_use_the_shell_and_plans_read_only():
     work = claude_command("/bin/claude", Role("open"), plan_only=False, budget=None)
     plan = claude_command("/bin/claude", Role("open"), plan_only=True, budget=None)
@@ -604,6 +617,7 @@ def test_a_role_that_needs_approval_plans_first_then_waits(bin_dir: Path, tmp_pa
         "'text': message}}))",
     )
     hub = FakeHub([handoff(needs_approval=True)])
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     agent = Agent("codex", "Codex", str(codex), hub, tmp_path)  # pyright: ignore[reportArgumentType]
     run = Runner(log=lambda _: None)
 
@@ -690,3 +704,74 @@ def test_interrupting_the_runner_stops_the_agent(bin_dir: Path, tmp_path: Path):
 
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+def test_a_rejected_plan_is_made_again_even_with_no_note(bin_dir: Path, tmp_path: Path):
+    claude = fake_command(bin_dir, "claude", CLAUDE_PLANS)
+    hub = FakeHub([handoff(needs_approval=True)])
+    agent = Agent("claude", "Claude Code", str(claude), hub, tmp_path)  # pyright: ignore[reportArgumentType]
+    run = Runner(log=lambda _: None)
+
+    run.tick(agent)
+    for _ in range(2):  # rejected twice, the same way: each one gets a new plan
+        hub.handoffs = [handoff(needs_approval=True, approval={"state": "rejected", "note": None})]
+        run.tick(agent)
+        hub.handoffs = [handoff(needs_approval=True, approval={"state": "pending"})]
+        run.tick(agent)
+
+    assert len(hub.named("request_approval")) == 3
+
+
+def test_codex_outside_a_git_repository_fails_the_handoff_with_the_reason(
+    bin_dir: Path, tmp_path: Path
+):
+    codex = fake_command(bin_dir, "codex", "raise SystemExit('should not run')")
+    work = tmp_path / "plain"
+    work.mkdir()
+    hub = FakeHub([handoff()])
+    agent = Agent("codex", "Codex", str(codex), hub, work)  # pyright: ignore[reportArgumentType]
+    run = Runner(log=lambda _: None)
+
+    assert run.tick(agent) == 1
+    run.tick(agent)  # given up on: not tried again
+
+    notes = [call["note"] for call in hub.named("report_progress")]
+    assert len(notes) == 1 and "isn't one" in notes[0] and "Git repository" in notes[0]
+    assert hub.named("complete_handoff") == []
+
+
+class FakeProcess:
+    def __init__(self, exits: bool) -> None:
+        self.exits = exits
+        self.calls: list[str] = []
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.calls.append("wait")
+        if timeout is not None and not self.exits:
+            raise subprocess.TimeoutExpired("agent", timeout)
+        return 0
+
+
+@pytest.mark.parametrize(
+    ("exits", "calls"),
+    [(True, ["terminate", "wait"]), (False, ["terminate", "wait", "kill", "wait"])],
+)
+def test_stopping_on_windows_ends_the_process_itself(
+    monkeypatch: pytest.MonkeyPatch, exits: bool, calls: list[str]
+):
+    def no_groups(*_: Any) -> None:
+        raise AssertionError("Windows has no process groups")
+
+    process = FakeProcess(exits)
+    monkeypatch.setattr(runner_module.os, "name", "nt")
+    monkeypatch.setattr(runner_module.os, "killpg", no_groups, raising=False)
+
+    Runner._stop(process)  # pyright: ignore[reportArgumentType]
+
+    assert process.calls == calls

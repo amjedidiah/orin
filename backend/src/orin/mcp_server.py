@@ -108,7 +108,10 @@ class AgentTokens:
 
 
 def _item(item: FeedItem) -> dict[str, Any]:
-    body = {key: clip(value, ITEM_CHARS) for key, value in item.body.items()}
+    body = {
+        key: clip(value, ITEM_CHARS) if isinstance(value, str) else value
+        for key, value in item.body.items()
+    }
     return {
         "cursor": item.cursor,
         "kind": item.kind,
@@ -262,8 +265,10 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         ] = None,
     ) -> dict[str, Any]:
         """Everything since you last looked, oldest first, plus tasks Orin handed to you.
-        Pass `ack` with the last `cursor` you got to move on to the next page. A note with
-        `replaces` is a correction: drop the notes at those cursors and use this one."""
+        Pass `ack` with the last `cursor` you got to move on to the next page. A note's
+        `fact` names what it says: a later note with the same `fact` replaces every earlier
+        one (`replaces` lists their cursors). An item with `forgets` means that fact was
+        deleted: drop every note that named it."""
         db, agent_id = await caller()
         agent = await db.agent(agent_id)
         assert agent is not None
@@ -309,7 +314,7 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
     ) -> dict[str, Any]:
         """Save something durable the user shared, so every agent and Orin can use it."""
         db, agent_id = await caller(WRITE_SCOPE)
-        cursor = await db.add_note(agent_id, note.strip())
+        cursor, _ = await db.add_note(agent_id, note.strip())
         await record(db, agent_id, "remember", wrote=True, note_chars=len(note))
         return {"saved": True, "cursor": cursor}
 

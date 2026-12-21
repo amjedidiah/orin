@@ -636,7 +636,7 @@ async def test_forgotten_facts_never_reach_agents(hub: Hub, store: Store):
     await store.add_note("owner", "the spare key is under the blue pot")
     fact = (await store.live_facts(10))[0]
 
-    assert await store.delete_fact(fact.id) is True
+    assert await store.delete_fact(fact.id, "owner") is True
 
     new = await hub.call(cursor_agent, "whats_new")
     found = await hub.call(cursor_agent, "search_memory", query="blue pot")
@@ -658,16 +658,34 @@ async def test_edited_facts_read_back_with_the_new_text(hub: Hub, store: Store):
 
 async def test_an_agent_that_read_a_fact_gets_its_correction(hub: Hub, store: Store):
     cursor_agent = await hub.agent("cursor")
-    old = await store.add_note("owner", "standup is at 9")
+    old, fact = await store.add_note("owner", "standup is at 9")
     first = await hub.call(cursor_agent, "whats_new")
-    assert [i["note"] for i in first["items"]] == ["standup is at 9"]
-    fact = (await store.live_facts(10))[0]
+    assert [(i["note"], i["fact"]) for i in first["items"]] == [("standup is at 9", fact.id)]
 
     await store.update_fact(fact.id, "standup is at 10", "owner")
 
     new = await hub.call(cursor_agent, "whats_new", ack=first["cursor"])
     [item] = new["items"]
-    assert item["note"] == "standup is at 10"
-    assert item["replaces"] == [old]
+    assert (item["note"], item["fact"], item["replaces"]) == ("standup is at 10", fact.id, [old])
     reread = await hub.call(cursor_agent, "whats_new", since=0)
     assert [i["note"] for i in reread["items"]] == ["standup is at 10"]
+
+
+async def test_every_edit_and_the_deletion_name_the_same_fact(hub: Hub, store: Store):
+    cursor_agent = await hub.agent("cursor")
+    _, fact = await store.add_note("owner", "standup is at 9")
+    first = await hub.call(cursor_agent, "whats_new")
+    await store.update_fact(fact.id, "standup is at 10", "owner")
+    await store.update_fact(fact.id, "standup is at 11", "owner")
+
+    edits = await hub.call(cursor_agent, "whats_new", ack=first["cursor"])
+    [latest] = edits["items"]
+    assert (latest["note"], latest["fact"]) == ("standup is at 11", first["items"][0]["fact"])
+
+    assert await store.delete_fact(fact.id, "owner") is True
+
+    gone = await hub.call(cursor_agent, "whats_new", ack=edits["cursor"])
+    [forget] = gone["items"]
+    assert forget["forgets"] == fact.id and forget["source"] == "owner"
+    assert "note" not in forget and "standup" not in json.dumps(gone)
+    assert (await hub.call(cursor_agent, "search_memory", query="standup"))["results"] == []

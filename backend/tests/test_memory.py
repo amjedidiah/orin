@@ -197,6 +197,31 @@ async def test_an_oversized_profile_is_cut_but_stays_json(orchestrator: Orchestr
     assert "profile_truncated" in json.loads(text)
 
 
+async def test_escape_heavy_profiles_keep_the_limit_and_leave_room_for_facts(
+    orchestrator: Orchestrator,
+):
+    # Quotes, backslashes and control characters grow when JSON escapes them.
+    await orchestrator.store.replace_profile({f"k{i}": '"\\\t' * 250 for i in range(5)})
+    await orchestrator.store.add_note("owner", "prefers pytest over unittest")
+
+    text = await memory_context(orchestrator.store, "pytest")
+
+    data = json.loads(text)
+    assert len(text) <= MEMORY_CHARS
+    assert data["profile_truncated"] is True and data["profile"]
+    assert [f["text"] for f in data["facts"]] == ["prefers pytest over unittest"]
+
+
+async def test_an_edit_makes_the_editor_the_facts_source(orchestrator: Orchestrator):
+    store = orchestrator.store
+    _, fact = await store.add_note("cursor-1a2b", "standup is at 9")
+
+    changed = await store.update_fact(fact.id, "standup is at 10", "owner")
+
+    assert changed is not None and (changed.text, changed.source) == ("standup is at 10", "owner")
+    assert await store.fact(fact.id) == changed
+
+
 async def test_no_memory_means_no_block(orchestrator: Orchestrator):
     assert await memory_context(orchestrator.store, "hi") == ""
     assert memory_block("") == ""

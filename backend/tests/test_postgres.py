@@ -5,6 +5,7 @@ tables a deployment uses.
 """
 
 import asyncio
+import json
 import os
 import uuid
 
@@ -81,7 +82,7 @@ async def test_agents_round_trip_and_revoke(store: PostgresStore):
 async def test_notes_feed_and_search(store: PostgresStore):
     route = {"target": "muse-spark", "reason": "fits", "alternatives": [], "steps": []}
     await store.save_conversation("c1", "Plan the launch", "Friday", route, [])
-    note = await store.add_note("muse-code", "Landing page is 100% done")
+    note, fact = await store.add_note("muse-code", "Landing page is 100% done")
     await store.append_event("mcp_call", "muse-code", {"tool": "remember"})
 
     feed = await store.feed_after(0, exclude_source="cursor", limit=10)
@@ -90,7 +91,8 @@ async def test_notes_feed_and_search(store: PostgresStore):
 
     assert [(i.kind, i.source) for i in feed] == [("conversation", "orin"), ("note", "muse-code")]
     assert [i.kind for i in own_excluded] == ["conversation"]
-    assert [(i.cursor, i.body) for i in found] == [(note, {"note": "Landing page is 100% done"})]
+    body = {"note": "Landing page is 100% done", "fact": fact.id}
+    assert [(i.cursor, i.body) for i in found] == [(note, body)]
     assert [i.kind for i in await store.search_memory("PLAN", 10)] == ["conversation"]
     assert await store.recent_conversations(10, source="muse-code") == []
     assert await store.recent_conversations(10, source="") == []
@@ -186,7 +188,7 @@ async def test_guarded_moves_and_pickup_snapshot(store: PostgresStore):
 
 
 async def test_search_ignores_case_beyond_ascii(store: PostgresStore):
-    note = await store.add_note("muse-code", "Æther launches on Friday")
+    note, _ = await store.add_note("muse-code", "Æther launches on Friday")
 
     assert [i.cursor for i in await store.search_memory("æTHER", 10)] == [note]
 
@@ -205,7 +207,7 @@ async def test_feed_writers_commit_in_cursor_order(store: PostgresStore):
         assert await store.feed_after(0, exclude_source="", limit=10) == []
         await first.commit()
 
-    later = await second
+    later, _ = await second
     assert later > held
     assert [i.cursor for i in await store.feed_after(0, exclude_source="", limit=10)] == [
         held,
@@ -293,21 +295,24 @@ async def test_owner_tokens_round_trip_and_revoke(store: PostgresStore):
 
 
 async def test_facts_and_profile_can_be_edited_and_forgotten(store: PostgresStore):
-    cursor = await store.add_note("owner", "standup is at 9")
+    cursor, added = await store.add_note("muse-code", "standup is at 9")
     await store.add_note("owner", "ship the CLI", kind="task")
     fact = await store.fact_by_cursor(cursor)
-    assert fact is not None and fact.kind == "note"
+    assert fact is not None and fact == added and fact.kind == "note"
 
     changed = await store.update_fact(fact.id, "standup is at 10", "owner")
-    assert changed is not None and changed.text == "standup is at 10"
+    assert changed is not None and (changed.text, changed.source) == ("standup is at 10", "owner")
     [found] = await store.search_memory("standup", 10)
-    assert found.body == {"note": "standup is at 10", "replaces": [cursor]}
+    assert found.body == {"note": "standup is at 10", "fact": fact.id, "replaces": [cursor]}
     assert [f.text for f in await store.facts("task", 10)] == ["ship the CLI"]
 
-    assert await store.delete_fact(fact.id) is True
-    assert await store.delete_fact(fact.id) is False
+    assert await store.delete_fact(fact.id, "owner") is True
+    assert await store.delete_fact(fact.id, "owner") is False
     assert await store.update_fact(fact.id, "again", "owner") is None
     assert await store.search_memory("standup", 10) == []
+    feed = await store.feed_after(0, exclude_source="cursor", limit=10)
+    assert [i.body for i in feed if "forgets" in i.body] == [{"forgets": fact.id}]
+    assert "standup" not in json.dumps([i.body for i in feed])
     assert [f.text for f in await store.live_facts(10)] == ["ship the CLI"]
 
     await store.replace_profile({"name": "Sam", "city": "Lagos"})

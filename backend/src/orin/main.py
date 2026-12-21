@@ -594,10 +594,7 @@ async def memory(
 @owner_only.post("/memory/facts", status_code=201)
 async def add_fact(body: FactRequest, orchestrator: OrchestratorDep) -> FactOut:
     """Remembered as the owner's note, so agents see it in `whats_new` and search."""
-    store = orchestrator.store
-    cursor = await store.add_note(OWNER_SOURCE, body.text, kind=body.kind)
-    added = await store.fact_by_cursor(cursor)
-    assert added is not None
+    _, added = await orchestrator.store.add_note(OWNER_SOURCE, body.text, kind=body.kind)
     return fact_out(added)
 
 
@@ -611,7 +608,7 @@ async def change_fact(fact_id: str, body: FactChange, orchestrator: Orchestrator
 
 @owner_only.delete("/memory/facts/{fact_id}", status_code=204)
 async def forget_fact(fact_id: str, orchestrator: OrchestratorDep) -> Response:
-    if not await orchestrator.store.delete_fact(fact_id):
+    if not await orchestrator.store.delete_fact(fact_id, OWNER_SOURCE):
         raise HTTPException(status_code=404, detail="no such fact")
     return Response(status_code=204)
 

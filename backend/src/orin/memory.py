@@ -7,6 +7,8 @@ import re
 from orin.db import Fact, Store
 
 MEMORY_CHARS = 3000
+# The most of MEMORY_CHARS the profile may fill, leaving the rest for facts.
+PROFILE_SHARE = 2 / 3
 FACT_POOL = 200
 FACT_LIMIT = 12
 FACT_CHARS = 400
@@ -32,26 +34,32 @@ def relevant_facts(facts: list[Fact], query: str, limit: int = FACT_LIMIT) -> li
 
 
 async def memory_context(store: Store, query: str) -> str:
-    """The profile and the facts most relevant to `query`, as JSON within MEMORY_CHARS."""
+    """The profile and the facts most relevant to `query`, as JSON within MEMORY_CHARS. The
+    profile may take up to PROFILE_SHARE of it, so a long profile still leaves room for facts;
+    `profile_truncated` says entries were left out."""
     profile = await store.profile()
     facts = relevant_facts(await store.live_facts(FACT_POOL), query)
     if not profile and not facts:
         return ""
-    data: dict[str, object] = {"profile": profile, "facts": []}
+    kept: dict[str, str] = {}
+    data: dict[str, object] = {"profile": kept, "facts": []}
+
+    def size() -> int:
+        return len(json.dumps(data, ensure_ascii=False))
+
+    for key, value in profile.items():
+        kept[key] = value
+        if size() > MEMORY_CHARS * PROFILE_SHARE:
+            del kept[key]
+            data["profile_truncated"] = True
     chosen: list[dict[str, str]] = []
-    for fact in facts:
-        item = {"kind": fact.kind, "text": fact.text[:FACT_CHARS]}
-        data["facts"] = [*chosen, item]
-        if len(json.dumps(data, ensure_ascii=False)) > MEMORY_CHARS:
-            break
-        chosen.append(item)
     data["facts"] = chosen
-    text = json.dumps(data, ensure_ascii=False)
-    if len(text) > MEMORY_CHARS:
-        # An oversized profile alone: keep it valid JSON and say it was cut.
-        data = {"profile_truncated": text[: MEMORY_CHARS - 100], "facts": []}
-        text = json.dumps(data, ensure_ascii=False)
-    return text
+    for fact in facts:
+        chosen.append({"kind": fact.kind, "text": fact.text[:FACT_CHARS]})
+        if size() > MEMORY_CHARS:
+            chosen.pop()
+            break
+    return json.dumps(data, ensure_ascii=False)
 
 
 def memory_block(memory: str) -> str:

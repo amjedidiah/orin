@@ -408,10 +408,18 @@ def _feed_item(row: Any) -> FeedItem:
     """A row of `events` left-joined to `conversations` (prompt, response may be NULL)."""
     if row["type"] == "note":
         payload = json.loads(row["payload"])
-        body: dict[str, Any] = {"note": payload["text"]}
-        if payload.get("replaces"):
-            # A correction: the notes at these cursors are gone and this text replaces them.
-            body["replaces"] = payload["replaces"]
+        body: dict[str, Any]
+        if "forgets" in payload:
+            # The owner deleted this fact: drop every note that named it.
+            body = {"forgets": payload["forgets"]}
+        else:
+            body = {"note": payload["text"]}
+            if payload.get("fact"):
+                # A later note with the same fact replaces this one.
+                body["fact"] = payload["fact"]
+            if payload.get("replaces"):
+                # A correction: the notes at these cursors are gone and this text replaces them.
+                body["replaces"] = payload["replaces"]
     else:
         body = {"prompt": row["prompt"] or "", "response": row["response"] or ""}
     return FeedItem(row["cursor"], row["type"], row["source"], row["created_at"], body)
@@ -549,8 +557,9 @@ class Store(Protocol):
 
     async def append_event(self, type: str, source: str, payload: dict[str, Any]) -> int: ...
 
-    async def add_note(self, source: str, text: str, kind: str = "note") -> int:
-        """A `note` event plus the `facts` row derived from it; returns the event cursor."""
+    async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
+        """A `note` event plus the `facts` row derived from it; returns the event cursor and
+        the fact. The note names its fact, so agents can tell later notes about it apart."""
         ...
 
     async def profile(self) -> dict[str, str]: ...
@@ -573,13 +582,14 @@ class Store(Protocol):
         ...
 
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
-        """New text for a live fact. Its old notes give way to one new note at a new cursor
-        (saying which cursors it replaces), so agents that already read the old text see the
-        correction in their feed."""
+        """New text for a live fact, now from `source`. Its old notes give way to one new note
+        at a new cursor (naming the fact and the cursors it replaces), so agents that already
+        read the old text see the correction in their feed."""
         ...
 
-    async def delete_fact(self, fact_id: str) -> bool:
-        """Clear a fact and remove the notes it came from, so no agent can read it back."""
+    async def delete_fact(self, fact_id: str, source: str) -> bool:
+        """Clear a fact and remove the notes it came from, so no agent can read it back. A
+        text-free note at a new cursor says the fact is forgotten."""
         ...
 
     async def facts(self, kind: str, limit: int) -> list[Fact]:
@@ -930,16 +940,17 @@ class SQLiteStore:
             await db.commit()
         return cursor
 
-    async def add_note(self, source: str, text: str, kind: str = "note") -> int:
+    async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
+        fact = Fact(uuid.uuid4().hex, kind, text, source, now())
         async with self._connect() as db:
-            cursor = await self._insert_event(db, "note", source, {"text": text})
+            cursor = await self._insert_event(db, "note", source, {"text": text, "fact": fact.id})
             await db.execute(
                 "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex, kind, text, source, json.dumps([cursor]), now()),
+                (fact.id, kind, text, source, json.dumps([cursor]), fact.updated_at),
             )
             await db.commit()
-        return cursor
+        return cursor, fact
 
     async def profile(self) -> dict[str, str]:
         rows = await self._fetch("SELECT key, value FROM profile ORDER BY key")
@@ -996,15 +1007,21 @@ class SQLiteStore:
             await db.executemany(
                 "DELETE FROM events WHERE cursor = ? AND type = 'note'", [(c,) for c in cursors]
             )
-            note = await self._insert_event(db, "note", source, {"text": text, "replaces": cursors})
-            await db.execute(
-                "UPDATE facts SET text = ?, source_event_cursors = ?, updated_at = ? WHERE id = ?",
-                (text, json.dumps([note]), now(), fact_id),
+            note = await self._insert_event(
+                db, "note", source, {"text": text, "fact": fact_id, "replaces": cursors}
+            )
+            db.row_factory = aiosqlite.Row
+            rows = list(
+                await db.execute_fetchall(
+                    "UPDATE facts SET text = ?, source = ?, source_event_cursors = ?,"
+                    " updated_at = ? WHERE id = ? RETURNING *",
+                    (text, source, json.dumps([note]), now(), fact_id),
+                )
             )
             await db.commit()
-        return await self.fact(fact_id)
+        return _fact(rows[0])
 
-    async def delete_fact(self, fact_id: str) -> bool:
+    async def delete_fact(self, fact_id: str, source: str) -> bool:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             cursors = await self._fact_cursors(db, fact_id)
@@ -1018,6 +1035,7 @@ class SQLiteStore:
             await db.executemany(
                 "DELETE FROM events WHERE cursor = ? AND type = 'note'", [(c,) for c in cursors]
             )
+            await self._insert_event(db, "note", source, {"forgets": fact_id})
             await db.commit()
         return True
 
@@ -1565,21 +1583,24 @@ class PostgresStore:
         async with pool.acquire() as connection, connection.transaction():
             return await self._insert_event(connection, type, source, payload)
 
-    async def add_note(self, source: str, text: str, kind: str = "note") -> int:
+    async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
+        fact = Fact(uuid.uuid4().hex, kind, text, source, now())
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
-            cursor = await self._insert_event(connection, "note", source, {"text": text})
+            cursor = await self._insert_event(
+                connection, "note", source, {"text": text, "fact": fact.id}
+            )
             await connection.execute(
                 "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at)"
                 " VALUES ($1, $6, $2, $3, $4, $5)",
-                uuid.uuid4().hex,
+                fact.id,
                 text,
                 source,
                 json.dumps([cursor]),
-                now(),
+                fact.updated_at,
                 kind,
             )
-        return cursor
+        return cursor, fact
 
     async def profile(self) -> dict[str, str]:
         pool = await self._get_pool()
@@ -1642,19 +1663,20 @@ class PostgresStore:
                 "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = 'note'", cursors
             )
             note = await self._insert_event(
-                connection, "note", source, {"text": text, "replaces": cursors}
+                connection, "note", source, {"text": text, "fact": fact_id, "replaces": cursors}
             )
             row = await connection.fetchrow(
-                "UPDATE facts SET text = $1, source_event_cursors = $2, updated_at = $3"
-                " WHERE id = $4 RETURNING *",
+                "UPDATE facts SET text = $1, source = $5, source_event_cursors = $2,"
+                " updated_at = $3 WHERE id = $4 RETURNING *",
                 text,
                 json.dumps([note]),
                 now(),
                 fact_id,
+                source,
             )
         return _fact(row)
 
-    async def delete_fact(self, fact_id: str) -> bool:
+    async def delete_fact(self, fact_id: str, source: str) -> bool:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             cursors = await self._fact_cursors(connection, fact_id)
@@ -1668,6 +1690,7 @@ class PostgresStore:
             await connection.execute(
                 "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = 'note'", cursors
             )
+            await self._insert_event(connection, "note", source, {"forgets": fact_id})
         return True
 
     async def facts(self, kind: str, limit: int) -> list[Fact]:

@@ -563,8 +563,11 @@ def test_remember_a_task(stub: Stub):
 
 
 def test_forget_deletes_and_reports_unknown_ids(stub: Stub):
-    assert runner.invoke(cli.app, ["forget", "f0"]).exit_code == 0
+    result = runner.invoke(cli.app, ["forget", "f0"])
+    assert result.exit_code == 0
     assert stub.facts == []
+    assert "Removed f0 from shared memory" in result.stderr
+    assert "Past conversations may still mention it" in result.stderr
 
     missing = runner.invoke(cli.app, ["forget", "f0"])
     assert missing.exit_code == 1
@@ -577,6 +580,17 @@ def test_memory_list_shows_profile_and_facts(stub: Stub):
     assert result.exit_code == 0, result.output
     assert "Sam Rivera" in result.stdout
     assert "ship the CLI" in result.stdout
+
+
+def test_memory_list_prints_stored_text_literally(stub: Stub):
+    stub.profile = {"note": "[bold]x[/bold]"}
+    stub.facts[0]["text"] = "Example [/]"
+
+    result = runner.invoke(cli.app, ["memory", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "Example [/]" in result.stdout
+    assert "[bold]x[/bold]" in result.stdout
 
 
 def test_memory_export_writes_markdown(stub: Stub, tmp_path: Path):
@@ -637,3 +651,15 @@ def test_profile_edit_rejects_a_malformed_line(stub: Stub, monkeypatch: pytest.M
 
     assert result.exit_code == 1
     assert "Line 1" in result.stderr
+
+
+def test_profile_edit_keeps_a_value_with_a_line_separator(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
+):
+    stub.profile = {"motto": "one\u2028two"}
+    monkeypatch.setattr(cli.click, "edit", lambda text, **_: text + "city: Lagos\n")
+
+    result = runner.invoke(cli.app, ["profile", "edit"])
+
+    assert result.exit_code == 0, result.output
+    assert stub.profile == {"motto": "one\u2028two", "city": "Lagos"}

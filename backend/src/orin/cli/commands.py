@@ -273,13 +273,16 @@ def remember(
 
 @app.command()
 def forget(fact_id: Annotated[str, typer.Argument(help="id from `orin memory list`")]) -> None:
-    """Delete a fact everywhere, so no agent can read it back."""
+    """Remove a fact from shared memory. Past conversations may still mention it."""
     with client_for(config_file.load()) as client:
         try:
             client.forget(fact_id)
         except OrinError as error:
             raise fail(str(error)) from error
-    err.print(f"Forgot {fact_id}.")
+    err.print(
+        f"Removed {fact_id} from shared memory. Past conversations may still mention it.",
+        markup=False,
+    )
 
 
 @memory_app.command("list")
@@ -294,12 +297,13 @@ def memory_list() -> None:
     profile.add_column("key")
     profile.add_column("value")
     for key, value in memory["profile"].items():
-        profile.add_row(key, value)
+        profile.add_row(Text(key), Text(value))
     facts = Table(title="Facts", title_justify="left")
     for column in ("id", "kind", "text", "from", "updated"):
         facts.add_column(column)
     for item in memory["facts"]:
-        facts.add_row(item["id"], item["kind"], item["text"], item["source"], item["updated_at"])
+        # Text cells print stored text literally, never as Rich markup.
+        facts.add_row(*(Text(item[k]) for k in ("id", "kind", "text", "source", "updated_at")))
     out.print(profile if memory["profile"] else "No profile yet. Try `orin profile edit`.")
     out.print(facts if memory["facts"] else "No facts yet. Try `orin remember`.")
 
@@ -342,7 +346,8 @@ def memory_export(
 def parse_profile(text: str) -> dict[str, str]:
     """`key: value` lines; blank lines and lines starting with # are skipped."""
     profile: dict[str, str] = {}
-    for number, line in enumerate(text.splitlines(), start=1):
+    # Only LF ends a line, as in the editor text: values may hold other line separators.
+    for number, line in enumerate(text.split("\n"), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -383,4 +388,4 @@ def profile_edit() -> None:
     changed = sorted(k for k in saved.keys() & current.keys() if saved[k] != current[k])
     for label, keys in (("added", added), ("changed", changed), ("removed", removed)):
         if keys:
-            err.print(f"{label}: {', '.join(keys)}")
+            err.print(f"{label}: {', '.join(keys)}", markup=False)

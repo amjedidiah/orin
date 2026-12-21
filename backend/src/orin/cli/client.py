@@ -159,6 +159,18 @@ class OrinClient:
             raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
         self._check(response)
 
+    def claim_vault_root(self, name: str, owner: str, take_over: bool = False) -> bool:
+        """Keep the vault folder `name` for this install. False when another install has it."""
+        body = {"name": name, "owner": owner, "take_over": take_over}
+        try:
+            response = self.http.post("/api/vault/roots", json=body)
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        if response.status_code == 409:
+            return False
+        self._check(response)
+        return True
+
     def remove_vault_files(self, paths: list[str]) -> int:
         removed = 0
         for start in range(0, len(paths), REMOVE_BATCH):  # the API takes 1,000 at a time

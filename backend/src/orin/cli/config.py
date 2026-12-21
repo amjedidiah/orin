@@ -29,6 +29,9 @@ class Config:
     # Folders `orin vault sync` may read, and the owner's own patterns it must skip.
     vault_allow: tuple[str, ...] = field(default=())
     vault_deny: tuple[str, ...] = field(default=())
+    # This install's vault id, made on its first sync. Orin keeps each synced folder name for
+    # the install that first synced it, so two installs with a `notes` folder stay apart.
+    vault_id: str | None = None
 
     @property
     def has_local_model(self) -> bool:
@@ -68,6 +71,7 @@ def read_file(path: Path) -> Config:
         **{key: str(data[key]) for key in KEYS if data.get(key)},
         vault_allow=_strings(path, vault, "allow"),
         vault_deny=_strings(path, vault, "deny"),
+        vault_id=str(vault["id"]) if vault.get("id") else None,
     )
 
 
@@ -90,13 +94,15 @@ def save(config: Config, path: Path | None = None) -> Path:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{key} = {_quoted(value)}" for key in KEYS if (value := getattr(config, key))]
-    if config.vault_allow or config.vault_deny:
+    if config.vault_allow or config.vault_deny or config.vault_id:
         lines += [
             "",
             "[vault]",
             f"allow = [{', '.join(_quoted(p) for p in config.vault_allow)}]",
             f"deny = [{', '.join(_quoted(p) for p in config.vault_deny)}]",
         ]
+        if config.vault_id:
+            lines.append(f"id = {_quoted(config.vault_id)}")
     # A private temporary file swapped in whole, so the token never passes through an old,
     # possibly readable inode and a failed write leaves the previous config intact.
     file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)

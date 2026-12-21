@@ -3,6 +3,7 @@ them. Only folders listed under [vault] allow are read; the denylist always wins
 
 import hashlib
 import subprocess
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
@@ -105,6 +106,18 @@ def collect(target: Path, root: Path, extra_deny: tuple[str, ...]) -> dict[str, 
     return {vault_path(root, f): f for f in candidates if f not in ignored}
 
 
+def install_id(config: Config) -> str:
+    """This install's vault id, made and saved on first use."""
+    if config.vault_id:
+        return config.vault_id
+    saved = config_file.read_file(config_file.config_path())
+    if saved.vault_id:
+        return saved.vault_id
+    vault_id = uuid.uuid4().hex
+    config_file.save(replace(saved, vault_id=vault_id))
+    return vault_id
+
+
 def under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix.rstrip("/") + "/")
 
@@ -133,6 +146,13 @@ def allow(
 @vault_app.command("sync")
 def sync(
     target: Annotated[Path, typer.Argument(exists=True, resolve_path=True)],
+    take_over: Annotated[
+        bool,
+        typer.Option(
+            "--take-over",
+            help="sync this folder's name even though another install synced one with it",
+        ),
+    ] = False,
 ) -> None:
     """Send new and changed text files under TARGET, and drop ones that are gone."""
     from orin.cli.commands import client_for, err, fail
@@ -154,8 +174,16 @@ def sync(
     except IgnoreCheckFailed as error:
         raise fail(f"{escape(str(error))}. Nothing was sent.") from error
     prefix = vault_path(root, target)
+    owner = install_id(config)
     with client_for(config) as client:
         try:
+            if not client.claim_vault_root(root.name, owner, take_over):
+                name = escape(root.name)
+                raise fail(
+                    f"Another Orin CLI install syncs a folder named {name}, and this sync would"
+                    " overwrite or remove its files. Rename this folder, or if that install is"
+                    f" gone, run `orin vault sync {escape(str(target))} --take-over`."
+                )
             remote = {f["path"]: f["sha256"] for f in client.vault_files()}
             sent = 0
             kept: set[str] = set()

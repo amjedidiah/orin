@@ -1,6 +1,7 @@
 """The vault: the denylist, the API's own checks, and `orin vault` syncing a folder through
 the real API into SQLite. Synthetic files only."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from typer.testing import CliRunner
 
 from orin.chat import Orchestrator
 from orin.cli import commands as cli
+from orin.cli import vault
 from orin.main import app
 from orin.mcp_server import hash_token
 from orin.owner_tokens import new_owner_token, owner_token_id
@@ -338,3 +340,18 @@ async def test_api_refuses_odd_vault_folder_names(api: AsyncClient):
         assert response.status_code == 422, name
     bad = await api.post("/api/vault/roots", json={"name": "notes", "owner": "not-an-id"})
     assert bad.status_code == 422
+
+
+def test_racing_syncs_agree_on_one_install_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ORIN_CONFIG", str(tmp_path / "config.toml"))
+    link = os.link
+
+    def another_sync_got_there_first(source: str, target: str) -> None:
+        Path(target).write_text("f" * 32)
+        link(source, target)
+
+    monkeypatch.setattr(vault.os, "link", another_sync_got_there_first)
+    assert vault.install_id() == "f" * 32
+    monkeypatch.setattr(vault.os, "link", link)
+    assert vault.install_id() == "f" * 32
+    assert [p.name for p in tmp_path.iterdir()] == ["config.vault-id"]

@@ -2,7 +2,9 @@
 them. Only folders listed under [vault] allow are read; the denylist always wins."""
 
 import hashlib
+import os
 import subprocess
+import tempfile
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -106,16 +108,23 @@ def collect(target: Path, root: Path, extra_deny: tuple[str, ...]) -> dict[str, 
     return {vault_path(root, f): f for f in candidates if f not in ignored}
 
 
-def install_id(config: Config) -> str:
-    """This install's vault id, made and saved on first use."""
-    if config.vault_id:
-        return config.vault_id
-    saved = config_file.read_file(config_file.config_path())
-    if saved.vault_id:
-        return saved.vault_id
-    vault_id = uuid.uuid4().hex
-    config_file.save(replace(saved, vault_id=vault_id))
-    return vault_id
+def install_id() -> str:
+    """This install's vault id, kept in a file beside its config and made once. Two syncs
+    racing to make it agree: each links a finished file into place, only the first link
+    lands, and both read back that one."""
+    path = config_file.config_path().with_suffix(".vault-id")
+    if path.exists():
+        return path.read_text().strip()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as file:
+        file.write(uuid.uuid4().hex)
+    try:
+        os.link(file.name, path)
+    except FileExistsError:
+        pass  # another sync made it first
+    finally:
+        Path(file.name).unlink(missing_ok=True)
+    return path.read_text().strip()
 
 
 def under(path: str, prefix: str) -> bool:
@@ -174,7 +183,7 @@ def sync(
     except IgnoreCheckFailed as error:
         raise fail(f"{escape(str(error))}. Nothing was sent.") from error
     prefix = vault_path(root, target)
-    owner = install_id(config)
+    owner = install_id()
     with client_for(config) as client:
         try:
             if not client.claim_vault_root(root.name, owner, take_over):

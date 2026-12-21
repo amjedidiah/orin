@@ -153,6 +153,11 @@ async def log_in(client: AsyncClient, token: str = OWNER_TOKEN):
         ("POST", "/api/handoffs/dispatch"),
         ("GET", "/api/handoffs/h1"),
         ("PATCH", "/api/handoffs/h1"),
+        ("GET", "/api/jobs"),
+        ("POST", "/api/jobs"),
+        ("PATCH", "/api/jobs/j1"),
+        ("DELETE", "/api/jobs/j1"),
+        ("POST", "/api/jobs/j1/run"),
     ],
 )
 async def test_owner_session_guards_data_routes(

@@ -316,6 +316,8 @@ class Reply:
 
     text: list[str] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
+    conversation_id: str | None = None
+    failed: bool = False
 
     @property
     def joined(self) -> str:
@@ -331,6 +333,8 @@ async def gather_reply(
     tokens: dict[int, str] = {}
     notes: list[str] = []
     images: list[str] = []
+    conversation_id: str | None = None
+    failed = False
     async for event in orchestrator.chat(message):
         kind = event["type"]
         if kind == "token":
@@ -344,5 +348,13 @@ async def gather_reply(
             else:
                 notes.append(f"Handed to {event['name']}. Its result will show in Orin.")
         elif kind == "step_error":
+            failed = True
             notes.append(f"That step failed: {event['reason']}")
-    return Reply(text=[tokens[i] for i in sorted(tokens)] + notes, images=images)
+        elif kind == "done":
+            conversation_id = event["conversation_id"]
+    return Reply(
+        text=[tokens[i] for i in sorted(tokens)] + notes,
+        images=images,
+        conversation_id=conversation_id,
+        failed=failed,
+    )

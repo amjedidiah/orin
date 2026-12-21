@@ -1,4 +1,4 @@
-import { BookOpen, Lock } from 'lucide-react'
+import { BookOpen, CalendarClock, Lock } from 'lucide-react'
 import { type Ref, useEffect, useRef } from 'react'
 import type { Target } from '../types'
 
@@ -12,6 +12,8 @@ type Props = {
   /** Opens the memory editor. Absent where there is no owner memory to show. */
   onMemory?: () => void
   memoryRef?: Ref<HTMLButtonElement>
+  /** Opens the scheduled jobs. Absent where there are none to show. */
+  onJobs?: () => void
 }
 
 export function JackField({
@@ -22,6 +24,7 @@ export function JackField({
   lockDisabled,
   onMemory,
   memoryRef,
+  onJobs,
 }: Props) {
   const fieldRef = useRef<HTMLElement>(null)
 
@@ -88,6 +91,12 @@ export function JackField({
         >
           <BookOpen aria-hidden="true" size={15} />
           <span className="lock-board-label">Memory</span>
+        </button>
+      )}
+      {onJobs && (
+        <button type="button" className="lock-board memory-button" aria-label="Jobs" onClick={onJobs}>
+          <CalendarClock aria-hidden="true" size={15} />
+          <span className="lock-board-label">Jobs</span>
         </button>
       )}
       {onLock && (

@@ -3,7 +3,10 @@ import type {
   Fact,
   FactKind,
   HandoffDetail,
+  Job,
+  JobRun,
   Memory,
+  NewJob,
   StoredConversation,
   Target,
 } from './types'
@@ -180,4 +183,53 @@ export async function* readEvents(
       boundary = buffer.indexOf('\n\n')
     }
   }
+}
+
+/** A request the server turned down, with its reason (FastAPI's `detail`). */
+export class Refused extends Error {}
+
+async function refusal(response: Response): Promise<Refused> {
+  let detail = `HTTP ${response.status}`
+  try {
+    const body = await response.json()
+    if (typeof body.detail === 'string') detail = body.detail
+    else if (Array.isArray(body.detail) && body.detail[0]?.msg) detail = body.detail[0].msg
+  } catch {
+    // Not JSON: keep the status.
+  }
+  return new Refused(detail)
+}
+
+export async function fetchJobs(): Promise<Job[]> {
+  return (await request('/jobs')).json()
+}
+
+export async function createJob(job: NewJob): Promise<Job> {
+  const response = await fetch('/api/jobs', {
+    method: 'POST',
+    body: JSON.stringify(job),
+    headers: JSON_HEADERS,
+  })
+  if (response.status === 401) throw new Unauthorized()
+  if (response.status === 404) throw new NotFound()
+  if (response.status === 409 || response.status === 422) throw await refusal(response)
+  if (!response.ok) throw new Error(`/jobs failed with HTTP ${response.status}`)
+  return response.json()
+}
+
+export async function pauseJob(id: string, paused: boolean): Promise<Job> {
+  const response = await request(`/jobs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ paused }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
+export async function runJob(id: string): Promise<JobRun> {
+  return (await request(`/jobs/${encodeURIComponent(id)}/run`, { method: 'POST' })).json()
+}
+
+export async function deleteJob(id: string): Promise<void> {
+  await request(`/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }

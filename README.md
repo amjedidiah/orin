@@ -83,7 +83,7 @@ orin run "fix the flaky test" --agent codex-1a2b --follow
 orin status                      # agents, and handoffs still open
 ```
 
-`ORIN_URL` and `ORIN_TOKEN` override the saved config. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
+`ORIN_URL` and `ORIN_TOKEN` override the saved config. When `ORIN_URL` points somewhere other than the saved URL, the saved token isn't sent, so set `ORIN_TOKEN` for that endpoint if it requires authentication. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
 
 ## Use Orin from scripts and apps
 

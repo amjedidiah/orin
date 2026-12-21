@@ -1,4 +1,5 @@
 import json
+import re
 import stat
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typer.testing import CliRunner
 
 from orin.cli import commands as cli
 from orin.cli import config as config_file
+from orin.cli.client import OrinClient, OrinError, local_answer
 from orin.cli.config import Config
 
 runner = CliRunner()
@@ -262,7 +264,39 @@ def test_environment_overrides_the_config_file(monkeypatch: pytest.MonkeyPatch, 
     loaded = config_file.load()
 
     assert loaded.url == "http://env.test"
-    assert loaded.token == 'to"ken\\'
+    # The saved token belongs to the saved URL, so it isn't sent to another endpoint.
+    assert loaded.token is None
+
+    monkeypatch.setenv("ORIN_TOKEN", TOKEN)
+    assert config_file.load().token == TOKEN
+
+    monkeypatch.delenv("ORIN_TOKEN")
+    monkeypatch.setenv("ORIN_URL", "http://saved.test/")
+    assert config_file.load().token == 'to"ken\\'
+
+
+def test_saved_config_round_trips_control_characters(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    saved = Config(url="http://saved.test", token='line\nbreak\ttab\x7f"quote\\é')
+
+    config_file.save(saved, path)
+    config_file.save(config_file.read_file(path), path)
+
+    assert config_file.read_file(path) == saved
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_saving_replaces_a_readable_config_with_a_private_one(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text('url = "http://old.test"\n')
+    path.chmod(0o644)
+    old_inode = path.stat().st_ino
+
+    config_file.save(Config(url="http://saved.test", token=TOKEN), path)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.stat().st_ino != old_inode
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_missing_token_on_a_locked_instance_says_how_to_fix_it(
@@ -292,3 +326,182 @@ def test_a_failed_answer_exits_non_zero(stub: Stub, monkeypatch: pytest.MonkeyPa
 
     assert result.exit_code == 1
     assert "No model could answer." in result.stderr
+
+
+def respond(response: httpx.Response) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda _: response)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "event: token\ndata: " + json.dumps({"type": "token", "index": 0, "text": "Hel"}) + "\n\n",
+        "",
+    ],
+    ids=["after-a-token", "empty"],
+)
+def test_ask_fails_when_the_stream_ends_before_done(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch, body: str
+):
+    monkeypatch.setattr(cli, "transport", respond(httpx.Response(200, text=body)))
+
+    result = runner.invoke(cli.app, ["ask", "hello"])
+
+    assert result.exit_code == 1
+    assert "closed the response before the answer finished" in result.stderr
+
+
+def test_chat_accepts_data_without_a_space_and_stops_at_done():
+    body = (
+        'data:{"type": "token", "index": 0, "text": "Hi"}\n\n'
+        'data:{"type": "done", "conversation_id": "c1", "number": 1}\n\n'
+        'data:{"type": "token", "index": 0, "text": "ignored"}\n\n'
+    )
+    config = Config(url="http://orin.test", token=TOKEN)
+    with OrinClient(config, transport=respond(httpx.Response(200, text=body))) as client:
+        kinds = [event["type"] for event in client.chat("hello")]
+
+    assert kinds == ["token", "done"]
+
+
+def test_a_redirect_says_to_check_the_url(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    redirect = httpx.Response(302, headers={"location": "https://vercel.com/login"})
+    monkeypatch.setattr(cli, "transport", respond(redirect))
+
+    for command in (["ask", "hello"], ["status"]):
+        result = runner.invoke(cli.app, command)
+
+        assert result.exit_code == 1
+        assert "redirect (302)" in result.stderr
+        assert "ORIN_URL" in result.stderr
+
+
+def test_a_page_that_is_not_json_says_to_check_the_url(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    page = httpx.Response(200, text="<!doctype html><title>not orin</title>")
+    monkeypatch.setattr(cli, "transport", respond(page))
+
+    result = runner.invoke(cli.app, ["status"])
+
+    assert result.exit_code == 1
+    assert "did not return JSON" in result.stderr
+
+
+def test_the_public_demo_hides_agents_behind_a_hint(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        cli, "transport", respond(httpx.Response(404, json={"detail": "not found"}))
+    )
+
+    result = runner.invoke(cli.app, ["status"])
+
+    assert result.exit_code == 1
+    assert "public demo" in result.stderr
+
+
+def test_a_missing_handoff_is_not_blamed_on_the_demo(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    missing = httpx.Response(404, json={"detail": "no such handoff"})
+    monkeypatch.setattr(cli, "transport", respond(missing))
+
+    result = runner.invoke(cli.app, ["run", "--follow-id", "nope"])
+
+    assert result.exit_code == 1
+    assert "no such handoff" in result.stderr
+    assert "public demo" not in result.stderr
+
+
+LOCAL = Config(local_model_url="http://localhost:11434/v1", local_model="llama3.2")
+
+
+def chunk(content: str | None = None, finish_reason: str | None = None) -> str:
+    choice = {"delta": {"content": content} if content else {}, "finish_reason": finish_reason}
+    return f"data:{json.dumps({'choices': [choice]})}\n\n"
+
+
+def test_local_answer_finishes_on_a_finish_reason():
+    body = chunk("Local ") + chunk("answer.", finish_reason="stop") + chunk("ignored")
+
+    texts = list(local_answer(LOCAL, "hi", transport=respond(httpx.Response(200, text=body))))
+
+    assert texts == ["Local ", "answer."]
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (httpx.Response(200, text=chunk("Partial")), "closed the response"),
+        (httpx.Response(200, text="<!doctype html><title>nope</title>"), "closed the response"),
+        (httpx.Response(200, text="data: <html>\n\n"), "did not stream a chat completion"),
+        (httpx.Response(301, headers={"location": "http://elsewhere"}), "redirect (301)"),
+        (httpx.Response(500, text="boom"), "answered 500"),
+    ],
+    ids=["partial", "html", "not-json", "redirect", "server-error"],
+)
+def test_local_answer_rejects_an_unfinished_or_wrong_response(
+    response: httpx.Response, message: str
+):
+    with pytest.raises(OrinError, match=re.escape(message)):
+        list(local_answer(LOCAL, "hi", transport=respond(response)))
+
+
+def test_server_text_is_printed_literally(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    agents = [
+        {
+            "id": "codex",
+            "name": "Codex [/bold]",
+            "revoked": False,
+            "available": True,
+            "reason": None,
+            "last_seen_at": None,
+        }
+    ]
+    handoffs = [{"id": "h2", "agent_id": "codex", "status": "open", "task": "fix [/tag] now"}]
+
+    def server(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/agents":
+            return httpx.Response(200, json=agents)
+        return httpx.Response(200, json=handoffs)
+
+    monkeypatch.setattr(cli, "transport", httpx.MockTransport(server))
+
+    result = runner.invoke(cli.app, ["status"])
+
+    assert result.exit_code == 0, result.output
+    assert "Codex [/bold]" in result.stdout
+    assert "fix [/tag] now" in result.stdout
+
+
+def test_follow_prints_progress_notes_literally(stub: Stub, monkeypatch: pytest.MonkeyPatch):
+    note = {"source": "codex", "note": "edited [/red] :warning:", "created_at": "2026-12-16"}
+    done = {"status": "done", "progress": [note], "result": "ok :warning:"}
+    monkeypatch.setattr(cli, "transport", respond(httpx.Response(200, json=done)))
+
+    result = runner.invoke(cli.app, ["run", "--follow-id", "h1"])
+
+    assert result.exit_code == 0, result.output
+    assert "edited [/red] :warning:" in result.stderr
+    assert result.stdout.strip() == "ok :warning:"
+
+
+def test_status_with_only_revoked_agents_says_none_are_connected(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
+):
+    revoked = {
+        "id": "old",
+        "name": "Old",
+        "revoked": True,
+        "available": False,
+        "reason": None,
+        "last_seen_at": None,
+    }
+
+    def server(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/agents":
+            return httpx.Response(200, json=[revoked])
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(cli, "transport", httpx.MockTransport(server))
+
+    result = runner.invoke(cli.app, ["status"])
+
+    assert result.exit_code == 0, result.output
+    assert "No agents connected." in result.stdout
+    assert "Old" not in result.stdout

@@ -8,6 +8,7 @@ import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from orin.cli import config as config_file
 from orin.cli.client import OrinClient, OrinError, Unreachable, local_answer
@@ -20,7 +21,7 @@ app = typer.Typer(
 )
 
 # Answers go to stdout so they can be piped; everything about them goes to stderr.
-out = Console(highlight=False, soft_wrap=True)
+out = Console(highlight=False, soft_wrap=True, emoji=False)
 err = Console(stderr=True, highlight=False)
 
 # Tests swap these for a stub server and a fast clock.
@@ -32,7 +33,7 @@ OPEN = ("open", "picked_up", "waiting")
 
 
 def fail(message: str) -> typer.Exit:
-    err.print(f"[red]{message}[/red]")
+    err.print(Text(message, style="red"))
     return typer.Exit(1)
 
 
@@ -86,7 +87,7 @@ def login(
         except OrinError as error:
             raise fail(str(error)) from error
     path = config_file.save(new)
-    err.print(f"Signed in to {url}. Saved to {path}.")
+    err.print(Text(f"Signed in to {url}. Saved to {path}."))
 
 
 def _describe(event: dict[str, Any]) -> str | None:
@@ -134,20 +135,22 @@ def ask(
                     out.print()
                 elif event["type"] == "step_error":
                     failed = True
-                    err.print(f"[red]{event['reason']}[/red]")
+                    err.print(Text(event["reason"], style="red"))
                 elif not quiet and (line := _describe(event)):
-                    err.print(f"[dim]{line}[/dim]")
+                    err.print(Text(line, style="dim"))
     except Unreachable as error:
         if not config.has_local_model:
             raise fail(str(error)) from error
-        err.print(f"[yellow]{error} Answering with the local model {config.local_model}.[/yellow]")
+        err.print(
+            Text(f"{error} Answering with the local model {config.local_model}.", style="yellow")
+        )
         try:
             for text in local_answer(config, message, transport=transport):
                 out.print(text, end="", markup=False)
         except OrinError as local_error:
             raise fail(str(local_error)) from local_error
         out.print()
-        err.print(f"[dim]answered locally by {config.local_model}, not by Orin[/dim]")
+        err.print(Text(f"answered locally by {config.local_model}, not by Orin", style="dim"))
     except OrinError as error:
         raise fail(str(error)) from error
     else:
@@ -162,11 +165,13 @@ def _follow(client: OrinClient, handoff_id: str) -> dict[str, Any]:
         handoff = client.handoff(handoff_id)
         notes = handoff.get("progress") or []
         for note in notes[seen:]:
-            err.print(f"[dim]{note['created_at']}[/dim] {note['source']}: {note['note']}")
+            err.print(
+                Text.assemble((note["created_at"], "dim"), f" {note['source']}: {note['note']}")
+            )
         seen = len(notes)
         if handoff["status"] != status:
             status = handoff["status"]
-            err.print(f"[bold]{status}[/bold]")
+            err.print(Text(status, style="bold"))
         if status in FINISHED:
             return handoff
         time.sleep(POLL_SECONDS)
@@ -190,9 +195,11 @@ def run(
             else:
                 handoff = client.create_handoff(text, agent)
                 handoff_id = handoff["id"]
-                err.print(f"Handed to {handoff['agent_id']} as {handoff_id} ({handoff['status']}).")
+                err.print(
+                    Text(f"Handed to {handoff['agent_id']} as {handoff_id} ({handoff['status']}).")
+                )
                 if not follow:
-                    out.print(handoff_id)
+                    out.print(handoff_id, markup=False)
                     return
             finished = _follow(client, handoff_id)
         except OrinError as error:
@@ -216,18 +223,24 @@ def status() -> None:
     agent_table = Table(title="Agents", title_justify="left")
     for column in ("id", "name", "state", "last seen"):
         agent_table.add_column(column)
-    for item in agents:
-        if item["revoked"]:
-            continue
+    active_agents = [item for item in agents if not item["revoked"]]
+    for item in active_agents:
         state = "available" if item["available"] else (item["reason"] or "unavailable")
-        agent_table.add_row(item["id"], item["name"], state, item["last_seen_at"] or "-")
+        agent_table.add_row(
+            *(
+                Text(value)
+                for value in (item["id"], item["name"], state, item["last_seen_at"] or "-")
+            )
+        )
 
     handoff_table = Table(title="Open handoffs", title_justify="left")
     for column in ("id", "agent", "status", "task"):
         handoff_table.add_column(column)
     for item in handoffs:
         task = item["task"] if len(item["task"]) <= 60 else item["task"][:57] + "..."
-        handoff_table.add_row(item["id"], item["agent_id"], item["status"], task)
+        handoff_table.add_row(
+            *(Text(value) for value in (item["id"], item["agent_id"], item["status"], task))
+        )
 
-    out.print(agent_table if agents else "No agents connected.")
+    out.print(agent_table if active_agents else "No agents connected.")
     out.print(handoff_table if handoffs else "No open handoffs.")

@@ -1,6 +1,8 @@
 """Where the CLI finds Orin: environment variables first, then the file `orin login` writes."""
 
+import json
 import os
+import tempfile
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -46,12 +48,15 @@ def read_file(path: Path) -> Config:
 def load() -> Config:
     config = read_file(config_path())
     from_env = {key: os.environ[name] for key, name in ENV.items() if os.environ.get(name)}
+    if "url" in from_env and from_env["url"].rstrip("/") != (config.url or "").rstrip("/"):
+        # The saved token belongs to the saved URL; never send it to another endpoint.
+        config = replace(config, token=None)
     return replace(config, **from_env)
 
 
 def _quoted(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    # A JSON string is a valid TOML basic string once DEL, which TOML forbids raw, is escaped.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
 
 
 def save(config: Config, path: Path | None = None) -> Path:
@@ -59,8 +64,14 @@ def save(config: Config, path: Path | None = None) -> Path:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{key} = {_quoted(value)}" for key in KEYS if (value := getattr(config, key))]
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as file:
-        file.write("\n".join(lines) + "\n")
-    path.chmod(0o600)
+    # A private temporary file swapped in whole, so the token never passes through an old,
+    # possibly readable inode and a failed write leaves the previous config intact.
+    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            file.write("\n".join(lines) + "\n")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path

@@ -12,13 +12,13 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     # A disposable Postgres with pgvector, the image self-hosting uses, so the Postgres store,
-    # meaning search, vault and encryption tests run instead of skipping. Its password is a
-    # throwaway for this job, not a secret.
+    # meaning search, vault and encryption tests run instead of skipping. It only listens
+    # inside this job, so it trusts local connections and needs no password or secret.
     services:
       postgres:
         image: pgvector/pgvector:pg16
         env:
-          POSTGRES_PASSWORD: orin-ci
+          POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: orin_test
         ports:
           - 5432:5432
@@ -39,7 +39,7 @@ jobs:
       - run: uv run pyright
       - run: uv run pytest
         env:
-          TEST_DATABASE_URL: postgresql://postgres:orin-ci@localhost:5432/orin_test
+          TEST_DATABASE_URL: postgresql://postgres@localhost:5432/orin_test
       # Live router eval: trusted code only (pushes to main, never pull requests), and the
       # secret is scoped to this one step.
       - name: Router eval (live)

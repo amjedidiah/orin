@@ -45,6 +45,7 @@ class Stub:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.handoff_reads = 0
+        self.handoff_end = "done"
         self.refuse = False
         self.profile: dict[str, str] = {"name": "Sam Rivera"}
         self.facts: list[dict] = [
@@ -80,7 +81,7 @@ class Stub:
                 return httpx.Response(200, json={"status": "picked_up", "progress": []})
             note = {"source": "codex", "note": "tests written", "created_at": "2026-12-16T01:00"}
             return httpx.Response(
-                200, json={"status": "done", "progress": [note], "result": "All green."}
+                200, json={"status": self.handoff_end, "progress": [note], "result": "All green."}
             )
         if path == "/api/handoffs":
             return httpx.Response(
@@ -257,6 +258,16 @@ def test_run_follow_streams_progress_and_prints_the_result(stub: Stub):
     assert "tests written" in result.stderr
     assert "done" in result.stderr
     assert result.stdout.strip() == "All green."
+
+
+def test_run_follow_stops_and_fails_when_the_handoff_times_out(stub: Stub):
+    stub.handoff_end = "timed_out"
+
+    result = runner.invoke(cli.app, ["run", "fix the build", "--follow"])
+
+    assert result.exit_code == 1, result.output
+    assert "timed_out" in result.stderr
+    assert stub.handoff_reads == 2
 
 
 def test_status_lists_agents_and_open_handoffs(stub: Stub):

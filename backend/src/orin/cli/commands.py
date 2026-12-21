@@ -30,7 +30,7 @@ err = Console(stderr=True, highlight=False)
 transport: httpx.BaseTransport | None = None
 POLL_SECONDS = 2.0
 
-FINISHED = ("done", "cancelled")
+FINISHED = ("done", "cancelled", "timed_out", "over_budget")
 OPEN = ("open", "picked_up", "waiting")
 
 
@@ -204,7 +204,7 @@ def run(
             raise fail(str(error)) from error
     if finished.get("result"):
         out.print(finished["result"], markup=False)
-    if finished["status"] == "cancelled":
+    if finished["status"] != "done":
         raise typer.Exit(1)
 
 

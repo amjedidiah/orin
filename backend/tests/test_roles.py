@@ -104,9 +104,16 @@ async def test_waiting_role_work_goes_only_to_an_agent_that_fits(store: Store):
     assert current is not None and current.status == "waiting"
 
 
-async def test_work_with_no_role_skips_role_agents_only_when_named(store: Store):
-    handoff = await hand_off(store, "Look this up", "needs the web")
-    named = await hand_off(store, "Draft it", "needs your notes", agent_id="claude")
+async def test_work_with_no_role_skips_role_agents_only_when_named(tmp_path: Path):
+    db = SQLiteStore(tmp_path / "orin.db")
+    # The specialist connects first, so only the ranking keeps it off role-less work.
+    await db.create_agent("claude", "Claude", "hash-claude", ["read", "write"], [])
+    await db.create_agent("grok", "Grok", "hash-grok", ["read", "write"], [])
+    await db.set_agent_role("claude", "writing")
+    await save_roles(db, {"writing": WRITING})
+
+    handoff = await hand_off(db, "Look this up", "needs the web")
+    named = await hand_off(db, "Draft it", "needs your notes", agent_id="claude")
 
     assert (handoff.agent_id, handoff.role) == ("grok", None)
     assert handoff.limits == {"timeout_minutes": DEFAULT_TIMEOUT_MINUTES}

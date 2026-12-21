@@ -2,7 +2,8 @@
 
 The owner sets roles with `scripts/agent.py`; they are kept as one JSON value in the store.
 An agent with no role is a generalist: it takes work of any role when no agent of that role is
-free, and work with no role at all. An agent with a role never takes another role's work.
+free, and work with no role at all ahead of specialists. An agent with a role never takes
+another role's work, and takes role-less work, under its own role, only when no generalist is free.
 """
 
 import json
@@ -68,11 +69,17 @@ def fits(agent: Agent, role: str | None) -> bool:
 
 
 def rank(agent: Agent, role: str | None, roles: dict[str, Role]) -> int:
-    """Lower goes first: the role's preferred agent, then its other agents, then generalists."""
-    found = roles.get(role) if role else None
+    """Lower goes first: the role's preferred agent, then its other agents, then generalists.
+
+    Work with no role goes to generalists first, so a specialist takes it only when no
+    generalist is free.
+    """
+    if role is None:
+        return 0 if agent.role is None else 1
+    found = roles.get(role)
     if found and found.preferred_agent == agent.id:
         return 0
-    if role is not None and agent.role == role:
+    if agent.role == role:
         return 1
     return 2
 

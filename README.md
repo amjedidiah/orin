@@ -89,7 +89,7 @@ uv run python scripts/agent.py set-role codex-1a2b coding
 uv run python scripts/agent.py roles
 ```
 
-The router sees each role as one option and Orin gives the work to the preferred agent when it's free, then to the role's other agents, then to a generalist. Each handoff carries its role's setup, allowed actions and limits. A handoff that runs past its timeout moves to the next agent once, and the second time Orin takes it back as timed out. One that goes past its step or cost limit is taken back as over budget. Every handoff ends with a summary, the files changed, the commands run and any limitations, and that report joins your prompt history.
+The router sees each role as one option and Orin gives the work to the preferred agent when it's free, then to the role's other agents, then to a generalist. Work with no role goes to a generalist first, and to an agent with a role, under that role, only when no generalist is free. Each handoff carries its role's setup, allowed actions and limits. A handoff that runs past its timeout moves to the next agent once, and the second time Orin takes it back as timed out. One that goes past its step or cost limit is taken back as over budget. Every handoff ends with a summary, the files changed, the commands run and any limitations, and that report joins your prompt history.
 
 ## Use Orin from the terminal
 

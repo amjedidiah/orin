@@ -48,7 +48,9 @@ from orin.security import (
     uses_https,
 )
 from orin.semantic import chunk_text, embedder_from_settings
+from orin.telegram import bot_for, handle_update, handoff_finished
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
+from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
 
 IMAGE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
 
@@ -503,6 +505,8 @@ async def change_handoff(
     try:
         if body.action == "cancel":
             changed = await store.cancel_handoff(handoff_id)
+            if changed is not None:
+                await handoff_finished(store, orchestrator.settings, changed)
         else:
             changed = await reassign(store, handoff_id, body.agent_id, "reassigned by the owner")
     except NoAgent as error:
@@ -697,6 +701,52 @@ async def put_vault_file(body: VaultFileIn, orchestrator: OrchestratorDep) -> Re
 @owner_only.post("/vault/remove")
 async def remove_vault_files(body: VaultRemove, orchestrator: OrchestratorDep) -> VaultRemoved:
     return VaultRemoved(removed=await orchestrator.store.remove_vault_files(body.paths))
+
+
+class Transcript(BaseModel):
+    text: str
+
+
+@owner_only.post("/transcribe")
+async def transcribe_audio(request: Request, orchestrator: OrchestratorDep) -> Transcript:
+    """The words in a recording sent as the request body (WebM, Ogg, MP3, M4A or WAV)."""
+    if int(request.headers.get("content-length") or 0) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="recordings can be 25 MB at most")
+    audio = bytearray()
+    async for chunk in request.stream():
+        audio += chunk
+        if len(audio) > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="recordings can be 25 MB at most")
+    if not audio:
+        raise HTTPException(status_code=422, detail="send the recording as the request body")
+    try:
+        return Transcript(text=await transcribe(orchestrator.settings, bytes(audio)))
+    except NotConfigured as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except VoiceError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@public.post("/telegram")
+async def telegram_webhook(request: Request, orchestrator: OrchestratorDep) -> dict[str, bool]:
+    """Telegram's webhook. Only calls carrying the secret set with setWebhook get through, and
+    only the owner's private messages get an answer."""
+    settings = orchestrator.settings
+    secret = settings.telegram_webhook_secret
+    bot = bot_for(settings)
+    if secret is None or bot is None or settings.orin_public_demo:
+        raise HTTPException(status_code=404, detail="Not Found")
+    sent = request.headers.get("x-telegram-bot-api-secret-token", "")
+    if not secrets.compare_digest(sent.encode(), secret.get_secret_value().encode()):
+        raise HTTPException(status_code=401, detail="bad secret token")
+    try:
+        update = await request.json()
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="not JSON") from error
+    if isinstance(update, dict):
+        await handle_update(orchestrator, bot, update)
+    # Always 200 once the secret checks out, or Telegram resends the update.
+    return {"ok": True}
 
 
 @protected.get("/images/{name}")

@@ -30,6 +30,7 @@ from orin.config import Settings
 from orin.db import READ_SCOPE, WRITE_SCOPE, Conversation, FeedItem, Handoff, ProgressNote, Store
 from orin.handoffs import dispatch_waiting
 from orin.memory import memory_context
+from orin.telegram import handoff_finished
 
 TOKEN_PREFIX = "orin_"
 FEED_LIMIT = 20
@@ -435,6 +436,7 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         handoff = await db.complete_handoff(agent_id, handoff_id, result.strip(), assignment)
         if handoff is None:
             raise ToolError(STALE_HANDOFF)
+        await handoff_finished(db, settings, handoff)
         await record(db, agent_id, "complete_handoff", wrote=True, result_chars=len(result))
         return scrubbed({"handoff": _handoff(handoff)})
 

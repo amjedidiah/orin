@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import aiosqlite
 import pytest
 from conftest import FakeGateway, collect, of_type
 from httpx import ASGITransport, AsyncClient
@@ -11,7 +12,7 @@ from test_mcp import Hub, running
 
 from orin.chat import Orchestrator
 from orin.config import Settings
-from orin.db import SQLiteStore, Store
+from orin.db import SQLITE_SCHEMA, SQLiteStore, Store
 from orin.main import app
 from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.privacy import Redactor, health_category
@@ -44,6 +45,10 @@ def leaked(text: str) -> list[str]:
         ("the wifi password is hunter2-9", "password is [redacted: password]"),
         (f"key {PRIVATE_KEY} end", "key [redacted: private key] end"),
         (f"Authorization: Bearer {BEARER}", "Bearer [redacted: token]"),
+        ("DB_PASSWORD=hunter2-9", "DB_PASSWORD=[redacted: password]"),
+        ("export GITHUB_TOKEN=hunter2-9", "GITHUB_TOKEN=[redacted: password]"),
+        ("db_password: hunter2-9", "db_password: [redacted: password]"),
+        ("MY_SECRET=hunter2-9", "MY_SECRET=[redacted: password]"),
     ],
 )
 def test_known_secret_shapes_are_replaced_with_a_marker(text: str, marker: str):
@@ -62,6 +67,7 @@ def test_known_secret_shapes_are_replaced_with_a_marker(text: str, marker: str):
         "order 1234 5678 9012 3456",  # fails the card checksum
         "meeting at 10:30 on 2026-12-16",
         "my token is ready",
+        "PASSWORD_FILE=/etc/app/pw",
     ],
 )
 def test_ordinary_text_is_left_alone(text: str):
@@ -294,3 +300,45 @@ async def test_editing_a_fact_into_health_tags_it(client: AsyncClient):
     )
 
     assert changed.json()["category"] == "health"
+
+
+async def test_the_owners_not_health_choice_survives_an_edit(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    added = (await client.post("/api/memory/facts", json={"text": "sees a therapist"})).json()
+    cleared = await client.put(f"/api/memory/facts/{added['id']}/privacy", json={"category": None})
+
+    edited = await client.patch(
+        f"/api/memory/facts/{added['id']}", json={"text": "sees a therapist on Fridays"}
+    )
+    listed = (await client.get("/api/memory")).json()["facts"]
+
+    assert cleared.json()["category"] is None
+    assert edited.json()["category"] is None
+    assert [f["category"] for f in listed] == [None]
+    fact = await orchestrator.store.fact(added["id"])
+    assert fact is not None and not fact.withheld
+
+
+async def test_facts_saved_before_categories_get_tagged_on_upgrade(tmp_path: Path):
+    path = tmp_path / "orin.db"
+    async with aiosqlite.connect(path) as db:
+        # The facts table as it shipped, before the category and shared columns.
+        await db.executescript(SQLITE_SCHEMA)
+        await db.executemany(
+            "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at, deleted)"
+            " VALUES (?, 'note', ?, 'owner', '[]', '2026-01-01', ?)",
+            [("a", "allergic to peanuts", 0), ("b", "likes window seats", 0), ("c", "", 1)],
+        )
+        await db.commit()
+
+    store = SQLiteStore(path)
+    await store.init()
+
+    health = await store.fact("a")
+    plain = await store.fact("b")
+    assert health is not None and (health.category, health.withheld) == ("health", True)
+    assert plain is not None and plain.category is None
+    # Left untagged, so an edit that makes it a health fact still tags it.
+    edited = await store.update_fact("b", "window seats, knee injury", "owner")
+    assert edited is not None and edited.category == "health"

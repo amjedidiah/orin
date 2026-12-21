@@ -5,6 +5,7 @@ import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -33,6 +34,7 @@ from orin.handoffs import (
 )
 from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.owner_tokens import bearer, owner_token_for
+from orin.privacy import NOT_SENSITIVE
 from orin.registry import MODELS
 from orin.router import AGENT_PREFIX
 from orin.security import (
@@ -566,7 +568,9 @@ class ProfileRequest(BaseModel):
 
 
 def fact_out(fact: Fact) -> FactOut:
-    return FactOut(**fact.__dict__)
+    # NOT_SENSITIVE (the owner said it isn't health) reads as no category.
+    category = None if fact.category == NOT_SENSITIVE else fact.category
+    return FactOut(**replace(fact, category=category).__dict__)
 
 
 def page_token(fact: Fact) -> str:

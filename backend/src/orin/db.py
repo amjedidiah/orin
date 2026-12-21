@@ -11,7 +11,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,7 +21,7 @@ from typing import Any, Protocol
 import aiosqlite
 import asyncpg
 
-from orin.privacy import health_category, withheld
+from orin.privacy import HEALTH, NOT_SENSITIVE, health_category, withheld
 from orin.semantic import Embedder, EmbeddingError, vector_literal
 
 log = logging.getLogger(__name__)
@@ -38,6 +38,21 @@ ADDED_COLUMNS = (
     ("facts", "category", "TEXT"),
     ("facts", "shared", "INTEGER NOT NULL DEFAULT 0"),
 )
+
+# Whether facts.category exists yet; when it doesn't, the schema adds it and the facts saved
+# before it get their category.
+FACTS_HAVE_CATEGORY = (
+    "SELECT EXISTS (SELECT 1 FROM information_schema.columns"
+    " WHERE table_schema = current_schema() AND table_name = 'facts'"
+    " AND column_name = 'category')"
+)
+
+
+def health_fact_ids(rows: Iterable[Any]) -> list[str]:
+    """Ids of the (id, text) rows whose text reads as health. Checked here, not in SQL, so
+    it matches what `health_category` tags on new facts."""
+    return [row[0] for row in rows if health_category(row[1])]
+
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -663,7 +678,8 @@ class Store(Protocol):
     async def set_fact_privacy(
         self, fact_id: str, category: str | None, shared: bool
     ) -> Fact | None:
-        """Tag a fact (e.g. as health) and say whether models and agents may see it anyway."""
+        """Tag a fact (e.g. as health) and say whether models and agents may see it anyway.
+        No category is kept as NOT_SENSITIVE, so the owner's choice outlasts later edits."""
         ...
 
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
@@ -800,10 +816,20 @@ class SQLiteStore:
             # Hold the write lock from inspection to ALTER, so a concurrent first start sees
             # the columns this one adds instead of adding them again.
             await db.execute("BEGIN IMMEDIATE")
+            added: set[tuple[str, str]] = set()
             for table, column, sql_type in ADDED_COLUMNS:
                 existing = await db.execute_fetchall(f"PRAGMA table_info({table})")
                 if column not in {row[1] for row in existing}:
                     await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+                    added.add((table, column))
+            if ("facts", "category") in added:
+                rows = await db.execute_fetchall(
+                    "SELECT id, text FROM facts WHERE deleted = 0 AND category IS NULL"
+                )
+                await db.executemany(
+                    "UPDATE facts SET category = ? WHERE id = ?",
+                    [(HEALTH, fact_id) for fact_id in health_fact_ids(rows)],
+                )
             await db.commit()
         self._ready = True
 
@@ -1113,7 +1139,7 @@ class SQLiteStore:
         async with self._connect() as db:
             await db.execute(
                 "UPDATE facts SET category = ?, shared = ? WHERE id = ? AND deleted = 0",
-                (category, int(shared), fact_id),
+                (category or NOT_SENSITIVE, int(shared), fact_id),
             )
             await db.commit()
         return await self.fact(fact_id)
@@ -1560,8 +1586,11 @@ class PostgresStore:
                     )
                     try:
                         async with pool.acquire() as connection:
+                            tagged = await connection.fetchval(FACTS_HAVE_CATEGORY)
                             await connection.execute(POSTGRES_SCHEMA)
                             self._vectors = await self._enable_vectors(connection)
+                            if not tagged:
+                                await self._tag_health_facts(connection)
                     except BaseException:
                         # Don't leak a pool per request while the schema keeps failing.
                         await pool.close()
@@ -1571,6 +1600,19 @@ class PostgresStore:
 
     async def init(self) -> None:
         await self._get_pool()
+
+    async def _tag_health_facts(self, connection: Any) -> None:
+        """Facts saved before categories existed get one, as new facts do."""
+        async with connection.transaction():
+            rows = await connection.fetch(
+                "SELECT id, text FROM facts WHERE NOT deleted AND category IS NULL"
+            )
+            ids = health_fact_ids(rows)
+            if ids:
+                await connection.execute(
+                    "UPDATE facts SET category = $1 WHERE id = ANY($2::text[])", HEALTH, ids
+                )
+                await self._drop_embeddings(connection, "fact", ids)
 
     async def _enable_vectors(self, connection: Any) -> bool:
         """Meaning search needs an embeddings API and pgvector; without either, words only."""
@@ -2013,7 +2055,7 @@ class PostgresStore:
             row = await connection.fetchrow(
                 "UPDATE facts SET category = $1, shared = $2 WHERE id = $3 AND NOT deleted"
                 " RETURNING *",
-                category,
+                category or NOT_SENSITIVE,
                 int(shared),
                 fact_id,
             )

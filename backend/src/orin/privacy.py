@@ -10,6 +10,9 @@ from typing import Any
 MARKER = "[redacted: {}]"
 HEALTH = "health"
 CATEGORIES = (HEALTH,)
+# Stored when the owner says a fact isn't health, so a later edit doesn't tag it again.
+# The API shows it as no category.
+NOT_SENSITIVE = "none"
 
 
 def _luhn(digits: str) -> bool:
@@ -31,7 +34,11 @@ class Rule:
     check: Callable[[str], bool] | None = None
 
 
-_LABEL = r"(?i)\b(?:password|passwd|passphrase|passcode|pwd|pin|secret|api[ _-]?key|token)\b"
+# Not after a letter or digit, so env-style names like DB_PASSWORD or GITHUB_TOKEN count too.
+_LABEL = (
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:password|passwd|passphrase|passcode|pwd|pin|secret|api[ _-]?key|token)\b"
+)
 
 # Known secret shapes. Order matters: longer, more specific shapes go first so a private key is
 # one redaction, not several.

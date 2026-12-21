@@ -345,3 +345,40 @@ async def test_health_facts_are_tagged_and_can_be_shared(store: PostgresStore):
     edited = await store.update_fact(plain.id, "window seats, bad knee injury", "owner")
     assert edited is not None and edited.category == "health"
     assert await store.set_fact_privacy("missing", None, False) is None
+
+
+async def test_the_owners_not_health_choice_survives_an_edit(store: PostgresStore):
+    await store.add_note("owner", "sees a therapist")
+    [fact] = await store.live_facts(10)
+
+    cleared = await store.set_fact_privacy(fact.id, None, False)
+    edited = await store.update_fact(fact.id, "sees a therapist on Fridays", "owner")
+
+    assert cleared is not None and not cleared.withheld
+    assert edited is not None and edited.category == cleared.category
+    assert not edited.withheld
+
+
+async def test_facts_saved_before_categories_get_tagged_on_upgrade(store: PostgresStore):
+    assert DSN
+    await store.init()
+    pool = await store._get_pool()  # pyright: ignore[reportPrivateUsage]
+    async with pool.acquire() as connection:
+        # The facts table as it shipped, before the category and shared columns.
+        await connection.execute("ALTER TABLE facts DROP COLUMN category, DROP COLUMN shared")
+        await connection.executemany(
+            "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at, deleted)"
+            " VALUES ($1, 'note', $2, 'owner', '[]', '2026-01-01', $3)",
+            [("a", "allergic to peanuts", False), ("b", "likes window seats", False)],
+        )
+    search_path = (store.server_settings or {})["search_path"]
+    upgraded = PostgresStore(DSN, server_settings={"search_path": search_path})
+    try:
+        await upgraded.init()
+        health = await upgraded.fact("a")
+        plain = await upgraded.fact("b")
+    finally:
+        await upgraded.close()
+
+    assert health is not None and (health.category, health.withheld) == ("health", True)
+    assert plain is not None and plain.category is None

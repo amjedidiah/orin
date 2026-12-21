@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS agents (
     pending_cursor BIGINT,
     pending_at TEXT
 );
+CREATE TABLE IF NOT EXISTS owner_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
 CREATE TABLE IF NOT EXISTS handoffs (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL REFERENCES agents(id),
@@ -184,6 +192,14 @@ CREATE TABLE IF NOT EXISTS agents (
     limited_reason TEXT,
     pending_cursor BIGINT,
     pending_at TEXT
+);
+CREATE TABLE IF NOT EXISTS owner_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS handoffs (
     id TEXT PRIMARY KEY,
@@ -341,6 +357,27 @@ def _agent(row: Any) -> Agent:
     )
 
 
+@dataclass(frozen=True)
+class OwnerToken:
+    """A named key that lets a script or app act as the owner, as the session cookie does."""
+
+    id: str
+    name: str
+    created_at: str
+    last_used_at: str | None
+    revoked_at: str | None
+
+
+def _owner_token(row: Any) -> OwnerToken:
+    return OwnerToken(
+        id=row["id"],
+        name=row["name"],
+        created_at=row["created_at"],
+        last_used_at=row["last_used_at"],
+        revoked_at=row["revoked_at"],
+    )
+
+
 def _handoff(row: Any) -> Handoff:
     return Handoff(
         id=row["id"],
@@ -445,6 +482,25 @@ class Store(Protocol):
 
     async def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> bool:
         """Count one hit against `key`; False once it passes `limit` within the window."""
+        ...
+
+    async def create_owner_token(self, token_id: str, name: str, token_hash: str) -> OwnerToken: ...
+
+    async def owner_token_by_hash(self, token_hash: str) -> OwnerToken | None:
+        """The token with this hash, if it exists and isn't revoked."""
+        ...
+
+    async def list_owner_tokens(self) -> list[OwnerToken]: ...
+
+    async def revoke_owner_token(self, token_id: str) -> bool:
+        """True if the token existed and wasn't already revoked."""
+        ...
+
+    async def touch_owner_token(self, token_id: str, previous: str | None) -> None:
+        """Record a use, unless the token was revoked or another request already recorded one.
+
+        `previous` is the `last_used_at` the caller read; the write only lands if it still holds.
+        """
         ...
 
     async def create_agent(
@@ -714,6 +770,44 @@ class SQLiteStore:
             await db.commit()
         assert row is not None
         return row[0] <= limit
+
+    async def create_owner_token(self, token_id: str, name: str, token_hash: str) -> OwnerToken:
+        async with self._connect() as db:
+            await db.execute(
+                "INSERT INTO owner_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)",
+                (token_id, name, token_hash, now()),
+            )
+            await db.commit()
+        rows = await self._fetch("SELECT * FROM owner_tokens WHERE id = ?", (token_id,))
+        return _owner_token(rows[0])
+
+    async def owner_token_by_hash(self, token_hash: str) -> OwnerToken | None:
+        rows = await self._fetch(
+            "SELECT * FROM owner_tokens WHERE token_hash = ? AND revoked_at IS NULL", (token_hash,)
+        )
+        return _owner_token(rows[0]) if rows else None
+
+    async def list_owner_tokens(self) -> list[OwnerToken]:
+        rows = await self._fetch("SELECT * FROM owner_tokens ORDER BY created_at")
+        return [_owner_token(row) for row in rows]
+
+    async def revoke_owner_token(self, token_id: str) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE owner_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                (now(), token_id),
+            )
+            await db.commit()
+        return cursor.rowcount == 1
+
+    async def touch_owner_token(self, token_id: str, previous: str | None) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE owner_tokens SET last_used_at = ?"
+                " WHERE id = ? AND revoked_at IS NULL AND last_used_at IS ?",
+                (now(), token_id, previous),
+            )
+            await db.commit()
 
     async def create_agent(
         self, agent_id: str, name: str, token_hash: str, scopes: list[str], strengths: list[str]
@@ -1223,6 +1317,49 @@ class PostgresStore:
                 current + window_seconds,
             )
         return hits <= limit
+
+    async def create_owner_token(self, token_id: str, name: str, token_hash: str) -> OwnerToken:
+        pool = await self._get_pool()
+        row = await pool.fetchrow(
+            "INSERT INTO owner_tokens (id, name, token_hash, created_at)"
+            " VALUES ($1, $2, $3, $4) RETURNING *",
+            token_id,
+            name,
+            token_hash,
+            now(),
+        )
+        return _owner_token(row)
+
+    async def owner_token_by_hash(self, token_hash: str) -> OwnerToken | None:
+        pool = await self._get_pool()
+        row = await pool.fetchrow(
+            "SELECT * FROM owner_tokens WHERE token_hash = $1 AND revoked_at IS NULL", token_hash
+        )
+        return _owner_token(row) if row else None
+
+    async def list_owner_tokens(self) -> list[OwnerToken]:
+        pool = await self._get_pool()
+        rows = await pool.fetch("SELECT * FROM owner_tokens ORDER BY created_at")
+        return [_owner_token(row) for row in rows]
+
+    async def revoke_owner_token(self, token_id: str) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute(
+            "UPDATE owner_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
+            now(),
+            token_id,
+        )
+        return status == "UPDATE 1"
+
+    async def touch_owner_token(self, token_id: str, previous: str | None) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "UPDATE owner_tokens SET last_used_at = $1"
+            " WHERE id = $2 AND revoked_at IS NULL AND last_used_at IS NOT DISTINCT FROM $3",
+            now(),
+            token_id,
+            previous,
+        )
 
     async def create_agent(
         self, agent_id: str, name: str, token_hash: str, scopes: list[str], strengths: list[str]

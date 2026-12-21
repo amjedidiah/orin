@@ -268,3 +268,25 @@ async def test_stale_assignments_and_overlapping_pickups(store: PostgresStore):
     assert stale is None and fresh is not None and fresh.assignment == 2
     # Whichever poll ran second still sees what the first picked up.
     assert [[h.id for h in taken] for taken in both] == [["h1"], ["h1"]]
+
+
+async def test_owner_tokens_round_trip_and_revoke(store: PostgresStore):
+    made = await store.create_owner_token("owner-1", "laptop cli", "hash-1")
+
+    assert made.name == "laptop cli"
+    assert made.last_used_at is None
+    assert await store.owner_token_by_hash("hash-1") == made
+    assert await store.owner_token_by_hash("hash-2") is None
+
+    await store.touch_owner_token("owner-1", None)
+    [listed] = await store.list_owner_tokens()
+    assert listed.last_used_at is not None
+
+    # A caller that read the old value loses the race and doesn't overwrite.
+    await store.touch_owner_token("owner-1", None)
+    [again] = await store.list_owner_tokens()
+    assert again.last_used_at == listed.last_used_at
+
+    assert await store.revoke_owner_token("owner-1") is True
+    assert await store.revoke_owner_token("owner-1") is False
+    assert await store.owner_token_by_hash("hash-1") is None

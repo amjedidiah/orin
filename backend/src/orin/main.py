@@ -23,6 +23,7 @@ from orin.availability import Availability
 from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
+from orin.crypto import Cipher, Unreadable
 from orin.db import Agent, Fact, Handoff, Store, make_store
 from orin.gateway import HealthStatus, ModelGateway
 from orin.handoffs import (
@@ -131,6 +132,18 @@ async def reminders_busy(_request: Request, error: RemindersBusy) -> JSONRespons
     return JSONResponse({"detail": str(error)}, status_code=409)
 
 
+SEALED_DETAIL = (
+    "Stored memory is sealed. Set ORIN_ENCRYPTION_KEY, or add the old key to"
+    " ORIN_OLD_ENCRYPTION_KEYS."
+)
+
+
+@app.exception_handler(Unreadable)
+async def sealed_memory(_request: Request, _error: Unreadable) -> JSONResponse:
+    """Sealed text that no configured key opens: a setup problem, not a server bug."""
+    return JSONResponse({"detail": SEALED_DETAIL}, status_code=503)
+
+
 app.add_middleware(SecurityHeaders)
 
 
@@ -138,7 +151,12 @@ def build_orchestrator() -> Orchestrator:
     settings = get_settings()
     gateway = ModelGateway(settings)
     database_url = settings.database_url.get_secret_value() if settings.database_url else None
-    store = make_store(database_url, settings.database_path, embedder_from_settings(settings))
+    store = make_store(
+        database_url,
+        settings.database_path,
+        embedder_from_settings(settings),
+        Cipher.from_settings(settings),
+    )
     return Orchestrator(settings, gateway, store, Availability(gateway))
 
 
@@ -319,6 +337,8 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
     meta_api: HealthStatus
     open_weights_hosts: list[str]
+    # "off": memory and conversations are stored as plain text (no ORIN_ENCRYPTION_KEY).
+    encryption: Literal["on", "off"]
 
 
 @public.get("/health")
@@ -328,6 +348,7 @@ async def health(orchestrator: OrchestratorDep) -> HealthResponse:
         status="ok",
         meta_api=await gateway.meta_api_status(),
         open_weights_hosts=gateway.open_weights_host_names(),
+        encryption="on" if orchestrator.store.cipher.on else "off",
     )
 
 

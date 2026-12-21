@@ -111,7 +111,7 @@ What Orin enforces:
 - Each handoff carries the allowlists. Every command and file the agent reports is checked against them, and anything outside is flagged on the board, in the result and on Telegram.
 - With `--needs-approval`, the agent sends its plan with `request_approval`. Orin holds the handoff, with its deadline paused, until you approve or reject it on the board or with `PATCH /api/handoffs/{id}` and `{"action": "approve"}` or `{"action": "reject", "note": "..."}`. It refuses to finish without an approved plan and flags work beyond it.
 
-What the agent must do: Orin can't stop a command on the agent's machine. Save the printed settings in the agent's repository (Claude Code's `.claude/settings.json`, a Codex profile and rules), so the agent refuses what the role doesn't allow. [docs/guardrails.md](docs/guardrails.md) covers what each agent can enforce and what stays Orin's check.
+What the agent must do: Orin can't stop a command on the agent's machine. Save the printed settings: Claude Code's `.claude/settings.json` in the repository, so it refuses what the role doesn't allow, and a Codex profile, whose sandbox keeps writes in the workspace (or allows none) while Orin checks the commands afterwards. Name the MCP server `orin` in the agent's config, because the printed `mcp__orin` allow rule depends on that name. [docs/guardrails.md](docs/guardrails.md) covers what each agent can enforce and what stays Orin's check.
 
 ## Use Orin from the terminal
 

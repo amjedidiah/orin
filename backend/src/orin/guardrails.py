@@ -4,7 +4,7 @@ against it, and the agent-side settings that enforce it on the agent's own machi
 Orin never runs an agent's shell or writes its files, so it can't block a command itself. It
 checks what the agent reports (planned and finished commands and files) against the role's
 allowlists and flags anything outside them, and it prints settings for Claude Code and Codex
-that make the agent refuse those actions in the first place. See docs/guardrails.md.
+that keep the agent to them in the first place. See docs/guardrails.md.
 
 Patterns follow Claude Code's rules, so one allowlist reads the same on both sides:
 - a command pattern is the whole command, with `*` matching anything (`npm run *`; a trailing
@@ -16,7 +16,6 @@ Patterns follow Claude Code's rules, so one allowlist reads the same on both sid
 
 import json
 import re
-import shlex
 from typing import Any
 
 from orin.roles import Role
@@ -133,6 +132,19 @@ def breaches(
     return found
 
 
+def _claude_edit_rule(pattern: str) -> str:
+    """A Claude Code `Edit` rule for a path pattern, anchored the way Orin's matcher reads it.
+
+    A leading `/` anchors at the project root, where the settings file lives. A pattern with
+    no `/` (such as `*.md`) matches at any depth in Orin, so it gets `/**/` in front.
+    """
+    anchored = pattern.strip().startswith(("/", "./"))
+    path = repo_pattern(pattern)
+    if not anchored and "/" not in path:
+        return f"Edit(/**/{path})"
+    return f"Edit(/{path})"
+
+
 def claude_settings(role: Role) -> dict[str, Any]:
     """Claude Code project settings (`.claude/settings.json`) that enforce the role.
 
@@ -150,8 +162,7 @@ def claude_settings(role: Role) -> dict[str, Any]:
         if role.allowed_commands is not None:
             allow.append("Edit")
     else:
-        # A leading / anchors at the project root, where this settings file lives.
-        allow += [f"Edit(/{repo_pattern(path)})" for path in role.allowed_paths]
+        allow += [_claude_edit_rule(path) for path in role.allowed_paths]
     limited = role.allowed_commands is not None or role.allowed_paths is not None
     return {
         "permissions": {
@@ -178,34 +189,11 @@ def codex_config(role: Role) -> str:
             "# The sandbox can't narrow writes below the workspace. Orin flags any file",
             f"# outside these on the board: {', '.join(role.allowed_paths)}",
         ]
-    return "\n".join(lines) + "\n"
-
-
-def codex_rules(role: Role) -> str:
-    """Codex command rules (a `.rules` file) that let the role's commands run without asking.
-
-    Codex rules match fixed leading words, so `npm test` also allows `npm test --watch`, and a
-    pattern with `*` before its end can't be written as one; those are left as comments.
-    """
-    lines = [f"# Orin role: {role.name}. Commands this role may run without asking."]
-    if role.allowed_commands is None:
-        lines.append("# The role sets no command allowlist, so there are no rules to add.")
-    for pattern in role.allowed_commands or []:
-        prefix = " ".join(pattern.split())
-        if prefix.endswith(" *"):
-            prefix = prefix[:-2]
-        try:
-            words = shlex.split(prefix)
-        except ValueError:
-            words = []
-        if not words or any("*" in word for word in words):
-            lines.append(f"# Not a fixed prefix, so Orin checks it after the run: {pattern}")
-            continue
-        lines.append(
-            "prefix_rule(\n"
-            f"    pattern = {json.dumps(words)},\n"
-            '    decision = "allow",\n'
-            f"    justification = {json.dumps(f'Allowed for the Orin {role.name} role')},\n"
-            ")"
-        )
+    if role.allowed_commands is not None:
+        # A Codex rule marked "allow" runs its command outside the sandbox, which would loosen
+        # the role, so Orin prints none: commands stay in the sandbox and Orin checks them.
+        lines += [
+            "# Codex runs commands in its sandbox. Orin checks each reported command",
+            f"# against the role's allowed commands: {', '.join(role.allowed_commands) or 'none'}",
+        ]
     return "\n".join(lines) + "\n"

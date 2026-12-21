@@ -9,7 +9,6 @@ from orin.guardrails import (
     breaches,
     claude_settings,
     codex_config,
-    codex_rules,
     command_allowed,
     path_allowed,
 )
@@ -152,14 +151,30 @@ def test_codex_config_is_valid_toml_with_the_right_sandbox():
     assert "src/**" in codex_config(Role("coding", allowed_paths=["src/**"]))
 
 
-def test_codex_rules_turn_fixed_commands_into_prefix_rules():
-    rules = codex_rules(
-        Role("coding", allowed_commands=["npm test", "git diff *", "git * HEAD", "'unclosed"])
+def test_codex_config_adds_no_allow_rules_that_would_leave_the_sandbox():
+    config = codex_config(Role("review", allowed_commands=["git diff *"], allowed_paths=[]))
+
+    assert tomllib.loads(config) == {"sandbox_mode": "read-only", "approval_policy": "on-request"}
+    assert "prefix_rule" not in config and '"allow"' not in config
+    assert "Codex runs commands in its sandbox" in config
+    assert "git diff *" in config
+    assert "allowed commands" not in codex_config(Role("research"))
+
+
+def test_claude_settings_let_a_bare_path_pattern_match_at_any_depth():
+    role = Role(
+        "docs", allowed_commands=[], allowed_paths=["*.md", "src/", "./README.md", "a/*.py"]
     )
 
-    assert 'pattern = ["npm", "test"]' in rules
-    assert 'pattern = ["git", "diff"]' in rules
-    assert rules.count("prefix_rule(") == 2
-    assert "# Not a fixed prefix, so Orin checks it after the run: git * HEAD" in rules
-    assert "# Not a fixed prefix, so Orin checks it after the run: 'unclosed" in rules
-    assert "no command allowlist" in codex_rules(Role("research"))
+    allow = claude_settings(role)["permissions"]["allow"]
+
+    assert allow == [
+        "mcp__orin",
+        "Edit(/**/*.md)",
+        "Edit(/**/src)",
+        "Edit(/README.md)",
+        "Edit(/a/*.py)",
+    ]
+    # Orin's own matcher reads them the same way.
+    assert path_allowed("docs/guide/intro.md", ["*.md"])
+    assert not path_allowed("docs/README.md", ["./README.md"])

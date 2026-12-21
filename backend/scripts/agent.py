@@ -26,7 +26,7 @@ import secrets
 
 from orin.config import get_settings
 from orin.db import PostgresStore, make_store
-from orin.guardrails import claude_settings, codex_config, codex_rules
+from orin.guardrails import claude_settings, codex_config
 from orin.handoffs import release_agent
 from orin.mcp_server import READ_SCOPE, WRITE_SCOPE, hash_token, new_token
 from orin.roles import ROLE_NAME, Role, load_roles, save_roles
@@ -96,7 +96,7 @@ async def main() -> None:
     agent_settings.add_argument("role")
     agent_settings.add_argument(
         "--only",
-        choices=["claude", "codex-config", "codex-rules"],
+        choices=["claude", "codex-config"],
         help="print just one file, ready to save",
     )
     remove_role = commands.add_parser(
@@ -201,10 +201,6 @@ async def main() -> None:
                     f"$CODEX_HOME/orin-{role.name}.config.toml, used with"
                     f" `codex --profile orin-{role.name}`",
                     codex_config(role),
-                ),
-                "codex-rules": (
-                    f".codex/rules/orin-{role.name}.rules in the repository",
-                    codex_rules(role),
                 ),
             }
             if args.only:

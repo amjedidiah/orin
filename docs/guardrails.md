@@ -26,7 +26,7 @@ So enforcement belongs on the agent's side, and Orin's job is to generate those 
 Claude Code reads permission rules from `.claude/settings.json` in the repository ([permissions](https://code.claude.com/docs/en/permissions)):
 
 - `permissions.allow` lists what runs without asking. `Bash(npm test)` allows one command and `Bash(npm run *)` a family of them. Claude Code checks each part of a command joined with `&&`, `||`, `;`, `|`, `&` or a new line on its own, and Orin splits commands the same way.
-- `Edit(/src/**)` allows file edits under `src/`. Path rules are gitignore-style; a leading `/` anchors at the folder the settings file is for.
+- `Edit(/src/**)` allows file edits under `src/`. Path rules are gitignore-style; a leading `/` anchors at the folder the settings file is for. Orin reads a pattern with no `/`, such as `*.md`, at any depth, so it prints `Edit(/**/*.md)` for it.
 - `defaultMode: "dontAsk"` refuses every call that would otherwise ask. That turns the allow list into a real allowlist, and an unattended run never stalls on a prompt.
 - `disableBypassPermissionsMode: "disable"` stops a session from switching the checks off.
 - A `PreToolUse` hook can refuse a call too, for checks a rule can't express.
@@ -39,13 +39,13 @@ Codex combines a sandbox, an approval policy and command rules ([config referenc
 
 - `sandbox_mode = "workspace-write"` keeps writes inside the workspace, and `"read-only"` allows none. The sandbox can't narrow writes to part of the workspace, such as `src/`.
 - `approval_policy = "on-request"` asks before leaving the sandbox; `"never"` refuses instead, for an unattended run.
-- A `.rules` file holds `prefix_rule(pattern = [...], decision = "allow" | "prompt" | "forbidden")`. Rules match the leading words of a command, so `npm test` also allows `npm test --watch`, and there's no default deny for commands with no rule: the sandbox is what limits them.
+- A `.rules` file holds `prefix_rule(pattern = [...], decision = "allow" | "prompt" | "forbidden")` ([rules](https://learn.chatgpt.com/docs/agent-configuration/rules.md)). Rules match the leading words of a command, so `npm test` also allows `npm test --watch`, and there's no default deny for commands with no rule: the sandbox is what limits them. A rule marked `allow` runs its command outside the sandbox without asking, so it would loosen a role (a read-only one included), and Orin prints no rules.
 - Profiles keep these per use: `codex --profile orin-coding` reads `orin-coding.config.toml`.
 
 ### Recommendation
 
 - **Orin:** keep the allowlists on the role (`allowed_commands`, `allowed_paths`), send them with each handoff, check every reported command and file against them, and flag what falls outside on the board and in the result. Print matching settings for both agents with `scripts/agent.py settings <role>`.
-- **Agent:** apply those settings. Claude Code then refuses anything else. Codex keeps writes in the workspace and runs the allowed commands without asking; a narrower path limit is Orin's check alone.
+- **Agent:** apply those settings. Claude Code then refuses anything else. Codex runs every command in its sandbox, which keeps writes in the workspace (or allows none); the command allowlist and a narrower path limit are Orin's checks after the run.
 - Patterns follow Claude Code's syntax, so one allowlist means the same in Orin and in the agent.
 
 ## 2. Preview before changes
@@ -82,7 +82,7 @@ MCP lets Orin answer the agent's tool calls and return instructions with them. I
 When the runner starts an agent for a handoff, it controls the command line, so it can apply every setting above without relying on the repository:
 
 - **Claude Code:** `claude -p --settings <file> --permission-mode dontAsk`, with the file from `scripts/agent.py settings <role> --only claude` ([CLI reference](https://code.claude.com/docs/en/cli-reference)). Values passed with `--settings` override the same keys in the repository's settings, and most lists, such as the allow list, merge with them.
-- **Codex:** `codex exec --profile orin-<role>` with the profile from `--only codex-config`, and the rules from `--only codex-rules` in the profile's rules folder. Unattended, the approval policy is `never`.
+- **Codex:** `codex exec --profile orin-<role>` with the profile from `--only codex-config`. Commands stay in the sandbox, with no `allow` rules to take them out of it. Unattended, the approval policy is `never`.
 - **Both:** the runner can report the commands and files it saw the agent use, so Orin's checks don't rest on the agent's own report alone.
 
 ## What stays out

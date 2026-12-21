@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import type { HandoffView, Turn } from '../types'
@@ -198,11 +198,10 @@ it("shows a plan waiting for the owner's yes and sends the decision with a note"
   expect(onDecide).toHaveBeenNthCalledWith(2, 'h1', true, 'Leave package.json')
 })
 
-it('flags finished work that went outside the guardrails', () => {
+it('flags work that went outside the guardrails', () => {
   const handoff: HandoffView = {
     ...HANDOFF,
-    status: 'done',
-    result: 'Fixed it',
+    status: 'over_budget',
     breaches: ['ran `curl https://example.com`, which the role allows no network for'],
   }
 
@@ -210,6 +209,42 @@ it('flags finished work that went outside the guardrails', () => {
 
   expect(screen.getByRole('note')).toHaveTextContent("Outside the role's guardrails")
   expect(screen.getByRole('note')).toHaveTextContent('curl https://example.com')
+})
+
+it("leaves the breaches to a finished result, which already lists them", () => {
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'done',
+    result: 'Fixed it\n\n**Outside the guardrails**\n- ran `curl https://example.com`',
+    breaches: ['ran `curl https://example.com`, which the role allows no network for'],
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} />)
+
+  expect(screen.queryByRole('note')).toBeNull()
+  expect(screen.getByText('Outside the guardrails')).toBeInTheDocument()
+})
+
+it('disables Approve and Reject while the decision is being sent', async () => {
+  let finish!: () => void
+  const onDecide = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'awaiting_approval',
+    approval: { state: 'pending', summary: 'Patch it', files: [], commands: [], breaches: [] },
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onDecideHandoff={onDecide} />)
+  await userEvent.click(screen.getByRole('button', { name: 'Approve' }))
+
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled()
+  await userEvent.click(screen.getByRole('button', { name: 'Reject' }))
+  expect(onDecide).toHaveBeenCalledTimes(1)
+
+  await act(async () => finish())
+
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
 })
 
 it('says when the owner rejected a plan', () => {

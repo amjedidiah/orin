@@ -63,8 +63,11 @@ type Props = {
   names: Map<string, Target>
   registerPlug?: (node: HTMLElement | null) => void
   onCancelHandoff?: (id: string) => void
-  onDecideHandoff?: (id: string, approve: boolean, note: string) => void
+  onDecideHandoff?: DecideHandoff
 }
+
+// Resolves once the decision has been sent, so the buttons stay disabled until then.
+type DecideHandoff = (id: string, approve: boolean, note: string) => void | Promise<void>
 
 function nameOf(names: Map<string, Target>, id: string) {
   const known = names.get(id)?.name
@@ -105,8 +108,8 @@ function Breaches({ items, label }: { items: string[]; label: string }) {
         {label}
       </p>
       <ul>
-        {items.map((item) => (
-          <li key={item}>{item}</li>
+        {items.map((item, i) => (
+          <li key={i}>{item}</li>
         ))}
       </ul>
     </div>
@@ -118,11 +121,23 @@ function Plan({
   onDecide,
 }: {
   handoff: HandoffView
-  onDecide?: (id: string, approve: boolean, note: string) => void
+  onDecide?: DecideHandoff
 }) {
   const [note, setNote] = useState('')
+  const [deciding, setDeciding] = useState(false)
   const noteId = useId()
   const plan = handoff.approval
+
+  async function decide(approve: boolean) {
+    if (!onDecide) return
+    setDeciding(true)
+    try {
+      await onDecide(handoff.id, approve, note.trim())
+    } finally {
+      setDeciding(false)
+    }
+  }
+
   if (!plan) return null
   if (handoff.status !== 'awaiting_approval') {
     return plan.state === 'rejected' ? (
@@ -143,7 +158,7 @@ function Plan({
         <p className="handoff-plan-list">
           <strong>Commands:</strong>{' '}
           {plan.commands.map((command, i) => (
-            <Fragment key={command}>
+            <Fragment key={i}>
               {i > 0 && ', '}
               <code>{command}</code>
             </Fragment>
@@ -167,14 +182,16 @@ function Plan({
           <button
             type="button"
             className="handoff-cancel"
-            onClick={() => onDecide(handoff.id, true, note.trim())}
+            disabled={deciding}
+            onClick={() => void decide(true)}
           >
             Approve
           </button>
           <button
             type="button"
             className="handoff-cancel"
-            onClick={() => onDecide(handoff.id, false, note.trim())}
+            disabled={deciding}
+            onClick={() => void decide(false)}
           >
             Reject
           </button>
@@ -193,7 +210,7 @@ function HandoffNote({
   handoff: HandoffView
   name: string
   onCancel?: (id: string) => void
-  onDecide?: (id: string, approve: boolean, note: string) => void
+  onDecide?: DecideHandoff
 }) {
   const unfinished = UNFINISHED.includes(handoff.status)
   return (
@@ -208,7 +225,10 @@ function HandoffNote({
         )}
       </p>
       <Plan handoff={handoff} onDecide={onDecide} />
-      <Breaches items={handoff.breaches ?? []} label="Outside the role's guardrails" />
+      {/* A finished result already lists its breaches, so the block only shows before then. */}
+      {!handoff.result && (
+        <Breaches items={handoff.breaches ?? []} label="Outside the role's guardrails" />
+      )}
       {handoff.result && (
         <>
           <AnswerMarkdown text={handoff.result} />

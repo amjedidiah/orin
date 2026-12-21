@@ -410,7 +410,7 @@ function App() {
               registerPlug={index === turns.length - 1 ? setPlug : undefined}
               onCancelHandoff={replay ? undefined : (id) => void cancel(id)}
               onDecideHandoff={
-                replay ? undefined : (id, approve, note) => void decide(id, approve, note)
+                replay ? undefined : (id, approve, note) => decide(id, approve, note)
               }
             />
           ))}

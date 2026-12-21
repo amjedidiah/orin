@@ -1,0 +1,190 @@
+"""A small HTTP client for Orin's API, with errors a person can act on."""
+
+import json
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
+
+from orin.cli.config import Config
+
+TIMEOUT = httpx.Timeout(10.0, read=120.0)
+
+DEMO_HINT = "This Orin instance doesn't allow that (it may be the public demo)."
+
+
+class OrinError(Exception):
+    """Something the person can fix; the message says what."""
+
+
+class Unreachable(OrinError):
+    """The server didn't answer at all, so a local model may stand in."""
+
+
+class OrinClient:
+    def __init__(self, config: Config, transport: httpx.BaseTransport | None = None) -> None:
+        if not config.url:
+            raise OrinError("No Orin URL. Set ORIN_URL or run `orin login`.")
+        headers = {"Authorization": f"Bearer {config.token}"} if config.token else {}
+        self.url = config.url.rstrip("/")
+        self.has_token = bool(config.token)
+        self.http = httpx.Client(
+            base_url=self.url, headers=headers, timeout=TIMEOUT, transport=transport
+        )
+
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> "OrinClient":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _check(self, response: httpx.Response) -> None:
+        if response.is_success:
+            return
+        if response.is_redirect:
+            raise OrinError(
+                f"Orin returned a redirect ({response.status_code}). "
+                "Check ORIN_URL and whether the deployment requires separate access."
+            )
+        if response.status_code == 401 and not self.has_token:
+            raise OrinError(
+                "This Orin instance needs an owner token. Make one with "
+                "`scripts/owner_token.py add`, then run `orin login` or set ORIN_TOKEN."
+            )
+        if response.status_code == 401:
+            raise OrinError(
+                "Orin refused the token. Make one with `scripts/owner_token.py add`, "
+                "then run `orin login` or set ORIN_TOKEN."
+            )
+        if response.status_code == 403:
+            raise OrinError(DEMO_HINT)
+        if response.status_code == 429:
+            raise OrinError("Orin is rate limiting this client. Try again in a little while.")
+        try:
+            detail = response.json().get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+        # The public demo hides the owner's agents and handoffs behind a bare 404.
+        path = response.request.url.path
+        if (
+            response.status_code == 404
+            and detail == "not found"
+            and path.startswith(("/api/agents", "/api/handoffs"))
+        ):
+            raise OrinError(DEMO_HINT)
+        if isinstance(detail, list):
+            detail = "; ".join(str(item.get("msg", item)) for item in detail)
+        raise OrinError(f"Orin answered {response.status_code}: {detail or response.text[:200]}")
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            response = self.http.request(method, path, **kwargs)
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        self._check(response)
+        try:
+            return response.json()
+        except ValueError as error:
+            raise OrinError("Orin did not return JSON. Check ORIN_URL.") from error
+
+    def chat(self, message: str) -> Iterator[dict[str, Any]]:
+        """Orin's server-sent events for one call, as they arrive."""
+        try:
+            with self.http.stream("POST", "/api/chat", json={"message": message}) as response:
+                if not response.is_success:
+                    response.read()
+                    self._check(response)
+                for line in response.iter_lines():
+                    if data := _sse_data(line):
+                        event = json.loads(data)
+                        yield event
+                        if event["type"] == "done":
+                            return
+                raise OrinError("Orin closed the response before the answer finished.")
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            # Nothing was answered yet, so a local model can still step in.
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        except httpx.TransportError as error:
+            raise OrinError(f"The connection to Orin broke off ({error}).") from error
+
+    def create_handoff(self, task: str, agent_id: str | None) -> dict[str, Any]:
+        body: dict[str, Any] = {"task": task, "reason": "handed off from the orin cli"}
+        if agent_id:
+            body["agent_id"] = agent_id
+        return self._request("POST", "/api/handoffs", json=body)
+
+    def handoff(self, handoff_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/handoffs/{handoff_id}")
+
+    def handoffs(self, statuses: list[str]) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/handoffs", params=[("status", s) for s in statuses])
+
+    def agents(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/agents")
+
+    def check_access(self) -> None:
+        """Raise unless this URL and token can read the owner's data."""
+        self._request("GET", "/api/history", params={"limit": 1})
+
+
+def _sse_data(line: str) -> str | None:
+    """The data field of one server-sent event line; the space after the colon is optional."""
+    if not line.startswith("data:"):
+        return None
+    return line.removeprefix("data:").removeprefix(" ")
+
+
+def local_answer(
+    config: Config, prompt: str, transport: httpx.BaseTransport | None = None
+) -> Iterator[str]:
+    """Stream an answer from the configured local model (OpenAI-compatible chat API)."""
+    assert config.local_model_url and config.local_model
+    body = {
+        "model": config.local_model,
+        "stream": True,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    url = config.local_model_url.rstrip("/") + "/chat/completions"
+    try:
+        with (
+            httpx.Client(timeout=TIMEOUT, transport=transport) as http,
+            http.stream("POST", url, json=body) as response,
+        ):
+            if response.is_redirect:
+                raise OrinError(
+                    f"The local model returned a redirect ({response.status_code}). "
+                    "Check ORIN_LOCAL_MODEL_URL."
+                )
+            if not response.is_success:
+                response.read()
+                raise OrinError(
+                    f"The local model at {config.local_model_url} answered "
+                    f"{response.status_code}: {response.text[:200]}"
+                )
+            for line in response.iter_lines():
+                data = _sse_data(line)
+                if not data:
+                    continue
+                if data == "[DONE]":
+                    return
+                try:
+                    choices = json.loads(data).get("choices") or []
+                except (ValueError, AttributeError) as error:
+                    raise OrinError(
+                        f"The local model at {config.local_model_url} did not stream a chat "
+                        "completion. Check ORIN_LOCAL_MODEL_URL."
+                    ) from error
+                if choices:
+                    choice = choices[0]
+                    if text := (choice.get("delta") or {}).get("content"):
+                        yield text
+                    if choice.get("finish_reason"):
+                        return
+            raise OrinError("The local model closed the response before the answer finished.")
+    except httpx.TransportError as error:
+        raise OrinError(
+            f"Can't reach the local model at {config.local_model_url} either ({error})."
+        ) from error

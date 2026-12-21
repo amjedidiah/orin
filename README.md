@@ -131,7 +131,7 @@ Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up 
 
 ## Schedule jobs
 
-A job is a prompt Orin runs on a schedule, such as "every weekday at 9, summarize my open pull requests". Add, pause, run and delete jobs from **Jobs** on the board, or with the owner API at `/api/jobs`. Schedules use cron's five fields and are read in the job's time zone. Each run's answer is saved in your history, and a job can also send it to Telegram or hand the prompt to one of your agents instead.
+A job is a prompt Orin runs on a schedule, such as "every weekday at 9, summarize my open pull requests". Add, pause, run and delete jobs from **Jobs** on the board, or with the owner API at `/api/jobs`. Schedules use cron's five fields and are read in the job's time zone. Each run's answer is saved in your history, and a job can also send it to Telegram or hand the prompt to one of your agents instead. A Telegram job sends one message a run: the answer, or, when the run hands work to an agent, how that work ended.
 
 A scheduler runs due jobs by calling `/api/cron/jobs` with `Authorization: Bearer $CRON_SECRET`. Each schedule slot runs once, however often the route is called. On Vercel, set `CRON_SECRET` and `vercel.json` calls the route once a day, the most Vercel's Hobby plan allows. On a Pro plan, or anywhere else, call it more often for jobs that run more than once a day:
 

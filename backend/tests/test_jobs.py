@@ -28,7 +28,7 @@ from orin.jobs import (
     update_job,
 )
 from orin.main import app
-from orin.telegram import Telegram, handoff_key
+from orin.telegram import Telegram, handoff_finished, handoff_key
 
 SECRET = "synthetic-cron-secret"
 CREATED = datetime(2026, 12, 1, tzinfo=UTC)
@@ -204,6 +204,7 @@ async def test_a_telegram_job_routed_to_an_agent_reports_its_result(
 
     [handoff] = await store.list_handoffs(None, 10)
     assert await store.kv_get(handoff_key(handoff.id)) == "42"
+    assert sent == []  # the handoff's result is the run's one message
 
 
 async def test_a_job_for_an_agent_shows_its_handoff_on_the_board(orchestrator: Orchestrator):
@@ -227,6 +228,12 @@ async def test_a_job_for_a_missing_agent_records_why(orchestrator: Orchestrator)
     [run] = await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
 
     assert (run.ok, run.summary) == (False, "Not handed off: no agent gone")
+    [conversation] = await orchestrator.store.recent_conversations(1)
+    assert conversation.id == run.conversation_id
+    assert conversation.prompt == "Summarize my open pull requests"
+    assert conversation.response == "Not handed off: no agent gone"
+    [step] = conversation.steps
+    assert (step["target"], step["error"]) == ("agent:gone", "Not handed off: no agent gone")
 
 
 @pytest.fixture
@@ -254,6 +261,34 @@ async def test_a_telegram_job_sends_one_message_per_run(
     await run_due_jobs(orchestrator, at("2026-12-16T09:06"))
 
     assert sent == ["Scheduled: Morning summary\n\nHello from Spark"]
+
+
+async def test_a_telegram_job_for_an_agent_sends_one_message_once_it_finishes(
+    orchestrator: Orchestrator, sent: list[str]
+):
+    store = orchestrator.store
+    await store.create_agent("codex", "Codex", "hash-codex", ["read", "write"], [])
+    await save_jobs(store, [job(agent_id="codex", telegram=True)])
+
+    [run] = await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
+
+    assert run.handoff_id is not None
+    assert sent == []
+    done = await store.complete_handoff("codex", run.handoff_id, "Two PRs need you")
+    assert done is not None
+    await handoff_finished(store, orchestrator.settings, done)
+    await handoff_finished(store, orchestrator.settings, done)
+    assert sent == ["Done: Summarize my open pull requests\n\nTwo PRs need you"]
+
+
+async def test_a_telegram_job_whose_agent_is_missing_says_so_at_once(
+    orchestrator: Orchestrator, sent: list[str]
+):
+    await save_jobs(orchestrator.store, [job(agent_id="gone", telegram=True)])
+
+    await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
+
+    assert sent == ["Scheduled: Morning summary\n\nNot handed off: no agent gone"]
 
 
 # --- routes

@@ -102,6 +102,31 @@ it('pauses, runs and deletes a job', async () => {
   expect(await screen.findByText('No jobs yet.')).toBeInTheDocument()
 })
 
+it("disables a job's buttons while its request runs", async () => {
+  let finish: (reply: Response) => void = () => {}
+  const server = vi.fn((url: string, init: RequestInit = {}) => {
+    if ((init.method ?? 'GET') === 'GET' && url === '/api/jobs')
+      return Promise.resolve(new Response(JSON.stringify([JOB]), { status: 200 }))
+    return new Promise<Response>((resolve) => {
+      finish = resolve
+    })
+  })
+  vi.stubGlobal('fetch', server)
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Run now' }))
+  for (const name of ['Run now', 'Pause', 'Delete']) {
+    expect(screen.getByRole('button', { name })).toBeDisabled()
+  }
+  await userEvent.click(screen.getByRole('button', { name: 'Run now' }))
+  expect(server.mock.calls.filter(([, i]) => i?.method === 'POST')).toHaveLength(1)
+
+  const run = { slot: 's', ran_at: '2026-12-16T08:00:00+00:00', ok: true, summary: 'Done now', conversation_id: null, handoff_id: null, sent_to_telegram: false }
+  finish(new Response(JSON.stringify(run), { status: 200 }))
+  expect(await screen.findByText(/Done now/)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Run now' })).toBeEnabled()
+})
+
 it('hands a lost session back to the board', async () => {
   stub(() => ({ status: 401 }))
   const { onLocked } = open()

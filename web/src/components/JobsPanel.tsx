@@ -46,6 +46,8 @@ export function JobsPanel({ onClose, onLocked }: Props) {
   const [load, setLoad] = useState<Load>({ state: 'loading' })
   const [status, setStatus] = useState('')
   const [error, setError] = useState<string | null>(null)
+  // The job whose request is running, so its buttons can't start a second one.
+  const [busyId, setBusyId] = useState<string | null>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
 
   const refresh = useCallback(async () => {
@@ -74,8 +76,13 @@ export function JobsPanel({ onClose, onLocked }: Props) {
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  async function change(work: () => Promise<(jobs: Job[]) => Job[]>, done: string) {
+  async function change(
+    work: () => Promise<(jobs: Job[]) => Job[]>,
+    done: string,
+    jobId?: string,
+  ) {
     setError(null)
+    if (jobId) setBusyId(jobId)
     try {
       const apply = await work()
       setLoad((current) =>
@@ -92,6 +99,8 @@ export function JobsPanel({ onClose, onLocked }: Props) {
       else if (failure instanceof NotFound) setError('That job is already gone. Reload to see.')
       else setError(FAILED)
       return false
+    } finally {
+      if (jobId) setBusyId(null)
     }
   }
 
@@ -159,12 +168,13 @@ export function JobsPanel({ onClose, onLocked }: Props) {
                       <button
                         type="button"
                         className="text-button"
+                        disabled={busyId === job.id}
                         onClick={() =>
                           void change(async () => {
                             const run = await runJob(job.id)
                             return (jobs) =>
                               jobs.map((j) => (j.id === job.id ? { ...j, last_run: run } : j))
-                          }, `Ran ${job.name}.`)
+                          }, `Ran ${job.name}.`, job.id)
                         }
                       >
                         Run now
@@ -172,10 +182,12 @@ export function JobsPanel({ onClose, onLocked }: Props) {
                       <button
                         type="button"
                         className="text-button"
+                        disabled={busyId === job.id}
                         onClick={() =>
                           void change(
                             async () => replace(await pauseJob(job.id, !job.paused)),
                             `${job.paused ? 'Resumed' : 'Paused'} ${job.name}.`,
+                            job.id,
                           )
                         }
                       >
@@ -184,11 +196,12 @@ export function JobsPanel({ onClose, onLocked }: Props) {
                       <button
                         type="button"
                         className="text-button danger"
+                        disabled={busyId === job.id}
                         onClick={() =>
                           void change(async () => {
                             await deleteJob(job.id)
                             return (jobs) => jobs.filter((j) => j.id !== job.id)
-                          }, `Deleted ${job.name}.`)
+                          }, `Deleted ${job.name}.`, job.id)
                         }
                       >
                         Delete

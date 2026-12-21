@@ -250,43 +250,49 @@ async def run_job(orchestrator: Orchestrator, job: Job, slot: datetime) -> Run:
     heading = f"Scheduled: {job.name}"
     conversation_id: str | None = None
     handoff_id: str | None = None
+    # A handoff registered for Telegram gets its one message from handoff_finished.
+    told_later = False
     if job.agent_id is not None:
         try:
             handoff = await hand_off(store, job.prompt, heading, agent_id=job.agent_id)
         except NoAgent as error:
             ok, text = False, f"Not handed off: {error}"
+            step = StepResult(target=f"{AGENT_PREFIX}{job.agent_id}", error=text)
         else:
             handoff_id = handoff.id
             agent = await store.agent(handoff.agent_id)
             name = agent.name if agent else handoff.agent_id
             ok, text = True, f"Handed to {name}. Its result will show in Orin."
-            # Saved like a chat turn, so the handoff shows on the board.
             step = StepResult(
                 target=f"{AGENT_PREFIX}{handoff.agent_id}",
                 served_by=name,
                 output=f"Handed to {name}.",
                 handoff_id=handoff.id,
             )
-            conversation_id = uuid.uuid4().hex
-            route = {
-                "target": step.target,
-                "reason": heading,
-                "alternatives": [],
-                "steps": [{"target": step.target, "instruction": job.prompt}],
-                "routed_by": "default",
-            }
-            await store.save_conversation(
-                conversation_id, job.prompt, step.output, route, [step.record()]
-            )
-            if job.telegram and settings.telegram_owner_id is not None:
-                # handoff_finished messages the owner once the agent finishes.
-                await store.kv_set(handoff_key(handoff.id), str(settings.telegram_owner_id))
+        # Saved like a chat turn, so every run shows in history and a handoff on the board.
+        conversation_id = uuid.uuid4().hex
+        route = {
+            "target": step.target,
+            "reason": heading,
+            "alternatives": [],
+            "steps": [{"target": step.target, "instruction": job.prompt}],
+            "routed_by": "default",
+        }
+        await store.save_conversation(
+            conversation_id, job.prompt, step.output or text, route, [step.record()]
+        )
+        if handoff_id and job.telegram and settings.telegram_owner_id is not None:
+            # handoff_finished messages the owner once the agent finishes.
+            await store.kv_set(handoff_key(handoff_id), str(settings.telegram_owner_id))
+            told_later = True
     else:
         owner = settings.telegram_owner_id if job.telegram else None
 
         async def tell_when_done(routed_id: str, _name: str) -> None:
+            nonlocal told_later
             # handoff_finished messages the owner once the agent finishes.
             await store.kv_set(handoff_key(routed_id), str(owner))
+            told_later = True
 
         reply = await gather_reply(
             orchestrator, job.prompt, on_handoff=tell_when_done if owner is not None else None
@@ -296,7 +302,7 @@ async def run_job(orchestrator: Orchestrator, job: Job, slot: datetime) -> Run:
             text += f"\n\n({len(reply.images)} image(s) in Orin)"
         ok, conversation_id = not reply.failed, reply.conversation_id
     sent = False
-    if job.telegram:
+    if job.telegram and not told_later:
         # Telegram's servers see this too, so secrets stay out of it.
         sent = await notify(settings, settings.redactor.text(f"{heading}\n\n{text}"))
     run = Run(

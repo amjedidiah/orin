@@ -1,4 +1,5 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { createRef } from 'react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { parseProfile, profileToText } from '../memory'
@@ -41,8 +42,8 @@ function withMemory(memory: Memory, extra?: Extra) {
 function open(props: Partial<Parameters<typeof MemoryPanel>[0]> = {}) {
   const onClose = vi.fn()
   const onLocked = vi.fn()
-  render(<MemoryPanel onClose={onClose} onLocked={onLocked} {...props} />)
-  return { onClose, onLocked }
+  const view = render(<MemoryPanel onClose={onClose} onLocked={onLocked} {...props} />)
+  return { onClose, onLocked, unmount: view.unmount }
 }
 
 it('shows loading, then the profile and facts by kind', async () => {
@@ -197,10 +198,111 @@ it('closes on Escape and from the close button', async () => {
   withMemory({ profile: {}, facts: [] })
   const { onClose } = open()
 
-  await userEvent.keyboard('{Escape}')
+  // A modal dialog turns Escape into a cancel event.
+  const cancel = new Event('cancel', { cancelable: true })
+  fireEvent(screen.getByRole('dialog', { name: 'What Orin remembers' }), cancel)
   await userEvent.click(screen.getByRole('button', { name: 'Close memory' }))
 
+  expect(cancel.defaultPrevented).toBe(true)
   expect(onClose).toHaveBeenCalledTimes(2)
+})
+
+it('opens as a modal and gives focus back to its opener on close', async () => {
+  withMemory({ profile: {}, facts: [] })
+  const showModal = vi.spyOn(HTMLDialogElement.prototype, 'showModal')
+  const close = vi.spyOn(HTMLDialogElement.prototype, 'close')
+  const opener = document.createElement('button')
+  document.body.append(opener)
+  const returnFocus = createRef<HTMLElement>()
+  returnFocus.current = opener
+  const { unmount } = open({ returnFocus })
+
+  expect(showModal).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('heading', { name: 'What Orin remembers' })).toHaveFocus()
+  unmount()
+
+  expect(close).toHaveBeenCalledTimes(1)
+  expect(opener).toHaveFocus()
+  opener.remove()
+  showModal.mockRestore()
+  close.mockRestore()
+})
+
+it('removes a fact another client already deleted', async () => {
+  withMemory({ profile: {}, facts: [NOTE, TASK] }, (method) =>
+    method === 'DELETE' ? { status: 404 } : undefined,
+  )
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete: prefers aisle seats' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Delete' }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('That fact was already deleted.')
+  expect(screen.queryByText('prefers aisle seats')).toBeNull()
+  expect(screen.getByText('renew the passport')).toBeInTheDocument()
+})
+
+it('removes a fact whose edit finds it already deleted', async () => {
+  withMemory({ profile: {}, facts: [NOTE] }, (method) =>
+    method === 'PATCH' ? { status: 404 } : undefined,
+  )
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit: prefers aisle seats' }))
+  await userEvent.type(screen.getByLabelText('Edit fact'), ' and quiet')
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('That fact was already deleted.')
+  expect(screen.queryByLabelText('Edit fact')).toBeNull()
+  expect(screen.getByText('No notes yet.')).toBeInTheDocument()
+})
+
+it('announces the same result again for a repeated action', async () => {
+  let n = 0
+  withMemory({ profile: {}, facts: [] }, (method, path, body) =>
+    method === 'POST' && path === '/api/memory/facts'
+      ? { status: 201, body: { ...NOTE, id: `n${++n}`, text: (body as { text: string }).text } }
+      : undefined,
+  )
+  open()
+  const field = await screen.findByLabelText('Something Orin should remember')
+  const live = screen.getByRole('status')
+
+  await userEvent.type(field, 'first')
+  await userEvent.click(screen.getByRole('button', { name: 'Remember' }))
+  await screen.findByText('first')
+  const firstMessage = live.firstElementChild
+  await userEvent.type(field, 'second')
+  await userEvent.click(screen.getByRole('button', { name: 'Remember' }))
+  await screen.findByText('second')
+
+  expect(live).toHaveTextContent('Remembered.')
+  expect(live.firstElementChild).not.toBe(firstMessage)
+})
+
+it('clears a profile error when the edit is cancelled', async () => {
+  withMemory({ profile: { name: 'Sam' }, facts: [] })
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit profile' }))
+  await userEvent.type(screen.getByLabelText(/per line/), '{enter}just a name')
+  await userEvent.click(screen.getByRole('button', { name: 'Save profile' }))
+  expect(screen.getByText('Line 2 needs the form "key: value".')).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Edit profile' }))
+
+  expect(screen.queryByText(/needs the form/)).toBeNull()
+  expect(screen.getByLabelText(/per line/)).not.toHaveAttribute('aria-invalid')
+  expect(screen.getByLabelText(/per line/)).toHaveValue('name: Sam')
+})
+
+it('says deleting removes a fact from shared memory, not from past conversations', async () => {
+  withMemory({ profile: {}, facts: [NOTE] })
+  open()
+
+  expect(await screen.findByText(/past conversations may still mention it/)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Delete: prefers aisle seats' }))
+  expect(screen.getByText('Delete from shared memory?')).toBeInTheDocument()
 })
 
 it('round-trips profile text', () => {
@@ -212,4 +314,14 @@ it('round-trips profile text', () => {
 
 it('refuses profile keys that the text form cannot hold', () => {
   expect(parseProfile('# note: x')).toEqual({ error: "Line 1: a key can't start with #." })
+})
+
+it('keeps a __proto__ key as an ordinary profile entry', () => {
+  const parsed = parseProfile('__proto__: kept\nname: Sam')
+
+  expect('profile' in parsed && Object.entries(parsed.profile)).toEqual([
+    ['__proto__', 'kept'],
+    ['name', 'Sam'],
+  ])
+  expect('profile' in parsed && JSON.stringify(parsed.profile)).toBe('{"__proto__":"kept","name":"Sam"}')
 })

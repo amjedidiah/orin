@@ -8,7 +8,8 @@ export function profileToText(profile: Record<string, string>): string {
 export type ParsedProfile = { profile: Record<string, string> } | { error: string }
 
 export function parseProfile(text: string): ParsedProfile {
-  const profile: Record<string, string> = {}
+  // No prototype, so a key such as `__proto__` is kept as an ordinary entry.
+  const profile: Record<string, string> = Object.create(null)
   const lines = text.split('\n')
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim()

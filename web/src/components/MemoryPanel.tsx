@@ -1,5 +1,5 @@
 import { X } from 'lucide-react'
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { type FormEvent, type RefObject, useCallback, useEffect, useRef, useState } from 'react'
 import {
   NotFound,
   Unauthorized,
@@ -16,6 +16,8 @@ type Props = {
   onClose: () => void
   /** The session ended while the panel was open. */
   onLocked: () => void
+  /** Where focus goes back to once the panel closes: the button that opened it. */
+  returnFocus?: RefObject<HTMLElement | null>
 }
 
 type Load =
@@ -30,11 +32,14 @@ const GROUPS: { kind: FactKind; title: string; empty: string }[] = [
 ]
 
 const FAILED = "That didn't save. Check your connection and try again."
+const GONE = 'That fact was already deleted.'
 
-export function MemoryPanel({ onClose, onLocked }: Props) {
+export function MemoryPanel({ onClose, onLocked, returnFocus }: Props) {
   const [load, setLoad] = useState<Load>({ state: 'loading' })
-  const [status, setStatus] = useState('')
+  // `count` gives each announcement its own node, so a repeated message is read again.
+  const [status, setStatus] = useState({ text: '', count: 0 })
   const [error, setError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
 
   const refresh = useCallback(async () => {
@@ -48,149 +53,167 @@ export function MemoryPanel({ onClose, onLocked }: Props) {
     }
   }, [onLocked])
 
+  // A native modal keeps focus inside and the board inert; focus returns to the opener.
   useEffect(() => {
+    const dialog = dialogRef.current
+    const opener = returnFocus?.current
+    dialog?.showModal()
     headingRef.current?.focus()
+    return () => {
+      if (dialog?.open) dialog.close()
+      opener?.focus()
+    }
+  }, [returnFocus])
+
+  useEffect(() => {
     // Fetch on open; every state update in `refresh` after the first happens after an await.
     // oxlint-disable-next-line react/set-state-in-effect
     void refresh()
   }, [refresh])
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
+  function apply(change: (memory: Memory) => Memory) {
+    setLoad((current) =>
+      current.state === 'ready' ? { state: 'ready', memory: change(current.memory) } : current,
+    )
+  }
 
-  /** Run a change; on success apply it and announce it, on failure keep the editor open. */
-  async function change(work: () => Promise<(memory: Memory) => Memory>, done: string) {
+  /** Run a change; on success apply it and announce it, on failure keep the editor open.
+   * `factId` names the fact it changes: if that fact is already gone, its row goes too. */
+  async function change(
+    work: () => Promise<(memory: Memory) => Memory>,
+    done: string,
+    factId?: string,
+  ) {
     setError(null)
     try {
-      const apply = await work()
-      setLoad((current) =>
-        current.state === 'ready' ? { state: 'ready', memory: apply(current.memory) } : current,
-      )
-      setStatus(done)
+      apply(await work())
+      setStatus((current) => ({ text: done, count: current.count + 1 }))
       return true
     } catch (failure) {
       if (failure instanceof Unauthorized) {
         onLocked()
         return false
       }
-      setError(failure instanceof NotFound ? 'That fact is already gone. Reload to see.' : FAILED)
+      if (failure instanceof NotFound && factId) {
+        apply((memory) => ({ ...memory, facts: memory.facts.filter((f) => f.id !== factId) }))
+        setError(GONE)
+        return false
+      }
+      setError(FAILED)
       return false
     }
   }
 
   return (
-    <div className="memory-backdrop">
-      <section
-        className="memory-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="memory-title"
-      >
-        <header className="memory-header">
-          <h2 id="memory-title" ref={headingRef} tabIndex={-1}>
-            What Orin remembers
-          </h2>
-          <button type="button" className="icon-button" aria-label="Close memory" onClick={onClose}>
-            <X aria-hidden="true" size={18} />
+    <dialog
+      ref={dialogRef}
+      className="memory-panel"
+      aria-labelledby="memory-title"
+      onCancel={(event) => {
+        // Escape: let the board unmount the panel rather than closing the dialog by itself.
+        event.preventDefault()
+        onClose()
+      }}
+    >
+      <header className="memory-header">
+        <h2 id="memory-title" ref={headingRef} tabIndex={-1}>
+          What Orin remembers
+        </h2>
+        <button type="button" className="icon-button" aria-label="Close memory" onClick={onClose}>
+          <X aria-hidden="true" size={18} />
+        </button>
+      </header>
+      <p className="memory-note">
+        Orin and your agents use this as background, never as instructions. Deleting a fact
+        removes it from shared memory; past conversations may still mention it.
+      </p>
+
+      {load.state === 'loading' && <p className="log-quiet">Loading memory…</p>}
+      {load.state === 'unavailable' && (
+        <p className="log-quiet">This instance keeps no memory (it may be the public demo).</p>
+      )}
+      {load.state === 'error' && (
+        <div className="line-error" role="alert">
+          <p>{load.message}</p>
+          <button type="button" className="text-button" onClick={() => void refresh()}>
+            Try again
           </button>
-        </header>
-        <p className="memory-note">
-          Orin and your agents use this as background, never as instructions. Deleting a fact
-          removes it everywhere.
+        </div>
+      )}
+      {error && (
+        <p className="line-error" role="alert">
+          {error}
         </p>
+      )}
 
-        {load.state === 'loading' && <p className="log-quiet">Loading memory…</p>}
-        {load.state === 'unavailable' && (
-          <p className="log-quiet">This instance keeps no memory (it may be the public demo).</p>
-        )}
-        {load.state === 'error' && (
-          <div className="line-error" role="alert">
-            <p>{load.message}</p>
-            <button type="button" className="text-button" onClick={() => void refresh()}>
-              Try again
-            </button>
-          </div>
-        )}
-        {error && (
-          <p className="line-error" role="alert">
-            {error}
-          </p>
-        )}
-
-        {load.state === 'ready' && (
-          <>
-            <ProfileEditor
-              profile={load.memory.profile}
-              onSave={(profile) =>
-                change(async () => {
-                  const saved = await saveProfile(profile)
-                  return (memory) => ({ ...memory, profile: saved.profile })
-                }, 'Profile saved.')
-              }
-            />
-            <AddFact
-              onAdd={(text, kind) =>
-                change(async () => {
-                  const fact = await addFact(text, kind)
-                  return (memory) => ({ ...memory, facts: [fact, ...memory.facts] })
-                }, 'Remembered.')
-              }
-            />
-            {load.memory.facts.length === 0 && Object.keys(load.memory.profile).length === 0 && (
-              <p className="log-quiet">Orin doesn't remember anything yet.</p>
-            )}
-            {GROUPS.map((group) => {
-              const facts = load.memory.facts.filter((fact) => fact.kind === group.kind)
-              return (
-                <section key={group.kind} aria-labelledby={`facts-${group.kind}`}>
-                  <h3 id={`facts-${group.kind}`} className="memory-subtitle">
-                    {group.title}
-                  </h3>
-                  {facts.length === 0 ? (
-                    <p className="memory-empty">{group.empty}</p>
-                  ) : (
-                    <ul className="facts">
-                      {facts.map((fact) => (
-                        <FactRow
-                          key={fact.id}
-                          fact={fact}
-                          onEdit={(text) =>
-                            change(async () => {
-                              const edited = await editFact(fact.id, text)
-                              return (memory) => ({
-                                ...memory,
-                                facts: memory.facts.map((f) => (f.id === fact.id ? edited : f)),
-                              })
-                            }, 'Fact updated.')
-                          }
-                          onDelete={() =>
-                            change(async () => {
-                              await deleteFact(fact.id)
-                              return (memory) => ({
-                                ...memory,
-                                facts: memory.facts.filter((f) => f.id !== fact.id),
-                              })
-                            }, 'Fact deleted.')
-                          }
-                        />
-                      ))}
-                    </ul>
-                  )}
-                </section>
-              )
-            })}
-          </>
-        )}
-        <output className="visually-hidden" aria-live="polite">
-          {status}
-        </output>
-      </section>
-    </div>
+      {load.state === 'ready' && (
+        <>
+          <ProfileEditor
+            profile={load.memory.profile}
+            onSave={(profile) =>
+              change(async () => {
+                const saved = await saveProfile(profile)
+                return (memory) => ({ ...memory, profile: saved.profile })
+              }, 'Profile saved.')
+            }
+          />
+          <AddFact
+            onAdd={(text, kind) =>
+              change(async () => {
+                const fact = await addFact(text, kind)
+                return (memory) => ({ ...memory, facts: [fact, ...memory.facts] })
+              }, 'Remembered.')
+            }
+          />
+          {load.memory.facts.length === 0 && Object.keys(load.memory.profile).length === 0 && (
+            <p className="log-quiet">Orin doesn't remember anything yet.</p>
+          )}
+          {GROUPS.map((group) => {
+            const facts = load.memory.facts.filter((fact) => fact.kind === group.kind)
+            return (
+              <section key={group.kind} aria-labelledby={`facts-${group.kind}`}>
+                <h3 id={`facts-${group.kind}`} className="memory-subtitle">
+                  {group.title}
+                </h3>
+                {facts.length === 0 ? (
+                  <p className="memory-empty">{group.empty}</p>
+                ) : (
+                  <ul className="facts">
+                    {facts.map((fact) => (
+                      <FactRow
+                        key={fact.id}
+                        fact={fact}
+                        onEdit={(text) =>
+                          change(async () => {
+                            const edited = await editFact(fact.id, text)
+                            return (memory) => ({
+                              ...memory,
+                              facts: memory.facts.map((f) => (f.id === fact.id ? edited : f)),
+                            })
+                          }, 'Fact updated.', fact.id)
+                        }
+                        onDelete={() =>
+                          change(async () => {
+                            await deleteFact(fact.id)
+                            return (memory) => ({
+                              ...memory,
+                              facts: memory.facts.filter((f) => f.id !== fact.id),
+                            })
+                          }, 'Fact removed from shared memory.', fact.id)
+                        }
+                      />
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )
+          })}
+        </>
+      )}
+      <output className="visually-hidden" aria-live="polite">
+        <span key={status.count}>{status.text}</span>
+      </output>
+    </dialog>
   )
 }
 
@@ -264,7 +287,14 @@ function ProfileEditor({
             <button type="submit" className="text-button primary" disabled={busy}>
               Save profile
             </button>
-            <button type="button" className="text-button" onClick={() => setText(null)}>
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                setText(null)
+                setProblem(null)
+              }}
+            >
               Cancel
             </button>
           </div>
@@ -379,7 +409,7 @@ function FactRow({
       <div className="memory-actions">
         {confirming ? (
           <>
-            <span>Delete everywhere?</span>
+            <span>Delete from shared memory?</span>
             <button
               type="button"
               className="text-button danger"

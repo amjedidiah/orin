@@ -62,6 +62,7 @@ function App() {
   const [unlocking, setUnlocking] = useState(false)
   const [sessionRequired, setSessionRequired] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
+  const memoryButtonRef = useRef<HTMLButtonElement>(null)
   const line = useRef<Line>(LIVE_LINE)
 
   const boardRef = useRef<HTMLDivElement>(null)
@@ -280,6 +281,9 @@ function App() {
   const socket = patched ? (sockets[patched] ?? null) : null
   const patchKey = lastTurn ? `${lastTurn.key}:${patched}` : ''
 
+  // Any lock closes the memory panel, so it doesn't reopen by itself after the next unlock.
+  if (lock !== 'open' && memoryOpen) setMemoryOpen(false)
+
   if (lock !== 'open') {
     return (
       <main className="board board-locked">
@@ -303,6 +307,7 @@ function App() {
         onLock={sessionRequired ? () => void lockBoard() : undefined}
         lockDisabled={busy}
         onMemory={replay ? undefined : () => setMemoryOpen(true)}
+        memoryRef={memoryButtonRef}
       />
 
       <main className="exchange">
@@ -348,7 +353,7 @@ function App() {
       </main>
 
       {memoryOpen && (
-        <MemoryPanel onClose={closeMemory} onLocked={memoryLocked} />
+        <MemoryPanel onClose={closeMemory} onLocked={memoryLocked} returnFocus={memoryButtonRef} />
       )}
       <Cord boardRef={boardRef} logRef={logRef} socket={socket} plug={plug} patchKey={patchKey} />
       <output className="visually-hidden" aria-live="polite">

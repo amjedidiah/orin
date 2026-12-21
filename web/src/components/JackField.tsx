@@ -1,5 +1,5 @@
 import { BookOpen, Lock } from 'lucide-react'
-import { useEffect, useRef } from 'react'
+import { type Ref, useEffect, useRef } from 'react'
 import type { Target } from '../types'
 
 type Props = {
@@ -11,6 +11,7 @@ type Props = {
   lockDisabled?: boolean
   /** Opens the memory editor. Absent where there is no owner memory to show. */
   onMemory?: () => void
+  memoryRef?: Ref<HTMLButtonElement>
 }
 
 export function JackField({
@@ -20,6 +21,7 @@ export function JackField({
   onLock,
   lockDisabled,
   onMemory,
+  memoryRef,
 }: Props) {
   const fieldRef = useRef<HTMLElement>(null)
 
@@ -79,6 +81,7 @@ export function JackField({
       {onMemory && (
         <button
           type="button"
+          ref={memoryRef}
           className="lock-board memory-button"
           aria-label="Memory"
           onClick={onMemory}

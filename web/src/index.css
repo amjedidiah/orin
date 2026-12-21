@@ -938,25 +938,34 @@ details[open] > summary .summary-chevron {
   margin-top: 0.5rem;
 }
 
-.memory-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 20;
-  display: grid;
-  place-items: center;
-  padding: 1rem;
-  background: rgb(20 16 10 / 0.45);
-}
-
 .memory-panel {
-  width: min(40rem, 100%);
+  width: min(40rem, calc(100% - 2rem));
   max-height: calc(100dvh - 2rem);
   overflow-y: auto;
   padding: 1.25rem 1.5rem 1.5rem;
+  border: 0;
   border-radius: 6px;
   background: var(--slip);
   color: var(--slip-ink);
   box-shadow: var(--slip-shadow);
+}
+
+.memory-panel::backdrop {
+  background: rgb(20 16 10 / 0.45);
+}
+
+/* The panel is paper in both themes, so its loading and error text use paper colors. */
+.memory-panel .line-error {
+  color: #9e2318;
+}
+
+.memory-panel .log-quiet {
+  color: var(--slip-dim);
+}
+
+.memory-panel .text-button.danger {
+  border-color: #9e2318;
+  color: #9e2318;
 }
 
 .memory-header {

@@ -3,7 +3,7 @@ import { Fragment, useId, useMemo } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
-import { AGENT_PREFIX, activeStepIndex } from '../board'
+import { AGENT_PREFIX, ROLE_PREFIX, UNFINISHED, activeStepIndex } from '../board'
 import { exchangeMarkdown, replyMarkdown } from '../copy'
 import { CopyButton } from './CopyButton'
 import type { HandoffView, Target, Turn } from '../types'
@@ -66,7 +66,12 @@ type Props = {
 }
 
 function nameOf(names: Map<string, Target>, id: string) {
-  return names.get(id)?.name ?? (id.startsWith(AGENT_PREFIX) ? id.slice(AGENT_PREFIX.length) : id)
+  const known = names.get(id)?.name
+  if (known) return known
+  if (id.startsWith(AGENT_PREFIX)) return id.slice(AGENT_PREFIX.length)
+  // A role goes to whichever of its agents is free; the handoff names the one that took it.
+  if (id.startsWith(ROLE_PREFIX)) return `a ${id.slice(ROLE_PREFIX.length)} agent`
+  return id
 }
 
 function handoffLine(handoff: HandoffView, name: string): string {
@@ -81,6 +86,10 @@ function handoffLine(handoff: HandoffView, name: string): string {
       return `${name} finished.`
     case 'cancelled':
       return 'Cancelled. No agent will pick this up.'
+    case 'timed_out':
+      return 'Stopped: it ran past its time limit twice, so Orin took it back.'
+    case 'over_budget':
+      return `Stopped: ${name} went past this task's step or cost limit, so Orin took it back.`
   }
 }
 
@@ -93,7 +102,7 @@ function HandoffNote({
   name: string
   onCancel?: (id: string) => void
 }) {
-  const unfinished = handoff.status !== 'done' && handoff.status !== 'cancelled'
+  const unfinished = UNFINISHED.includes(handoff.status)
   return (
     <div className="handoff" data-status={handoff.status}>
       <p className="handoff-line">

@@ -43,6 +43,11 @@ WRITE_TOOLS = {
 }
 
 
+def finished(summary: str) -> dict[str, Any]:
+    """complete_handoff's structured fields, with nothing changed or run."""
+    return {"summary": summary, "files_changed": [], "commands_run": [], "limitations": "None"}
+
+
 class Hub:
     def __init__(self, client: AsyncClient, store: Store) -> None:
         self.client = client
@@ -405,22 +410,21 @@ async def test_handoff_lifecycle(hub: Hub, store: Store):
     listed = await hub.call(muse, "whats_new")
     taken = await hub.call(muse, "get_handoffs")
     with pytest.raises(ToolRefused, match="no open handoff"):
-        await hub.call(cursor, "complete_handoff", handoff_id="h1", assignment=1, result="not mine")
+        await hub.call(
+            cursor, "complete_handoff", handoff_id="h1", assignment=1, **finished("not mine")
+        )
     done = await hub.call(
-        muse, "complete_handoff", handoff_id="h1", assignment=1, result="Changed index.html"
+        muse, "complete_handoff", handoff_id="h1", assignment=1, **finished("Changed index.html")
     )
     with pytest.raises(ToolRefused, match="no open handoff"):
-        await hub.call(muse, "complete_handoff", handoff_id="h1", assignment=1, result="again")
+        await hub.call(muse, "complete_handoff", handoff_id="h1", assignment=1, **finished("again"))
 
     assert [h["status"] for h in listed["open_handoffs"]] == ["open"]
     assert [h["status"] for h in taken["handoffs"]] == ["picked_up"]
     assert done["handoff"]["status"] == "done"
     [result] = (await hub.call(cursor, "get_recent_conversations"))["conversations"]
-    assert (result["source"], result["prompt"], result["response"]) == (
-        "muse-code",
-        "Update the launch date",
-        "Changed index.html",
-    )
+    assert (result["source"], result["prompt"]) == ("muse-code", "Update the launch date")
+    assert result["response"].startswith("Changed index.html\n\n**Files changed**")
     assert (await hub.call(muse, "whats_new"))["open_handoffs"] == []
 
 
@@ -452,7 +456,7 @@ async def test_progress_follows_a_handoff_to_the_next_agent(hub: Hub, store: Sto
         "complete_handoff",
         handoff_id=handoff.id,
         assignment=resumed["assignment"],
-        result="Reviewed",
+        **finished("Reviewed"),
     )
 
     assert taken["progress"] == []
@@ -479,14 +483,14 @@ async def test_a_run_moved_off_a_handoff_cannot_write_after_it_comes_back(hub: H
             "complete_handoff",
             handoff_id=handoff.id,
             assignment=first["assignment"],
-            result="late result from the first run",
+            **finished("late result from the first run"),
         )
     done = await hub.call(
         codex,
         "complete_handoff",
         handoff_id=handoff.id,
         assignment=second["assignment"],
-        result="Reviewed",
+        **finished("Reviewed"),
     )
 
     assert (first["assignment"], second["assignment"]) == (1, 3)
@@ -512,7 +516,7 @@ async def test_progress_notes_stay_out_of_the_shared_feed(hub: Hub, store: Store
         ("remember", {"note": "   "}),
         ("log_conversation", {"summary": "\n\t "}),
         ("report_progress", {"handoff_id": "h1", "assignment": 1, "note": "  "}),
-        ("complete_handoff", {"handoff_id": "h1", "assignment": 1, "result": "  "}),
+        ("complete_handoff", {"handoff_id": "h1", "assignment": 1, **finished("  ")}),
     ],
 )
 async def test_blank_text_is_refused(hub: Hub, store: Store, tool: str, arguments: dict[str, Any]):
@@ -689,3 +693,98 @@ async def test_every_edit_and_the_deletion_name_the_same_fact(hub: Hub, store: S
     assert forget["forgets"] == fact.id and forget["source"] == "owner"
     assert "note" not in forget and "standup" not in json.dumps(gone)
     assert (await hub.call(cursor_agent, "search_memory", query="standup"))["results"] == []
+
+
+async def test_a_handoff_tells_the_agent_its_role_and_limits(hub: Hub, store: Store):
+    from orin.roles import Role, save_roles
+
+    codex = await hub.agent("codex")
+    await store.set_agent_role("codex", "coding")
+    await save_roles(
+        store,
+        {
+            "coding": Role(
+                name="coding",
+                setup="high reasoning effort",
+                actions=["edit files in the repo"],
+                max_steps=1,
+                max_cost_usd=1.0,
+            )
+        },
+    )
+    handoff = await hand_off(store, "Fix the login bug", "needs the repo", role="coding")
+
+    [given] = (await hub.call(codex, "get_handoffs"))["handoffs"]
+    first = await hub.call(
+        codex, "report_progress", handoff_id=handoff.id, assignment=1, note="step 1", cost_usd=0.5
+    )
+    second = await hub.call(
+        codex, "report_progress", handoff_id=handoff.id, assignment=1, note="step 2"
+    )
+
+    assert (given["role"], given["setup"], given["actions"]) == (
+        "coding",
+        "high reasoning effort",
+        ["edit files in the repo"],
+    )
+    assert given["limits"]["max_steps"] == 1
+    assert given["limits"]["deadline"] is not None
+    assert first == {"saved": True, "cursor": first["cursor"]}
+    assert second["stop"] is True
+    assert "took it back" in second["reason"]
+    with pytest.raises(ToolRefused, match="no open handoff"):
+        await hub.call(
+            codex, "complete_handoff", handoff_id=handoff.id, assignment=1, **finished("x")
+        )
+    current = await store.handoff(handoff.id)
+    assert current is not None and current.status == "over_budget"
+
+
+async def test_a_completion_needs_every_outcome_field(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    handoff = await hand_off(store, "Fix the login bug", "needs the repo")
+    fields = finished("Fixed it")
+    del fields["limitations"]
+
+    with pytest.raises(ToolRefused, match="limitations"):
+        await hub.call(codex, "complete_handoff", handoff_id=handoff.id, assignment=1, **fields)
+    done = await hub.call(
+        codex,
+        "complete_handoff",
+        handoff_id=handoff.id,
+        assignment=1,
+        summary="Fixed it",
+        files_changed=["app/login.py"],
+        commands_run=["uv run pytest"],
+        limitations="Didn't test on Postgres",
+    )
+
+    assert done["handoff"]["status"] == "done"
+    stored = await store.handoff(handoff.id)
+    assert stored is not None and stored.outcome == {
+        "summary": "Fixed it",
+        "files_changed": ["app/login.py"],
+        "commands_run": ["uv run pytest"],
+        "limitations": "Didn't test on Postgres",
+    }
+    assert await store.handoff_result(handoff.id) == (
+        "Fixed it\n\n**Files changed**\n- app/login.py\n\n"
+        "**Commands run**\n- `uv run pytest`\n\n**Limitations**\nDidn't test on Postgres"
+    )
+
+
+async def test_a_completion_after_the_deadline_is_refused(hub: Hub, store: Store):
+    codex = await hub.agent("codex")
+    handoff = await hand_off(store, "Fix the login bug", "needs the repo")
+    async with store._connect() as db:  # pyright: ignore[reportAttributeAccessIssue]
+        past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+        await db.execute("UPDATE handoffs SET deadline = ? WHERE id = ?", (past, handoff.id))
+        await db.commit()
+
+    with pytest.raises(ToolRefused, match="no open handoff"):
+        await hub.call(
+            codex, "complete_handoff", handoff_id=handoff.id, assignment=1, **finished("x")
+        )
+    current = await store.handoff(handoff.id)
+    # The only agent ran out of time, so the task waits for the next free one.
+    assert current is not None and (current.status, current.timeouts) == ("waiting", 1)

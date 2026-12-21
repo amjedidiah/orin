@@ -14,7 +14,17 @@ from orin.gateway import Gateway, ProviderError
 from orin.handoffs import NoAgent, agent_status, hand_off, utcnow
 from orin.memory import memory_block, memory_context
 from orin.registry import MODELS, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
-from orin.router import AgentOption, Step, agent_id_of, context_block, route
+from orin.roles import load_roles
+from orin.router import (
+    AgentOption,
+    RoleOption,
+    Step,
+    agent_id_of,
+    context_block,
+    delegated,
+    role_of,
+    route,
+)
 
 Event = dict[str, Any]
 
@@ -117,7 +127,7 @@ class Orchestrator:
             results.append(result)
             run = (
                 self._hand_off(index, step, decision.reason, background, result)
-                if agent_id_of(step.target)
+                if delegated(step.target)
                 else self._run_step(index, step, previous, background, result)
             )
             async for event in run:
@@ -138,22 +148,39 @@ class Orchestrator:
         )
         yield {"type": "done", "conversation_id": conversation_id, "number": number}
 
-    async def _agent_options(self) -> list[AgentOption]:
+    async def _agent_options(self) -> list[AgentOption | RoleOption]:
+        """Free agents without a role, and each role that a free agent can take: its own free
+        agents, else the free generalists, who then run it under the role's limits. An agent
+        with a role is offered only through it, so its work always runs under those limits."""
         at = utcnow()
-        return [
+        free = [a for a in await self.store.list_agents() if agent_status(a, at).available]
+        roles = await load_roles(self.store)
+        generalists = tuple(agent.name for agent in free if agent.role is None)
+        options: list[AgentOption | RoleOption] = [
             AgentOption(agent.id, agent.name, tuple(agent.strengths))
-            for agent in await self.store.list_agents()
-            if agent_status(agent, at).available
+            for agent in free
+            if agent.role is None
         ]
+        held = [agent.role for agent in free if agent.role is not None]
+        for name in dict.fromkeys([*roles, *held]):
+            members = tuple(agent.name for agent in free if agent.role == name) or generalists
+            if not members:
+                continue
+            role = roles.get(name)
+            options.append(RoleOption(name, role.description if role else "", members))
+        return options
 
     async def _hand_off(
         self, index: int, step: Step, reason: str, context: str, result: StepResult
     ) -> AsyncIterator[Event]:
         """Give the step to an agent; its answer arrives later through `complete_handoff`."""
         agent_id = agent_id_of(step.target)
-        assert agent_id is not None
+        role = role_of(step.target)
+        assert agent_id is not None or role is not None
         try:
-            handoff = await hand_off(self.store, step.instruction, reason, agent_id=agent_id)
+            handoff = await hand_off(
+                self.store, step.instruction, reason, agent_id=agent_id, role=role
+            )
         except NoAgent as error:
             # The agent became unavailable after routing: answer with a model now instead,
             # starting where the configured fallback chain starts.

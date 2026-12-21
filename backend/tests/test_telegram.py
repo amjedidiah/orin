@@ -283,6 +283,21 @@ async def test_replies_and_results_are_redacted_before_telegram(
     assert "[redacted: token]" in fake.texts()[0]
 
 
+async def test_a_run_taken_back_for_its_limits_is_reported(
+    owner: Orchestrator, bot: Telegram, fake: FakeTelegram
+):
+    store = owner.store
+    await store.create_agent("coder-1a2b", "Coder", "hash", ["read", "write"], ["code"])
+
+    await handle_update(owner, bot, update(text="/run fix the login bug"))
+    [handoff] = await store.list_handoffs(None, 10)
+    taken = await store.take_back_handoff(handoff.id, "timed_out", "too slow", 1)
+    assert taken is not None
+    await handoff_finished(store, owner.settings, taken, bot)
+
+    assert fake.texts()[-1] == "Not done (timed out): fix the login bug"
+
+
 async def test_run_without_agents_says_so(owner: Orchestrator, bot: Telegram, fake: FakeTelegram):
     await handle_update(owner, bot, update(text="/run fix it"))
 

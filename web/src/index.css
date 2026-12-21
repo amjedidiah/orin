@@ -627,7 +627,9 @@ details[open] > summary .summary-chevron {
   color: var(--cord);
 }
 
-.handoff[data-status='cancelled'] .handoff-line {
+.handoff[data-status='cancelled'] .handoff-line,
+.handoff[data-status='timed_out'] .handoff-line,
+.handoff[data-status='over_budget'] .handoff-line {
   color: var(--slip-dim);
 }
 

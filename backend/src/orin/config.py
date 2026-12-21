@@ -1,12 +1,15 @@
 """Runtime settings, read from environment variables and `.env`."""
 
-from functools import lru_cache
+import re
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from orin.privacy import Redactor
 
 
 class Settings(BaseSettings):
@@ -60,8 +63,26 @@ class Settings(BaseSettings):
     # Postgres (e.g. Neon on Vercel). Unset: a local SQLite file under ORIN_DATA_DIR.
     database_url: SecretStr | None = None
     orin_data_dir: Path = Path("data")
+    # Extra secret shapes to redact, as a JSON list of regular expressions, on top of the built-in
+    # API keys, tokens, passwords and card numbers.
+    orin_redact_patterns: list[str] = []
     # Built web app to serve at `/` (production); unset in development.
     orin_web_dist: Path | None = None
+
+    @field_validator("orin_redact_patterns")
+    @classmethod
+    def _patterns_compile(cls, patterns: list[str]) -> list[str]:
+        for pattern in patterns:
+            try:
+                re.compile(pattern)
+            except re.error as error:
+                message = f"ORIN_REDACT_PATTERNS: {pattern!r} is not a regex: {error}"
+                raise ValueError(message) from error
+        return patterns
+
+    @cached_property
+    def redactor(self) -> Redactor:
+        return Redactor(self.orin_redact_patterns)
 
     @property
     def database_path(self) -> Path:

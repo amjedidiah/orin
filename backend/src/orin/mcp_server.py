@@ -165,6 +165,23 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         ),
     )
     read_only = ToolAnnotations(read_only_hint=True)
+    redactor = settings.redactor
+
+    def scrubbed(result: dict[str, Any]) -> dict[str, Any]:
+        """What an agent gets back, with every secret replaced by a marker."""
+        return redactor.scrub(result)[0]
+
+    async def shareable(db: Store, items: list[FeedItem]) -> list[FeedItem]:
+        """Drop notes behind health facts the owner hasn't shared."""
+        kept = []
+        for item in items:
+            if item.kind == "note":
+                fact = await db.fact_by_cursor(item.cursor)
+                if fact is not None and fact.withheld:
+                    continue
+            kept.append(item)
+        return kept
+
     writes = ToolAnnotations(read_only_hint=False, destructive_hint=False)
 
     async def caller(scope: str = READ_SCOPE) -> tuple[Store, str]:
@@ -203,20 +220,26 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         db, agent_id = await caller()
         profile = await db.profile()
         await record(db, agent_id, "get_profile")
-        return {"profile": profile}
+        return scrubbed({"profile": profile})
 
     @server.tool(annotations=read_only)
     async def get_active_tasks() -> dict[str, Any]:
         """What the user is working on right now."""
         db, agent_id = await caller()
-        tasks = await db.facts("task", FEED_LIMIT)
+        tasks = [t for t in await db.facts("task", FEED_LIMIT) if not t.withheld]
         await record(db, agent_id, "get_active_tasks")
-        return {
-            "tasks": [
-                {"text": clip(t.text, ITEM_CHARS), "source": t.source, "updated_at": t.updated_at}
-                for t in tasks
-            ]
-        }
+        return scrubbed(
+            {
+                "tasks": [
+                    {
+                        "text": clip(t.text, ITEM_CHARS),
+                        "source": t.source,
+                        "updated_at": t.updated_at,
+                    }
+                    for t in tasks
+                ]
+            }
+        )
 
     @server.tool(annotations=read_only)
     async def search_memory(
@@ -226,9 +249,9 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         """Notes, conversations and synced vault files about `query`: ones that contain it,
         mixed with the closest in meaning when Orin has meaning search set up."""
         db, agent_id = await caller()
-        items = await db.search_memory(query, limit)
+        items = await shareable(db, await db.search_memory(query, limit))
         await record(db, agent_id, "search_memory", query_chars=len(query))
-        return {"results": [_item(item) for item in items]}
+        return scrubbed({"results": [_item(item) for item in items]})
 
     @server.tool(annotations=read_only)
     async def get_recent_conversations(
@@ -244,7 +267,7 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         db, agent_id = await caller()
         conversations = await db.recent_conversations(limit, source=source)
         await record(db, agent_id, "get_recent_conversations")
-        return {"conversations": [_conversation(c) for c in conversations]}
+        return scrubbed({"conversations": [_conversation(c) for c in conversations]})
 
     @server.tool(annotations=read_only)
     async def whats_new(
@@ -300,12 +323,15 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         if since is None:
             await db.set_pending(agent_id, cursor if items else None)
         await record(db, agent_id, "whats_new")
-        return {
-            "items": [_item(item) for item in items],
-            "cursor": cursor,
-            "more": more,
-            "open_handoffs": [_handoff(h) for h in handoffs],
-        }
+        # The cursor still moves past withheld notes, so the next page starts after them.
+        return scrubbed(
+            {
+                "items": [_item(item) for item in await shareable(db, items)],
+                "cursor": cursor,
+                "more": more,
+                "open_handoffs": [_handoff(h) for h in handoffs],
+            }
+        )
 
     @server.tool(annotations=writes)
     async def remember(
@@ -355,16 +381,18 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         await dispatch_waiting(db)  # a limit that ran out frees waiting work for this agent
         handoffs = await db.take_handoffs(agent_id)
         await record(db, agent_id, "get_handoffs", wrote=True)
-        return {
-            "handoffs": [
-                {
-                    **_handoff(h),
-                    "progress": [_progress(n) for n in await db.handoff_progress(h.id)],
-                    "memory": json.loads(await memory_context(db, h.task) or "{}"),
-                }
-                for h in handoffs
-            ]
-        }
+        return scrubbed(
+            {
+                "handoffs": [
+                    {
+                        **_handoff(h),
+                        "progress": [_progress(n) for n in await db.handoff_progress(h.id)],
+                        "memory": json.loads(await memory_context(db, h.task) or "{}"),
+                    }
+                    for h in handoffs
+                ]
+            }
+        )
 
     @server.tool(annotations=writes)
     async def report_progress(
@@ -408,7 +436,7 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         if handoff is None:
             raise ToolError(STALE_HANDOFF)
         await record(db, agent_id, "complete_handoff", wrote=True, result_chars=len(result))
-        return {"handoff": _handoff(handoff)}
+        return scrubbed({"handoff": _handoff(handoff)})
 
     return server
 

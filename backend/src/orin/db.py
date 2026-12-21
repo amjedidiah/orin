@@ -11,7 +11,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +21,7 @@ from typing import Any, Protocol
 import aiosqlite
 import asyncpg
 
+from orin.privacy import HEALTH, NOT_SENSITIVE, health_category, withheld
 from orin.semantic import Embedder, EmbeddingError, vector_literal
 
 log = logging.getLogger(__name__)
@@ -33,7 +34,25 @@ ADDED_COLUMNS = (
     ("agents", "pending_cursor", "BIGINT"),
     ("agents", "pending_at", "TEXT"),
     ("handoffs", "assignment", "INTEGER NOT NULL DEFAULT 1"),
+    # A privacy category such as "health", and whether the owner shared that fact anyway.
+    ("facts", "category", "TEXT"),
+    ("facts", "shared", "INTEGER NOT NULL DEFAULT 0"),
 )
+
+# Whether facts.category exists yet; when it doesn't, the schema adds it and the facts saved
+# before it get their category.
+FACTS_HAVE_CATEGORY = (
+    "SELECT EXISTS (SELECT 1 FROM information_schema.columns"
+    " WHERE table_schema = current_schema() AND table_name = 'facts'"
+    " AND column_name = 'category')"
+)
+
+
+def health_fact_ids(rows: Iterable[Any]) -> list[str]:
+    """Ids of the (id, text) rows whose text reads as health. Checked here, not in SQL, so
+    it matches what `health_category` tags on new facts."""
+    return [row[0] for row in rows if health_category(row[1])]
+
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -348,6 +367,13 @@ class Fact:
     text: str
     source: str
     updated_at: str
+    category: str | None = None
+    shared: bool = False
+
+    @property
+    def withheld(self) -> bool:
+        """Kept from models and agents: a health fact the owner hasn't shared."""
+        return withheld(self.category, self.shared)
 
 
 @dataclass(frozen=True)
@@ -431,7 +457,15 @@ def _progress(row: Any) -> ProgressNote:
 
 
 def _fact(row: Any) -> Fact:
-    return Fact(row["id"], row["kind"], row["text"], row["source"], row["updated_at"])
+    return Fact(
+        row["id"],
+        row["kind"],
+        row["text"],
+        row["source"],
+        row["updated_at"],
+        row["category"],
+        bool(row["shared"]),
+    )
 
 
 def _feed_item(row: Any) -> FeedItem:
@@ -641,6 +675,13 @@ class Store(Protocol):
         """The live fact derived from the note at `cursor`."""
         ...
 
+    async def set_fact_privacy(
+        self, fact_id: str, category: str | None, shared: bool
+    ) -> Fact | None:
+        """Tag a fact (e.g. as health) and say whether models and agents may see it anyway.
+        No category is kept as NOT_SENSITIVE, so the owner's choice outlasts later edits."""
+        ...
+
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         """New text for a live fact, now from `source`. Its old notes give way to one new note
         at a new cursor (naming the fact and the cursors it replaces), so agents that already
@@ -775,10 +816,20 @@ class SQLiteStore:
             # Hold the write lock from inspection to ALTER, so a concurrent first start sees
             # the columns this one adds instead of adding them again.
             await db.execute("BEGIN IMMEDIATE")
+            added: set[tuple[str, str]] = set()
             for table, column, sql_type in ADDED_COLUMNS:
                 existing = await db.execute_fetchall(f"PRAGMA table_info({table})")
                 if column not in {row[1] for row in existing}:
                     await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+                    added.add((table, column))
+            if ("facts", "category") in added:
+                rows = await db.execute_fetchall(
+                    "SELECT id, text FROM facts WHERE deleted = 0 AND category IS NULL"
+                )
+                await db.executemany(
+                    "UPDATE facts SET category = ? WHERE id = ?",
+                    [(HEALTH, fact_id) for fact_id in health_fact_ids(rows)],
+                )
             await db.commit()
         self._ready = True
 
@@ -1017,13 +1068,22 @@ class SQLiteStore:
         return cursor
 
     async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
-        fact = Fact(uuid.uuid4().hex, kind, text, source, now())
+        fact = Fact(uuid.uuid4().hex, kind, text, source, now(), health_category(text))
         async with self._connect() as db:
             cursor = await self._insert_event(db, "note", source, {"text": text, "fact": fact.id})
             await db.execute(
-                "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (fact.id, kind, text, source, json.dumps([cursor]), fact.updated_at),
+                "INSERT INTO facts"
+                " (id, kind, text, source, source_event_cursors, updated_at, category)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    fact.id,
+                    kind,
+                    text,
+                    source,
+                    json.dumps([cursor]),
+                    fact.updated_at,
+                    fact.category,
+                ),
             )
             await db.commit()
         return cursor, fact
@@ -1073,6 +1133,17 @@ class SQLiteStore:
         )
         return [int(c) for c in json.loads(rows[0][0])] if rows else None
 
+    async def set_fact_privacy(
+        self, fact_id: str, category: str | None, shared: bool
+    ) -> Fact | None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE facts SET category = ?, shared = ? WHERE id = ? AND deleted = 0",
+                (category or NOT_SENSITIVE, int(shared), fact_id),
+            )
+            await db.commit()
+        return await self.fact(fact_id)
+
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
@@ -1087,11 +1158,12 @@ class SQLiteStore:
                 db, "note", source, {"text": text, "fact": fact_id, "replaces": cursors}
             )
             db.row_factory = aiosqlite.Row
+            # A fact that now reads as health becomes one; the owner's own choice otherwise stays.
             rows = list(
                 await db.execute_fetchall(
                     "UPDATE facts SET text = ?, source = ?, source_event_cursors = ?,"
-                    " updated_at = ? WHERE id = ? RETURNING *",
-                    (text, source, json.dumps([note]), now(), fact_id),
+                    " updated_at = ?, category = COALESCE(category, ?) WHERE id = ? RETURNING *",
+                    (text, source, json.dumps([note]), now(), health_category(text), fact_id),
                 )
             )
             await db.commit()
@@ -1433,7 +1505,9 @@ CREATE TABLE IF NOT EXISTS embeddings (
 # longer matches its text (an edited fact) counts as missing and is embedded again.
 PENDING_EMBEDDINGS = """
 SELECT t.kind, t.ref, t.text FROM (
-    SELECT 'fact' AS kind, f.id AS ref, f.text AS text FROM facts f WHERE NOT f.deleted
+    SELECT 'fact' AS kind, f.id AS ref, f.text AS text FROM facts f
+    -- A withheld health fact never goes to the embeddings provider.
+    WHERE NOT f.deleted AND (f.category IS DISTINCT FROM 'health' OR f.shared = 1)
     UNION ALL
     SELECT 'conversation', c.event_cursor::text, c.prompt || E'\\n\\n' || c.response
     FROM conversations c
@@ -1512,8 +1586,11 @@ class PostgresStore:
                     )
                     try:
                         async with pool.acquire() as connection:
+                            tagged = await connection.fetchval(FACTS_HAVE_CATEGORY)
                             await connection.execute(POSTGRES_SCHEMA)
                             self._vectors = await self._enable_vectors(connection)
+                            if not tagged:
+                                await self._tag_health_facts(connection)
                     except BaseException:
                         # Don't leak a pool per request while the schema keeps failing.
                         await pool.close()
@@ -1523,6 +1600,19 @@ class PostgresStore:
 
     async def init(self) -> None:
         await self._get_pool()
+
+    async def _tag_health_facts(self, connection: Any) -> None:
+        """Facts saved before categories existed get one, as new facts do."""
+        async with connection.transaction():
+            rows = await connection.fetch(
+                "SELECT id, text FROM facts WHERE NOT deleted AND category IS NULL"
+            )
+            ids = health_fact_ids(rows)
+            if ids:
+                await connection.execute(
+                    "UPDATE facts SET category = $1 WHERE id = ANY($2::text[])", HEALTH, ids
+                )
+                await self._drop_embeddings(connection, "fact", ids)
 
     async def _enable_vectors(self, connection: Any) -> bool:
         """Meaning search needs an embeddings API and pgvector; without either, words only."""
@@ -1886,21 +1976,23 @@ class PostgresStore:
             return await self._insert_event(connection, type, source, payload)
 
     async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
-        fact = Fact(uuid.uuid4().hex, kind, text, source, now())
+        fact = Fact(uuid.uuid4().hex, kind, text, source, now(), health_category(text))
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             cursor = await self._insert_event(
                 connection, "note", source, {"text": text, "fact": fact.id}
             )
             await connection.execute(
-                "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at)"
-                " VALUES ($1, $6, $2, $3, $4, $5)",
+                "INSERT INTO facts"
+                " (id, kind, text, source, source_event_cursors, updated_at, category)"
+                " VALUES ($1, $6, $2, $3, $4, $5, $7)",
                 fact.id,
                 text,
                 source,
                 json.dumps([cursor]),
                 fact.updated_at,
                 kind,
+                health_category(text),
             )
         return cursor, fact
 
@@ -1955,6 +2047,22 @@ class PostgresStore:
         )
         return [int(c) for c in json.loads(raw)] if raw is not None else None
 
+    async def set_fact_privacy(
+        self, fact_id: str, category: str | None, shared: bool
+    ) -> Fact | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "UPDATE facts SET category = $1, shared = $2 WHERE id = $3 AND NOT deleted"
+                " RETURNING *",
+                category or NOT_SENSITIVE,
+                int(shared),
+                fact_id,
+            )
+            if row is not None and withheld(category, shared) and self.embedder is not None:
+                await self._drop_embeddings(connection, "fact", [fact_id])
+        return _fact(row) if row else None
+
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
@@ -1971,12 +2079,13 @@ class PostgresStore:
             await self._drop_embeddings(connection, "fact", [fact_id])
             row = await connection.fetchrow(
                 "UPDATE facts SET text = $1, source = $5, source_event_cursors = $2,"
-                " updated_at = $3 WHERE id = $4 RETURNING *",
+                " updated_at = $3, category = COALESCE(category, $6) WHERE id = $4 RETURNING *",
                 text,
                 json.dumps([note]),
                 now(),
                 fact_id,
                 source,
+                health_category(text),
             )
         return _fact(row)
 

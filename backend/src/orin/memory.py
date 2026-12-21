@@ -38,9 +38,15 @@ async def memory_context(store: Store, query: str) -> str:
     profile may take up to PROFILE_SHARE of it, so a long profile still leaves room for facts;
     `profile_truncated` says entries were left out."""
     profile = await store.profile()
-    facts = relevant_facts(await store.live_facts(FACT_POOL), query)
+    # A health fact the owner hasn't shared never reaches a model or an agent.
+    pool = [fact for fact in await store.live_facts(FACT_POOL) if not fact.withheld]
+    facts = relevant_facts(pool, query)
     # Half the slots at most, so word matches and open tasks keep room after them.
-    related = await store.related_facts(query, FACT_LIMIT // 2)
+    related = [
+        fact
+        for fact in await store.related_facts(query, FACT_LIMIT // 2) or []
+        if not fact.withheld
+    ]
     if related:
         # Closest in meaning first, then the word matches and open tasks.
         ids = {fact.id for fact in related}

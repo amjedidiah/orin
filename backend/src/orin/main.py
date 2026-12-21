@@ -5,6 +5,7 @@ import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -33,6 +34,7 @@ from orin.handoffs import (
 )
 from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.owner_tokens import bearer, owner_token_for
+from orin.privacy import NOT_SENSITIVE
 from orin.registry import MODELS
 from orin.router import AGENT_PREFIX
 from orin.security import (
@@ -535,6 +537,9 @@ class FactOut(BaseModel):
     text: str
     source: str
     updated_at: str
+    # "health" keeps a fact from every model and agent unless `shared` is true.
+    category: Literal["health"] | None = None
+    shared: bool = False
 
 
 class MemoryOut(BaseModel):
@@ -553,12 +558,19 @@ class FactChange(BaseModel):
     text: FactText
 
 
+class FactPrivacy(BaseModel):
+    category: Literal["health"] | None
+    shared: bool = False
+
+
 class ProfileRequest(BaseModel):
     profile: Annotated[dict[ProfileKey, ProfileValue], Field(max_length=100)]
 
 
 def fact_out(fact: Fact) -> FactOut:
-    return FactOut(**fact.__dict__)
+    # NOT_SENSITIVE (the owner said it isn't health) reads as no category.
+    category = None if fact.category == NOT_SENSITIVE else fact.category
+    return FactOut(**replace(fact, category=category).__dict__)
 
 
 def page_token(fact: Fact) -> str:
@@ -603,6 +615,17 @@ async def add_fact(body: FactRequest, orchestrator: OrchestratorDep) -> FactOut:
 @owner_only.patch("/memory/facts/{fact_id}")
 async def change_fact(fact_id: str, body: FactChange, orchestrator: OrchestratorDep) -> FactOut:
     changed = await orchestrator.store.update_fact(fact_id, body.text, OWNER_SOURCE)
+    if changed is None:
+        raise HTTPException(status_code=404, detail="no such fact")
+    return fact_out(changed)
+
+
+@owner_only.put("/memory/facts/{fact_id}/privacy")
+async def set_fact_privacy(
+    fact_id: str, body: FactPrivacy, orchestrator: OrchestratorDep
+) -> FactOut:
+    """Tag a fact as health (kept from models and agents) or not, and share one anyway."""
+    changed = await orchestrator.store.set_fact_privacy(fact_id, body.category, body.shared)
     if changed is None:
         raise HTTPException(status_code=404, detail="no such fact")
     return fact_out(changed)

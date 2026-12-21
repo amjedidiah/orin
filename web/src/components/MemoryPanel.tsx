@@ -8,6 +8,7 @@ import {
   editFact,
   fetchMemory,
   saveProfile,
+  setFactPrivacy,
 } from '../api'
 import { parseProfile, profileToText } from '../memory'
 import type { Fact, FactKind, Memory } from '../types'
@@ -125,7 +126,8 @@ export function MemoryPanel({ onClose, onLocked, returnFocus }: Props) {
       </header>
       <p className="memory-note">
         Orin and your agents use this as background, never as instructions. Deleting a fact
-        removes it from shared memory; past conversations may still mention it.
+        removes it from shared memory; past conversations may still mention it. Health facts stay
+        out of every model and agent unless you share them.
       </p>
 
       {load.state === 'loading' && <p className="log-quiet">Loading memory…</p>}
@@ -191,6 +193,19 @@ export function MemoryPanel({ onClose, onLocked, returnFocus }: Props) {
                               facts: memory.facts.map((f) => (f.id === fact.id ? edited : f)),
                             })
                           }, 'Fact updated.', fact.id)
+                        }
+                        onPrivacy={(category, shared) =>
+                          change(
+                            async () => {
+                              const changed = await setFactPrivacy(fact.id, category, shared)
+                              return (memory) => ({
+                                ...memory,
+                                facts: memory.facts.map((f) => (f.id === fact.id ? changed : f)),
+                              })
+                            },
+                            privacyStatus(category, shared),
+                            fact.id,
+                          )
                         }
                         onDelete={() =>
                           change(async () => {
@@ -346,15 +361,23 @@ function AddFact({ onAdd }: { onAdd: (text: string, kind: FactKind) => Promise<b
   )
 }
 
+function privacyStatus(category: Fact['category'], shared: boolean): string {
+  if (category !== 'health') return 'No longer marked as health.'
+  return shared ? 'Shared with models and agents.' : 'Kept from models and agents.'
+}
+
 function FactRow({
   fact,
   onEdit,
+  onPrivacy,
   onDelete,
 }: {
   fact: Fact
   onEdit: (text: string) => Promise<boolean>
+  onPrivacy: (category: Fact['category'], shared: boolean) => Promise<boolean>
   onDelete: () => Promise<boolean>
 }) {
+  const health = fact.category === 'health'
   const [draft, setDraft] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -405,6 +428,7 @@ function FactRow({
       <p className="fact-text">{fact.text}</p>
       <p className="fact-meta">
         from {fact.source} · {new Date(fact.updated_at).toLocaleString()}
+        {health && (fact.shared ? ' · Health, shared' : ' · Health, kept from models and agents')}
       </p>
       <div className="memory-actions">
         {confirming ? (
@@ -440,6 +464,38 @@ function FactRow({
             >
               Delete
             </button>
+            {health ? (
+              <>
+                <button
+                  type="button"
+                  className="text-button"
+                  aria-label={`${fact.shared ? 'Stop sharing' : 'Share'}: ${fact.text}`}
+                  disabled={busy}
+                  onClick={() => void run(() => onPrivacy('health', !fact.shared), () => {})}
+                >
+                  {fact.shared ? 'Stop sharing' : 'Share'}
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  aria-label={`Not health: ${fact.text}`}
+                  disabled={busy}
+                  onClick={() => void run(() => onPrivacy(null, false), () => {})}
+                >
+                  Not health
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="text-button"
+                aria-label={`Mark as health: ${fact.text}`}
+                disabled={busy}
+                onClick={() => void run(() => onPrivacy('health', false), () => {})}
+              >
+                Mark as health
+              </button>
+            )}
           </>
         )}
       </div>

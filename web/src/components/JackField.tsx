@@ -1,5 +1,5 @@
-import { Lock } from 'lucide-react'
-import { useEffect, useRef } from 'react'
+import { BookOpen, Lock } from 'lucide-react'
+import { type Ref, useEffect, useRef } from 'react'
 import type { Target } from '../types'
 
 type Props = {
@@ -9,9 +9,20 @@ type Props = {
   /** Ends the owner session. Absent when the instance has no lock. */
   onLock?: () => void
   lockDisabled?: boolean
+  /** Opens the memory editor. Absent where there is no owner memory to show. */
+  onMemory?: () => void
+  memoryRef?: Ref<HTMLButtonElement>
 }
 
-export function JackField({ targets, liveTarget, registerSocket, onLock, lockDisabled }: Props) {
+export function JackField({
+  targets,
+  liveTarget,
+  registerSocket,
+  onLock,
+  lockDisabled,
+  onMemory,
+  memoryRef,
+}: Props) {
   const fieldRef = useRef<HTMLElement>(null)
 
   // On the phone strip, keep the jack that's answering in view.
@@ -67,6 +78,18 @@ export function JackField({ targets, liveTarget, registerSocket, onLock, lockDis
           )
         })}
       </ul>
+      {onMemory && (
+        <button
+          type="button"
+          ref={memoryRef}
+          className="lock-board memory-button"
+          aria-label="Memory"
+          onClick={onMemory}
+        >
+          <BookOpen aria-hidden="true" size={15} />
+          <span className="lock-board-label">Memory</span>
+        </button>
+      )}
       {onLock && (
         <button
           type="button"

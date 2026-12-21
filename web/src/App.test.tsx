@@ -158,6 +158,26 @@ describe('owner session', () => {
     expect(screen.queryByLabelText('Ask Orin')).toBeNull()
   })
 
+  it('keeps the memory panel closed after the board locks and unlocks', async () => {
+    const routes: Routes = {
+      ...OPEN_DATA,
+      'GET /api/session': { status: 200, body: { required: true } },
+      'GET /api/memory': { status: 200, body: { profile: {}, facts: [] } },
+      'POST /api/chat': { status: 401 },
+      'POST /api/session': { status: 204 },
+    }
+    stubServer(routes)
+    render(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Memory' }))
+    await screen.findByText("Orin doesn't remember anything yet.")
+
+    await userEvent.type(screen.getByLabelText('Ask Orin'), 'hello{Enter}')
+    await submitKey()
+
+    expect(await screen.findByRole('button', { name: 'Memory' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'What Orin remembers' })).toBeNull()
+  })
+
   it('locks the board', async () => {
     const routes: Routes = {
       ...OPEN_DATA,

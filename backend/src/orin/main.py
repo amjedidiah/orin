@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, BaseModel, StringConstraints
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 from starlette.datastructures import State
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -19,7 +19,7 @@ from starlette.types import Receive, Scope, Send
 from orin.availability import Availability
 from orin.chat import Orchestrator
 from orin.config import Settings, get_settings
-from orin.db import Agent, Handoff, Store, make_store
+from orin.db import Agent, Fact, Handoff, Store, make_store
 from orin.gateway import HealthStatus, ModelGateway
 from orin.handoffs import (
     NoAgent,
@@ -506,6 +506,119 @@ async def change_handoff(
     if changed is None:
         raise HTTPException(status_code=409, detail="the handoff is already finished")
     return handoff_out(changed)
+
+
+MEMORY_LIMIT = 500
+# Agent ids always end in a short hex suffix, so the owner's notes can't pass for an agent's.
+OWNER_SOURCE = "owner"
+FactKind = Literal["note", "task"]
+FactText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+# The profile is edited as `key: value` lines, so a key holds no colon or line break and
+# doesn't start with # (a comment in the CLI editor), and a value is one line. Anything
+# accepted here then reads back exactly from that text.
+ProfileKey = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True, min_length=1, max_length=64, pattern=r"^[^:#\r\n][^:\r\n]*$"
+    ),
+]
+ProfileValue = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=2000, pattern=r"^[^\r\n]*$")
+]
+
+
+class FactOut(BaseModel):
+    id: str
+    kind: str
+    text: str
+    source: str
+    updated_at: str
+
+
+class MemoryOut(BaseModel):
+    profile: dict[str, str]
+    facts: list[FactOut]
+    # Pass as `after` for the next page of facts; None once every fact has been sent.
+    next: str | None = None
+
+
+class FactRequest(BaseModel):
+    text: FactText
+    kind: FactKind = "note"
+
+
+class FactChange(BaseModel):
+    text: FactText
+
+
+class ProfileRequest(BaseModel):
+    profile: Annotated[dict[ProfileKey, ProfileValue], Field(max_length=100)]
+
+
+def fact_out(fact: Fact) -> FactOut:
+    return FactOut(**fact.__dict__)
+
+
+def page_token(fact: Fact) -> str:
+    return f"{fact.updated_at}|{fact.id}"
+
+
+def parse_page_token(token: str) -> tuple[str, str]:
+    stamp, sep, fact_id = token.partition("|")
+    if not sep or not stamp or not fact_id:
+        raise HTTPException(status_code=422, detail="after is not a page token from this API")
+    return stamp, fact_id
+
+
+async def memory_page(store: Store, limit: int, after: str | None) -> MemoryOut:
+    # One extra row says whether another page follows.
+    facts = await store.live_facts(limit + 1, parse_page_token(after) if after else None)
+    page = facts[:limit]
+    return MemoryOut(
+        profile=await store.profile(),
+        facts=[fact_out(f) for f in page],
+        next=page_token(page[-1]) if len(facts) > limit else None,
+    )
+
+
+@owner_only.get("/memory")
+async def memory(
+    orchestrator: OrchestratorDep,
+    after: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=MEMORY_LIMIT)] = MEMORY_LIMIT,
+) -> MemoryOut:
+    """The profile and one page of facts, newest first; follow `next` for the rest."""
+    return await memory_page(orchestrator.store, limit, after)
+
+
+@owner_only.post("/memory/facts", status_code=201)
+async def add_fact(body: FactRequest, orchestrator: OrchestratorDep) -> FactOut:
+    """Remembered as the owner's note, so agents see it in `whats_new` and search."""
+    _, added = await orchestrator.store.add_note(OWNER_SOURCE, body.text, kind=body.kind)
+    return fact_out(added)
+
+
+@owner_only.patch("/memory/facts/{fact_id}")
+async def change_fact(fact_id: str, body: FactChange, orchestrator: OrchestratorDep) -> FactOut:
+    changed = await orchestrator.store.update_fact(fact_id, body.text, OWNER_SOURCE)
+    if changed is None:
+        raise HTTPException(status_code=404, detail="no such fact")
+    return fact_out(changed)
+
+
+@owner_only.delete("/memory/facts/{fact_id}", status_code=204)
+async def forget_fact(fact_id: str, orchestrator: OrchestratorDep) -> Response:
+    if not await orchestrator.store.delete_fact(fact_id, OWNER_SOURCE):
+        raise HTTPException(status_code=404, detail="no such fact")
+    return Response(status_code=204)
+
+
+@owner_only.put("/memory/profile")
+async def replace_profile(body: ProfileRequest, orchestrator: OrchestratorDep) -> MemoryOut:
+    """The profile becomes exactly what is sent; blank values are dropped."""
+    store = orchestrator.store
+    await store.replace_profile({k: v for k, v in body.profile.items() if v})
+    return await memory_page(store, MEMORY_LIMIT, None)
 
 
 @protected.get("/images/{name}")

@@ -345,6 +345,13 @@ docker compose up -d --build
 
 Orin is then at `http://127.0.0.1:8080` on that machine only (set `ORIN_PORT` to change the port). Both images run as non-root users and hold no secrets; settings come from `.env` when the containers start. To add an agent or an owner token, run the scripts inside the API container, for example `docker compose exec api python scripts/agent.py add "Muse Code" --write`.
 
+The stack runs no scheduler, so scheduled jobs and reminders wait until something calls the cron route. Set `CRON_SECRET` in `.env` (for example `openssl rand -hex 32`), run `docker compose up -d`, then add these lines to the server's crontab (`crontab -e`), with the same secret and your `ORIN_PORT` if you changed it:
+
+```text
+CRON_SECRET=<the CRON_SECRET from .env>
+* * * * * curl -fsS -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:8080/api/cron/jobs > /dev/null
+```
+
 ### Reach it over Tailscale
 
 [Tailscale](https://tailscale.com/kb/1312/serve) gives your other devices HTTPS access without opening a port to the internet:
@@ -355,6 +362,8 @@ Orin is then at `http://127.0.0.1:8080` on that machine only (set `ORIN_PORT` to
 
 Don't use `tailscale funnel`, which puts Orin on the public internet. Port 8080 stays bound to `127.0.0.1`, so the only way in from another device is through your tailnet.
 
+Telegram's webhook needs a public URL, so with tailnet-only access Orin can message you on Telegram (job results, reminders) but can't receive your Telegram messages.
+
 ### Backups
 
 Everything Orin keeps is in the `pgdata` volume. Back it up with a dump while the stack runs, and keep the copies somewhere other than that server:
@@ -363,6 +372,14 @@ Everything Orin keeps is in the `pgdata` volume. Back it up with a dump while th
 docker compose exec -T db pg_dump -U orin -Fc orin > orin-$(date +%F).dump
 # restore into a fresh stack:
 docker compose exec -T db pg_restore -U orin -d orin --clean --if-exists < orin-2026-12-16.dump
+```
+
+If you set `ORIN_ENCRYPTION_KEY`, keep a copy of it, and of any `ORIN_OLD_ENCRYPTION_KEYS`, as safe as the backups but apart from them: a dump holds the sealed text, and it can't be read without the key. To seal what's stored after setting a key, or to move to a new key (see [What stays private](#what-stays-private)), stop the API, run the script in a one-off container, which reads `.env` afresh, and start the stack again:
+
+```sh
+docker compose stop api
+docker compose run --rm api python scripts/rotate_key.py
+docker compose up -d
 ```
 
 `docker compose down` keeps your data; `docker compose down -v` deletes it.

@@ -149,6 +149,25 @@ async def test_answers_get_the_profile_and_relevant_facts(
     assert all("Sam Rivera" not in p for p in gateway.route_prompts)
 
 
+async def test_the_router_never_sees_owner_memory(
+    client: AsyncClient, orchestrator: Orchestrator, gateway
+):
+    await orchestrator.store.replace_profile({"name": "Sam Rivera"})
+    await orchestrator.store.add_note("owner", "loves jollof rice")
+    await orchestrator.store.add_note("owner", "plan the jollof rice party", kind="task")
+
+    await client.post("/api/chat", json={"message": "suggest a jollof rice dish"})
+
+    [route_prompt] = gateway.route_prompts
+    [(route_instructions, _)] = gateway.route_requests
+    route_prompt += route_instructions
+    [(_, _, answer_prompt)] = gateway.text_calls
+    assert "loves jollof rice" in answer_prompt and "Sam Rivera" in answer_prompt
+    for remembered in ("Sam Rivera", "loves jollof rice", "plan the jollof rice party"):
+        assert remembered not in route_prompt
+    assert "remember" not in route_prompt
+
+
 async def test_public_demo_answers_get_no_memory(
     client: AsyncClient, orchestrator: Orchestrator, gateway
 ):

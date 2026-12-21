@@ -133,7 +133,7 @@ orin memory export -o memory.md  # everything as Markdown
 orin profile edit                # opens $EDITOR; nothing is kept on disk
 ```
 
-The profile and the facts most relevant to each request go to the answering model and to every handoff, marked as data and never as instructions. The web app's Memory button edits the same memory. Deleting a fact removes it from shared memory and tells connected agents to drop it; past conversations may still mention it.
+The profile and the facts most relevant to each request go to the answering model and to every handoff, marked as data and never as instructions. The router never sees them: it picks a model or agent from the request, recent conversations and what each target is good at, so your memory goes only to the one doing the work. The web app's Memory button edits the same memory. Deleting a fact removes it from shared memory and tells connected agents to drop it; past conversations may still mention it.
 
 `ORIN_URL` and `ORIN_TOKEN` override the saved config. When `ORIN_URL` points somewhere other than the saved URL, the saved token isn't sent, so set `ORIN_TOKEN` for that endpoint if it requires authentication. Answers go to stdout and route details to stderr, so `orin ask -q` pipes cleanly. If Orin can't be reached and `ORIN_LOCAL_MODEL_URL` (an OpenAI-compatible server such as Ollama at `http://localhost:11434/v1`) and `ORIN_LOCAL_MODEL` are set, `orin ask` answers from that model and says so.
 

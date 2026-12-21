@@ -117,6 +117,9 @@ class Orchestrator:
         # Demo visitors never reach the owner's agents.
         agents = [] if self.settings.orin_public_demo else await self._agent_options()
         tools = await tool_options(self.store, self.settings)
+        # The routing call sees only the request, recent conversations and the targets it can
+        # pick, never the owner's profile or remembered facts: owner memory goes only to the
+        # model or agent doing the work, so it is sent to one fewer model. Keep it that way.
         decision = await route(
             self.gateway, outgoing, context, self.availability.available_ids(), agents, tools
         )

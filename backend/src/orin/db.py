@@ -496,7 +496,12 @@ class Store(Protocol):
         """True if the token existed and wasn't already revoked."""
         ...
 
-    async def touch_owner_token(self, token_id: str) -> None: ...
+    async def touch_owner_token(self, token_id: str, previous: str | None) -> None:
+        """Record a use, unless the token was revoked or another request already recorded one.
+
+        `previous` is the `last_used_at` the caller read; the write only lands if it still holds.
+        """
+        ...
 
     async def create_agent(
         self, agent_id: str, name: str, token_hash: str, scopes: list[str], strengths: list[str]
@@ -795,10 +800,12 @@ class SQLiteStore:
             await db.commit()
         return cursor.rowcount == 1
 
-    async def touch_owner_token(self, token_id: str) -> None:
+    async def touch_owner_token(self, token_id: str, previous: str | None) -> None:
         async with self._connect() as db:
             await db.execute(
-                "UPDATE owner_tokens SET last_used_at = ? WHERE id = ?", (now(), token_id)
+                "UPDATE owner_tokens SET last_used_at = ?"
+                " WHERE id = ? AND revoked_at IS NULL AND last_used_at IS ?",
+                (now(), token_id, previous),
             )
             await db.commit()
 
@@ -1344,10 +1351,14 @@ class PostgresStore:
         )
         return status == "UPDATE 1"
 
-    async def touch_owner_token(self, token_id: str) -> None:
+    async def touch_owner_token(self, token_id: str, previous: str | None) -> None:
         pool = await self._get_pool()
         await pool.execute(
-            "UPDATE owner_tokens SET last_used_at = $1 WHERE id = $2", now(), token_id
+            "UPDATE owner_tokens SET last_used_at = $1"
+            " WHERE id = $2 AND revoked_at IS NULL AND last_used_at IS NOT DISTINCT FROM $3",
+            now(),
+            token_id,
+            previous,
         )
 
     async def create_agent(

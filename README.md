@@ -71,14 +71,15 @@ A read-only agent can search memory and read recent conversations. With `--write
 
 ## Use Orin from scripts and apps
 
-The browser signs in once with `ORIN_OWNER_TOKEN` and keeps a session cookie. A script, CLI or phone shortcut uses an owner access token instead, sent as `Authorization: Bearer <token>`. It opens the same routes as the browser session:
+The browser signs in once with `ORIN_OWNER_TOKEN` and keeps a session cookie. A script, CLI or phone shortcut uses an owner access token instead, sent as `Authorization: Bearer <token>`. It opens the same routes as the browser session. Manage tokens from `backend/`:
 
 ```sh
-# backend/
 uv run python scripts/owner_token.py add "laptop cli"   # prints the token once
 uv run python scripts/owner_token.py list               # with when each was last used
 uv run python scripts/owner_token.py revoke owner-1a2b3c4d
 ```
+
+For a hosted instance, set `DATABASE_URL` to the API's Postgres connection string when you run these commands. Without it, the script uses the local SQLite database.
 
 Only a hash of each token is stored. `ORIN_OWNER_TOKEN` itself and agent tokens are refused as bearer tokens on `/api`.
 

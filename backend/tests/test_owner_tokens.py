@@ -50,7 +50,7 @@ async def test_owner_token_opens_guarded_routes(
         method, path, json={"message": "hi"}, headers={"Authorization": f"Bearer {token}"}
     )
 
-    assert response.status_code not in (401, 403)
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -132,6 +132,31 @@ async def test_use_is_recorded_at_most_once_a_minute(orchestrator: Orchestrator)
     [after_second] = await store.list_owner_tokens()
 
     assert after_first.last_used_at == after_second.last_used_at
+
+
+async def test_a_stale_last_use_does_not_overwrite(orchestrator: Orchestrator):
+    store = orchestrator.store
+    token_id, _ = await issue(orchestrator)
+
+    await store.touch_owner_token(token_id, None)
+    [recorded] = await store.list_owner_tokens()
+    assert recorded.last_used_at is not None
+
+    # A second request that read last_used_at before the first wrote it loses the race.
+    await store.touch_owner_token(token_id, None)
+    [after] = await store.list_owner_tokens()
+    assert after.last_used_at == recorded.last_used_at
+
+
+async def test_a_revoked_token_is_not_touched(orchestrator: Orchestrator):
+    store = orchestrator.store
+    token_id, _ = await issue(orchestrator)
+
+    await store.revoke_owner_token(token_id)
+    await store.touch_owner_token(token_id, None)
+    [listed] = await store.list_owner_tokens()
+
+    assert listed.last_used_at is None
 
 
 async def test_only_the_hash_is_stored(orchestrator: Orchestrator):

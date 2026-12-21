@@ -44,5 +44,5 @@ async def owner_token_for(store: Store, token: str) -> OwnerToken | None:
         return None
     last_used = datetime.fromisoformat(found.last_used_at) if found.last_used_at else None
     if last_used is None or datetime.now(UTC) - last_used >= TOUCH_INTERVAL:
-        await store.touch_owner_token(found.id)
+        await store.touch_owner_token(found.id, found.last_used_at)
     return found

@@ -81,6 +81,8 @@ export function Composer({ busy, onSend, onTranscribe }: Props) {
     const heldFor = Date.now() - startedAt.current
     const audio = new Blob(chunks, { type })
     release()
+    // The composer went away mid-recording: drop the audio rather than send it.
+    if (!mounted.current) return
     if (audio.size === 0 || heldFor < MIN_RECORDING_MS || !onTranscribe) {
       setVoice('idle')
       setVoiceNote(VOICE_MESSAGES.noSpeech)

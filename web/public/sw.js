@@ -25,6 +25,11 @@ async function keepShell(cache, response) {
       if (!(await cache.match(path))) await cache.add(path)
     }),
   )
+  // Fonts are named only inside the stylesheets, so keep what each one points to as well.
+  for (const path of [...wanted].filter((asset) => asset.endsWith('.css'))) {
+    const css = await cache.match(path)
+    if (css) for (const asset of assetsIn(await css.text())) wanted.add(asset)
+  }
   await cache.put('/', response)
   // Drop bundles an older build used, so the cache doesn't grow with every deploy.
   for (const request of await cache.keys()) {

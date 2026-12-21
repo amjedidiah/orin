@@ -213,6 +213,26 @@ describe('voice input', () => {
     expect(capture).toHaveBeenCalledWith(7)
   })
 
+  it('drops a recording cut off by the composer going away', async () => {
+    const onTranscribe = vi.fn(async () => 'hi')
+    const { unmount } = render(
+      <Composer busy={false} onSend={vi.fn()} onTranscribe={onTranscribe} />,
+    )
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: MIC }), keyPress)
+    })
+    await screen.findByRole('button', { name: 'Stop recording' })
+    advance(1500)
+    unmount()
+    // Stopping the tracks ends the recording, which fires its stop event.
+    FakeRecorder.made[0].stop()
+    await act(async () => undefined)
+
+    expect(track.stop).toHaveBeenCalled()
+    expect(onTranscribe).not.toHaveBeenCalled()
+  })
+
   it('lets go of a microphone granted after the composer is gone', async () => {
     let grant: (media: { getTracks: () => (typeof track)[] }) => void = () => undefined
     getUserMedia.mockReturnValue(new Promise((resolve) => (grant = resolve)))

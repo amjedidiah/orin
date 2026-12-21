@@ -18,7 +18,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from orin.availability import Availability
-from orin.chat import Orchestrator
+from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
 from orin.db import Agent, Fact, Handoff, Store, make_store
 from orin.gateway import HealthStatus, ModelGateway
@@ -267,6 +267,18 @@ async def chat(body: ChatRequest, orchestrator: OrchestratorDep) -> StreamingRes
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class Answer(BaseModel):
+    answer: str
+    images: list[str]
+
+
+@owner_only.post("/ask")
+async def ask(body: ChatRequest, orchestrator: OrchestratorDep) -> Answer:
+    """The whole answer in one response, for clients that can't read a stream (a phone shortcut)."""
+    reply = await gather_reply(orchestrator, body.message)
+    return Answer(answer=reply.joined, images=[f"/api/images/{name}" for name in reply.images])
 
 
 @protected.get("/history")

@@ -42,6 +42,52 @@ async def issue(orchestrator: Orchestrator, name: str = "laptop cli") -> tuple[s
     return made.id, token
 
 
+async def test_cli_pairing_exchanges_the_board_key_for_a_named_token(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    payload = {"name": "Orin CLI on test-mac", "token": "wrong-board-key"}
+    assert (await client.post("/api/cli/token", json=payload)).status_code == 401
+    assert await orchestrator.store.list_owner_tokens() == []
+
+    paired = await client.post("/api/cli/token", json={**payload, "token": OWNER_SECRET})
+
+    assert paired.status_code == 201
+    assert paired.headers["cache-control"] == "no-store"
+    token = paired.json()["token"]
+    assert token.startswith(OWNER_TOKEN_PREFIX)
+    assert (
+        await client.get("/api/agents", headers={"Authorization": f"Bearer {token}"})
+    ).is_success
+    [listed] = await orchestrator.store.list_owner_tokens()
+    assert listed.name == payload["name"]
+
+
+async def test_cli_pairing_shares_the_board_login_rate_limit(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    for _ in range(10):
+        assert (await client.post("/api/session", json={"token": "wrong-key"})).status_code == 401
+
+    response = await client.post("/api/cli/token", json={"name": "Test CLI", "token": OWNER_SECRET})
+
+    assert response.status_code == 429
+    assert await orchestrator.store.list_owner_tokens() == []
+
+
+@pytest.mark.parametrize(("demo", "status"), [(False, 403), (True, 404)])
+async def test_cli_pairing_requires_a_private_instance_with_a_board_key(
+    client: AsyncClient, orchestrator: Orchestrator, demo: bool, status: int
+):
+    orchestrator.settings.orin_public_demo = demo
+    orchestrator.settings.orin_local_open = True
+    orchestrator.settings.orin_owner_token = None
+
+    response = await client.post("/api/cli/token", json={"name": "Test CLI", "token": OWNER_SECRET})
+
+    assert response.status_code == status
+    assert await orchestrator.store.list_owner_tokens() == []
+
+
 @pytest.mark.parametrize(("method", "path"), GUARDED)
 async def test_owner_token_opens_guarded_routes(
     client: AsyncClient, orchestrator: Orchestrator, method: str, path: str

@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 
@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 AGENT_PREFIX = "agent:"
 ROLE_PREFIX = "role:"
+TOOL_PREFIX = "tool:"
 
 INSTRUCTIONS = """You are Orin's router. Pick the best-fit model or agent for the user's request.
 
@@ -25,11 +26,16 @@ Agents and agent roles (they work on the user's own machine, with their own tool
 goes to whichever of its agents is free):
 {agents}
 
+Orin's own tools (Orin runs them now, on the user's own data):
+{tools}
+
 Rules:
 - Pick the model whose strengths fit the request best.
 - Pick an agent only when the task needs what only it has: editing a repository, running \
 commands or tests, or the files and live data on the user's machine. Use models by default.
 - An agent request is one step for that agent. It runs later, when the agent next checks Orin.
+- Pick a tool for requests to set, list, change or remove a reminder, or to read or add to \
+the user's calendar. A tool request is one step for that tool.
 - Prefer a free model when it can do the task well.
 - An image request needs two steps: first a text model writes a detailed image prompt,
   then the image model draws it.
@@ -94,6 +100,17 @@ def role_of(target: str) -> str | None:
     return target.removeprefix(ROLE_PREFIX) if target.startswith(ROLE_PREFIX) else None
 
 
+def tool_of(target: str) -> str | None:
+    return target.removeprefix(TOOL_PREFIX) if target.startswith(TOOL_PREFIX) else None
+
+
+class Option(Protocol):
+    @property
+    def target(self) -> str: ...
+
+    def line(self) -> str: ...
+
+
 def delegated(target: str) -> bool:
     """Whether the step goes to an agent (directly or through a role) rather than a model."""
     return agent_id_of(target) is not None or role_of(target) is not None
@@ -149,8 +166,13 @@ def describe(target_ids: Sequence[str]) -> str:
     return "\n".join(lines) or "(none available)"
 
 
-def describe_agents(agents: Sequence[AgentOption | RoleOption]) -> str:
+def describe_agents(agents: Sequence[Option]) -> str:
     return "\n".join(a.line() for a in agents) or "(none connected)"
+
+
+def single(target: str) -> bool:
+    """A step that must be the whole plan: an agent's (its answer comes later) or a tool's."""
+    return delegated(target) or tool_of(target) is not None
 
 
 def default_route(message: str, reason: str) -> RouteDecision:
@@ -168,8 +190,9 @@ def is_valid(decision: RouteDecision, target_ids: Sequence[str]) -> bool:
         return False
     if any(step.target not in target_ids for step in decision.steps):
         return False
-    if delegated(decision.target) or any(delegated(step.target) for step in decision.steps):
-        # An agent's answer comes later, so nothing can follow or precede it in this turn.
+    if single(decision.target) or any(single(step.target) for step in decision.steps):
+        # An agent's answer comes later, and a tool's answer is final, so nothing can follow
+        # or precede either in this turn.
         return len(decision.steps) == 1 and decision.steps[0].target == decision.target
     # The image model can't write its own prompt, so it never runs first or alone.
     return decision.steps[0].target != MUSE_IMAGE
@@ -181,12 +204,17 @@ async def route(
     context: str,
     target_ids: Sequence[str],
     agents: Sequence[AgentOption | RoleOption] = (),
+    tools: Sequence[Option] = (),
 ) -> RouteDecision:
-    if not target_ids and not agents:
+    if not target_ids and not agents and not tools:
         return default_route(message, "No model is available, so Orin tried Muse Spark.")
     prompt = f"{context_block(context)}\n\nUser request:\n{message}"
-    candidates = [*target_ids, *(a.target for a in agents)]
-    instructions = INSTRUCTIONS.format(models=describe(target_ids), agents=describe_agents(agents))
+    candidates = [*target_ids, *(a.target for a in agents), *(t.target for t in tools)]
+    instructions = INSTRUCTIONS.format(
+        models=describe(target_ids),
+        agents=describe_agents(agents),
+        tools="\n".join(t.line() for t in tools) or "(none)",
+    )
     target_ids = candidates
     try:
         raw = await gateway.route_json(instructions, prompt, schema(target_ids), "route")

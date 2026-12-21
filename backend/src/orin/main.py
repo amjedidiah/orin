@@ -1,6 +1,7 @@
 """FastAPI application."""
 
 import json
+import logging
 import re
 import secrets
 from collections.abc import AsyncIterator
@@ -9,7 +10,7 @@ from dataclasses import asdict, replace
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 from starlette.datastructures import State
@@ -17,7 +18,9 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from orin import calendar
 from orin.availability import Availability
+from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
 from orin.db import Agent, Fact, Handoff, Store, make_store
@@ -51,6 +54,18 @@ from orin.mcp_server import build_mcp_server, mcp_http_app
 from orin.owner_tokens import bearer, owner_token_for
 from orin.privacy import NOT_SENSITIVE
 from orin.registry import MODELS
+from orin.reminders import (
+    Reminder,
+    ReminderError,
+    RemindersBusy,
+    add_reminder,
+    delete_reminder,
+    load_reminders,
+    owner_zone,
+    send_due_reminders,
+    snooze_reminder,
+    when,
+)
 from orin.router import AGENT_PREFIX
 from orin.security import (
     MIN_OWNER_TOKEN_LENGTH,
@@ -63,9 +78,11 @@ from orin.security import (
     uses_https,
 )
 from orin.semantic import chunk_text, embedder_from_settings
-from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished
+from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished, notify
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
+
+logger = logging.getLogger(__name__)
 
 IMAGE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
 
@@ -97,6 +114,11 @@ app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None, lif
 
 @app.exception_handler(JobsBusy)
 async def jobs_busy(_request: Request, error: JobsBusy) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
+@app.exception_handler(RemindersBusy)
+async def reminders_busy(_request: Request, error: RemindersBusy) -> JSONResponse:
     return JSONResponse({"detail": str(error)}, status_code=409)
 
 
@@ -924,7 +946,199 @@ async def cron_jobs(request: Request, orchestrator: OrchestratorDep) -> dict[str
     if not secrets.compare_digest(sent.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="bad cron secret")
     await expire_and_tell(orchestrator.store, settings)  # handoffs past their deadline, too
-    return {"ran": len(await run_due_jobs(orchestrator))}
+    ran = await run_due_jobs(orchestrator)
+
+    async def send(text: str) -> bool:
+        return await notify(settings, settings.redactor.text(text))
+
+    reminded = await send_due_reminders(orchestrator.store, send)
+    return {"ran": len(ran), "reminded": len(reminded)}
+
+
+# --- reminders
+
+ReminderText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+]
+
+
+class ReminderRequest(BaseModel):
+    text: ReminderText
+    at: AwareDatetime
+
+
+class ReminderSnooze(BaseModel):
+    until: AwareDatetime
+
+
+class ReminderOut(BaseModel):
+    id: str
+    text: str
+    due_at: str
+    due: str  # in the owner's time zone, as people read it
+    created_at: str
+    sent_at: str | None
+    delivered: bool
+
+
+async def reminder_out(orchestrator: Orchestrator, reminder: Reminder) -> ReminderOut:
+    zone = await owner_zone(orchestrator.store, orchestrator.settings)
+    return ReminderOut(**asdict(reminder), due=when(reminder, zone))
+
+
+@owner_only.get("/reminders")
+async def reminders(orchestrator: OrchestratorDep) -> list[ReminderOut]:
+    found = sorted(await load_reminders(orchestrator.store), key=lambda r: r.due)
+    return [await reminder_out(orchestrator, r) for r in found]
+
+
+@owner_only.post("/reminders", status_code=201)
+async def create_reminder(body: ReminderRequest, orchestrator: OrchestratorDep) -> ReminderOut:
+    try:
+        reminder = await add_reminder(orchestrator.store, body.text, body.at)
+    except ReminderError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return await reminder_out(orchestrator, reminder)
+
+
+@owner_only.patch("/reminders/{reminder_id}")
+async def snooze(
+    reminder_id: str, body: ReminderSnooze, orchestrator: OrchestratorDep
+) -> ReminderOut:
+    try:
+        reminder = await snooze_reminder(orchestrator.store, reminder_id, body.until)
+    except ReminderError as error:
+        status = 404 if str(error) == "no such reminder" else 422
+        raise HTTPException(status_code=status, detail=str(error)) from error
+    return await reminder_out(orchestrator, reminder)
+
+
+@owner_only.delete("/reminders/{reminder_id}", status_code=204)
+async def remove_reminder(reminder_id: str, orchestrator: OrchestratorDep) -> Response:
+    if not await delete_reminder(orchestrator.store, reminder_id):
+        raise HTTPException(status_code=404, detail="no such reminder")
+    return Response(status_code=204)
+
+
+# --- Google Calendar
+
+
+class CalendarStatus(BaseModel):
+    configured: bool
+    connected: bool
+
+
+class CalendarLink(BaseModel):
+    url: str
+
+
+class EventOut(BaseModel):
+    id: str
+    title: str
+    start: str
+    end: str
+    location: str | None
+    link: str | None
+
+
+class EventRequest(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    start: AwareDatetime
+    end: AwareDatetime
+    description: Annotated[str, StringConstraints(max_length=2000)] | None = None
+
+
+def calendar_failed(error: CalendarError) -> HTTPException:
+    return HTTPException(status_code=409, detail=str(error))
+
+
+@owner_only.get("/calendar")
+async def calendar_status(orchestrator: OrchestratorDep) -> CalendarStatus:
+    return CalendarStatus(
+        configured=calendar.configured(orchestrator.settings),
+        connected=await calendar.connected(orchestrator.store),
+    )
+
+
+@owner_only.post("/calendar/connect")
+async def calendar_connect(orchestrator: OrchestratorDep) -> CalendarLink:
+    """The Google consent page to open in the browser. Google sends it back to the callback."""
+    try:
+        url = await calendar.start_connect(orchestrator.store, orchestrator.settings)
+    except CalendarError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return CalendarLink(url=url)
+
+
+CALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" \
+content="width=device-width"><title>Orin</title><p style="font:16px system-ui;margin:2em">{}</p>"""
+
+
+@public.get("/calendar/callback", response_class=HTMLResponse)
+async def calendar_callback(
+    orchestrator: OrchestratorDep,
+    state: Annotated[str, Query(max_length=200)] = "",
+    code: Annotated[str, Query(max_length=2000)] = "",
+    error: Annotated[str, Query(max_length=200)] = "",
+) -> HTMLResponse:
+    """Where Google sends the browser back. Public because the session cookie is SameSite
+    strict and doesn't ride along on Google's redirect; the single-use state guards it."""
+    settings = orchestrator.settings
+    if settings.orin_public_demo:
+        raise HTTPException(status_code=404, detail="not found")
+    if error or not code:
+        return HTMLResponse(
+            CALLBACK_PAGE.format("Google Calendar wasn't connected. You can close this page."),
+            status_code=400,
+        )
+    try:
+        await calendar.finish_connect(orchestrator.store, settings, code, state)
+    except CalendarError as failure:
+        # This page is public, so it gets a fixed line; the reason goes to the server log.
+        logger.warning("Google Calendar callback failed: %s", failure)
+        return HTMLResponse(
+            CALLBACK_PAGE.format(
+                "Google Calendar wasn't connected. Start connecting again from Orin."
+            ),
+            status_code=400,
+        )
+    return HTMLResponse(
+        CALLBACK_PAGE.format("Google Calendar is connected. You can close this page.")
+    )
+
+
+@owner_only.delete("/calendar", status_code=204)
+async def calendar_disconnect(orchestrator: OrchestratorDep) -> Response:
+    if not await calendar.disconnect(orchestrator.store, orchestrator.settings):
+        raise HTTPException(status_code=404, detail="Google Calendar isn't connected")
+    return Response(status_code=204)
+
+
+@owner_only.get("/calendar/events")
+async def calendar_events(
+    orchestrator: OrchestratorDep, days: Annotated[int, Query(ge=1, le=31)] = 7
+) -> list[EventOut]:
+    try:
+        events = await calendar.upcoming(orchestrator.store, orchestrator.settings, days=days)
+    except CalendarError as error:
+        raise calendar_failed(error) from error
+    return [EventOut(**asdict(event)) for event in events]
+
+
+@owner_only.post("/calendar/events", status_code=201)
+async def add_calendar_event(body: EventRequest, orchestrator: OrchestratorDep) -> EventOut:
+    try:
+        event = await calendar.create_event(
+            orchestrator.store,
+            orchestrator.settings,
+            body.title,
+            body.start,
+            body.end,
+            body.description,
+        )
+    except CalendarError as error:
+        raise calendar_failed(error) from error
+    return EventOut(**asdict(event))
 
 
 @protected.get("/images/{name}")

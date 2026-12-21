@@ -13,6 +13,7 @@ from orin.db import Conversation, Store
 from orin.gateway import Gateway, ProviderError
 from orin.handoffs import NoAgent, agent_status, hand_off, utcnow
 from orin.memory import memory_block, memory_context
+from orin.ops import run_tool, tool_options
 from orin.registry import MODELS, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 from orin.roles import load_roles
 from orin.router import (
@@ -24,6 +25,7 @@ from orin.router import (
     delegated,
     role_of,
     route,
+    tool_of,
 )
 
 Event = dict[str, Any]
@@ -114,8 +116,9 @@ class Orchestrator:
 
         # Demo visitors never reach the owner's agents.
         agents = [] if self.settings.orin_public_demo else await self._agent_options()
+        tools = await tool_options(self.store, self.settings)
         decision = await route(
-            self.gateway, outgoing, context, self.availability.available_ids(), agents
+            self.gateway, outgoing, context, self.availability.available_ids(), agents, tools
         )
         route_record = {**decision.model_dump(), "redactions": redactions}
         yield {"type": "route", **route_record}
@@ -125,11 +128,12 @@ class Orchestrator:
         for index, step in enumerate(decision.steps):
             result = StepResult(target=step.target)
             results.append(result)
-            run = (
-                self._hand_off(index, step, decision.reason, background, result)
-                if delegated(step.target)
-                else self._run_step(index, step, previous, background, result)
-            )
+            if delegated(step.target):
+                run = self._hand_off(index, step, decision.reason, background, result)
+            elif tool_of(step.target) is not None:
+                run = self._use_tool(index, step, outgoing, result)
+            else:
+                run = self._run_step(index, step, previous, background, result)
             async for event in run:
                 yield event
             if result.error:
@@ -212,6 +216,30 @@ class Orchestrator:
             "name": name,
             "status": handoff.status,
         }
+
+    async def _use_tool(
+        self, index: int, step: Step, message: str, result: StepResult
+    ) -> AsyncIterator[Event]:
+        """Run one of Orin's own tools (reminders, calendar) and answer with what it did.
+
+        The tool reads the user's own (redacted) words, not the router's rewrite of them, so a
+        reminder says what the user said."""
+        name = {"reminders": "Reminders", "calendar": "Google Calendar"}.get(
+            tool_of(step.target) or "", "Orin"
+        )
+        result.served_by = "Orin"
+        yield {
+            "type": "step_start",
+            "index": index,
+            "target": step.target,
+            "name": name,
+            "cost": "free",
+            "served_by": "Orin",
+        }
+        result.output = await run_tool(
+            step.target, self.store, self.settings, self.gateway, message
+        )
+        yield {"type": "token", "index": index, "text": result.output}
 
     async def _run_step(
         self, index: int, step: Step, previous: str, context: str, result: StepResult

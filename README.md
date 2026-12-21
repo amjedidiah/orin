@@ -37,6 +37,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Agent roles, with time, step and cost limits on each handoff          | 4     | Done    |
 | Scheduled jobs, with results in history or on Telegram                | 4     | Done    |
 | Guardrails: allowlists per role, plan approval and breach flags       | 4     | Done    |
+| Reminders and Google Calendar, from chat, Telegram, the CLI and MCP   | 4     | Done    |
 
 ## Run it locally
 
@@ -158,6 +159,39 @@ A scheduler runs due jobs by calling `/api/cron/jobs` with `Authorization: Beare
 
 ```sh
 curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://your-orin.example/api/cron/jobs
+```
+
+## Reminders and your calendar
+
+Ask Orin in chat or on Telegram, for example "remind me at 5 to call the bank" or "what's on my calendar this week?". Orin runs these itself and answers at once. From the terminal:
+
+```sh
+orin remind "call the bank" --at 17:00     # also "tomorrow 9:30", "in 30m" or an ISO time
+orin reminders                             # list; `orin reminders snooze ID --until …`, `… delete ID`
+```
+
+Times in chat use the `timezone` in your profile (for example `timezone: Africa/Lagos`), else `ORIN_TIMEZONE`. The CLI reads times in your computer's time zone. A reminder goes to you on Telegram once, when the scheduler next calls `/api/cron/jobs` after it's due (see [Schedule jobs](#schedule-jobs)). On Vercel's Hobby plan that route runs once a day, so for reminders on time, call it every minute or few from another scheduler. The owner API is `/api/reminders`.
+
+To connect Google Calendar:
+
+1. In Google Cloud, enable the Google Calendar API and configure the OAuth consent screen with user type **External**, adding your Google account as a test user. While the app's publishing status is **Testing**, Google expires its refresh tokens after 7 days, so publish the app (**In production**) to keep access. Then create an OAuth client of type **Web application** and add `<ORIN_PUBLIC_URL>/api/calendar/callback` as an authorized redirect URI.
+2. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `ORIN_PUBLIC_URL`, and an `ORIN_ENCRYPTION_KEY` made with `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep that key safe: without it Orin can't read the stored calendar access.
+3. Ask Orin for the consent page with an owner token, open the `url` it returns in your browser and allow access:
+
+   ```sh
+   curl -fsS -X POST -H "Authorization: Bearer $ORIN_TOKEN" https://your-orin.example/api/calendar/connect
+   ```
+
+   `GET /api/calendar` shows whether it's connected, and `DELETE /api/calendar` disconnects and revokes it.
+
+Orin asks only for the `calendar.events.owned` scope (events on calendars you own), reads and adds events on your primary calendar, and never invites guests. The access it gets is stored encrypted and is never logged or returned by the API. If you revoke it in your Google account, or it expires, Orin says so and you connect again.
+
+Agents get the same tools over MCP (`list_reminders`, `create_reminder`, `calendar_events`, `create_calendar_event`), but only agents in the `ops` role see or can call them:
+
+```sh
+# backend/
+uv run python scripts/agent.py define-role ops --description "calendar and reminders"
+uv run python scripts/agent.py set-role my-agent ops
 ```
 
 ## Talk to Orin on Telegram

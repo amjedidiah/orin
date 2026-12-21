@@ -26,6 +26,18 @@ export type HandoffStatus =
   | 'waiting'
   | 'timed_out'
   | 'over_budget'
+  | 'awaiting_approval'
+
+/** The plan an agent sent for the owner's yes, and the decision once made. */
+export type HandoffApproval = {
+  state: 'pending' | 'approved' | 'rejected'
+  summary: string
+  files: string[]
+  commands: string[]
+  /** What the plan would do outside the role's allowlists. */
+  breaches: string[]
+  note?: string | null
+}
 
 /** A step Orin handed to one of the owner's agents; its answer arrives later. */
 export type HandoffView = {
@@ -34,6 +46,9 @@ export type HandoffView = {
   name: string
   status: HandoffStatus
   result: string | null
+  approval?: HandoffApproval | null
+  /** What the finished work did outside the role's allowlists or the approved plan. */
+  breaches?: string[]
 }
 
 /** GET /api/handoffs/{id}, the fields the board uses. */
@@ -42,6 +57,8 @@ export type HandoffDetail = {
   agent_id: string
   status: HandoffStatus
   result: string | null
+  approval?: HandoffApproval | null
+  outcome?: { breaches?: string[] } | null
 }
 
 export type StepView = {

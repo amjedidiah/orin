@@ -18,6 +18,8 @@ from orin.handoffs import (
     mark_limited,
     reassign,
     record_progress,
+    release_agent,
+    request_approval,
     utcnow,
 )
 from orin.roles import (
@@ -256,3 +258,22 @@ async def test_a_finished_handoff_keeps_its_outcome(store: Store):
 
     assert done is not None
     assert (done.status, done.outcome, done.deadline) == ("done", outcome, None)
+
+
+async def test_a_handoff_held_for_approval_moves_on_when_its_agent_goes(store: Store):
+    first = await hand_off(store, "Fix the login bug", "needs the repo", role="coding")
+    second = await hand_off(store, "Fix the signup bug", "needs the repo", role="coding")
+    for handoff in (first, second):
+        held = await request_approval(store, "codex", handoff.id, 1, "Patch it", ["src/a.py"], [])
+        assert held is not None and held.status == "awaiting_approval"
+
+    limited = await mark_limited(store, "codex")
+    await store.set_agent_role("grok", "coding")
+    await store.create_agent("codex-2", "Codex 2", "hash-codex-2", ["read", "write"], [])
+    await store.set_agent_role("codex-2", "coding")
+    await store.revoke_agent("grok")
+    released = await release_agent(store, "grok")
+
+    assert limited is not None and [h.agent_id for h in limited] == ["grok", "grok"]
+    assert all(h.status == "open" and h.approval is None for h in limited)
+    assert [(h.agent_id, h.assignment) for h in released] == [("codex-2", 3), ("codex-2", 3)]

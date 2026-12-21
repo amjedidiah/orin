@@ -18,7 +18,7 @@ from orin import telegram
 from orin.chat import Orchestrator
 from orin.main import app
 from orin.registry import MUSE_IMAGE, MUSE_SPARK
-from orin.telegram import Telegram, handle_update, handoff_finished, notify
+from orin.telegram import Telegram, approval_needed, handle_update, handoff_finished, notify
 from orin.voice import VoiceError, to_wav, transcribe
 
 OWNER = 4242
@@ -349,6 +349,30 @@ async def test_notify_sends_to_the_owner_only_when_set_up(
 
     bare = owner.settings.model_copy(update={"telegram_owner_id": None})
     assert not await notify(bare, "nothing")
+
+
+async def test_a_plan_waiting_for_approval_is_sent_to_the_owner(
+    owner: Orchestrator, bot: Telegram, fake: FakeTelegram
+):
+    from orin.handoffs import request_approval
+
+    store = owner.store
+    await store.create_agent("codex", "Codex", "hash", ["read", "write"], [])
+    handoff = await store.create_handoff(
+        "h1", "codex", "Fix the login bug", "repo", [], limits={"allowed_paths": ["src/**"]}
+    )
+    held = await request_approval(
+        store, "codex", "h1", handoff.assignment, "Patch the form", [".env"], []
+    )
+    assert held is not None
+
+    await approval_needed(owner.settings, held, bot)
+
+    [text] = fake.texts()
+    assert text.startswith("codex is waiting for your approval: Fix the login bug")
+    assert "Patch the form" in text
+    assert "- changed .env, outside the role's allowed paths" in text
+    assert text.endswith("Approve or reject it on the board.")
 
 
 async def test_long_replies_are_split(bot: Telegram, fake: FakeTelegram):

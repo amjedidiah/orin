@@ -26,6 +26,7 @@ from orin.handoffs import (
     NoAgent,
     agent_status,
     clear_limit,
+    decide_approval,
     dispatch_waiting,
     hand_off,
     mark_limited,
@@ -424,6 +425,7 @@ class HandoffOut(BaseModel):
     cost_usd: float
     timeouts: int
     outcome: dict[str, Any] | None
+    approval: dict[str, Any] | None
     progress: list[ProgressOut] | None = None
     result: str | None = None
 
@@ -542,8 +544,10 @@ async def handoff(handoff_id: str, orchestrator: OrchestratorDep) -> HandoffOut:
 
 
 class HandoffChange(BaseModel):
-    action: Literal["cancel", "reassign"]
+    action: Literal["cancel", "reassign", "approve", "reject"]
     agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+    # With approve or reject: what the agent should know, such as what to change in its plan.
+    note: Reason | None = None
 
 
 @owner_only.patch("/handoffs/{handoff_id}")
@@ -558,6 +562,10 @@ async def change_handoff(
             changed = await store.cancel_handoff(handoff_id)
             if changed is not None:
                 await handoff_finished(store, orchestrator.settings, changed)
+        elif body.action in ("approve", "reject"):
+            changed = await decide_approval(store, handoff_id, body.action == "approve", body.note)
+            if changed is None:
+                raise HTTPException(status_code=409, detail="the handoff isn't waiting on a plan")
         else:
             changed = await reassign(store, handoff_id, body.agent_id, "reassigned by the owner")
     except NoAgent as error:

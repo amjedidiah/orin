@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import type { HandoffView, Turn } from '../types'
@@ -168,4 +168,101 @@ it('names a role in the route as one of its agents', () => {
   render(<CallSlip turn={turn} names={new Map()} />)
 
   expect(screen.getByText('a coding agent')).toBeInTheDocument()
+})
+
+it("shows a plan waiting for the owner's yes and sends the decision with a note", async () => {
+  const onDecide = vi.fn()
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'awaiting_approval',
+    approval: {
+      state: 'pending',
+      summary: 'Patch the login form',
+      files: ['src/login.ts', 'package.json'],
+      commands: ['npm test'],
+      breaches: ["changed package.json, outside the role's allowed paths"],
+    },
+  }
+
+  render(
+    <CallSlip turn={turnWith({ handoff })} names={new Map()} onDecideHandoff={onDecide} />,
+  )
+  await userEvent.type(screen.getByLabelText('Note for the agent'), 'Leave package.json')
+  await userEvent.click(screen.getByRole('button', { name: 'Reject' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Approve' }))
+
+  expect(screen.getByRole('status')).toHaveTextContent('waiting for your yes to its plan')
+  expect(screen.getByText('Patch the login form')).toBeInTheDocument()
+  expect(screen.getByRole('note')).toHaveTextContent("outside the role's allowed paths")
+  expect(onDecide).toHaveBeenNthCalledWith(1, 'h1', false, 'Leave package.json')
+  expect(onDecide).toHaveBeenNthCalledWith(2, 'h1', true, 'Leave package.json')
+})
+
+it('flags work that went outside the guardrails', () => {
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'over_budget',
+    breaches: ['ran `curl https://example.com`, which the role allows no network for'],
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} />)
+
+  expect(screen.getByRole('note')).toHaveTextContent("Outside the role's guardrails")
+  expect(screen.getByRole('note')).toHaveTextContent('curl https://example.com')
+})
+
+it("leaves the breaches to a finished result, which already lists them", () => {
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'done',
+    result: 'Fixed it\n\n**Outside the guardrails**\n- ran `curl https://example.com`',
+    breaches: ['ran `curl https://example.com`, which the role allows no network for'],
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} />)
+
+  expect(screen.queryByRole('note')).toBeNull()
+  expect(screen.getByText('Outside the guardrails')).toBeInTheDocument()
+})
+
+it('disables Approve and Reject while the decision is being sent', async () => {
+  let finish!: () => void
+  const onDecide = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'awaiting_approval',
+    approval: { state: 'pending', summary: 'Patch it', files: [], commands: [], breaches: [] },
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onDecideHandoff={onDecide} />)
+  await userEvent.click(screen.getByRole('button', { name: 'Approve' }))
+
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled()
+  await userEvent.click(screen.getByRole('button', { name: 'Reject' }))
+  expect(onDecide).toHaveBeenCalledTimes(1)
+
+  await act(async () => finish())
+
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
+})
+
+it('says when the owner rejected a plan', () => {
+  const handoff: HandoffView = {
+    ...HANDOFF,
+    status: 'picked_up',
+    approval: {
+      state: 'rejected',
+      summary: 'x',
+      files: [],
+      commands: [],
+      breaches: [],
+      note: 'Smaller change, please',
+    },
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onDecideHandoff={vi.fn()} />)
+
+  expect(screen.getByText(/You rejected its plan: Smaller change, please/)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
 })

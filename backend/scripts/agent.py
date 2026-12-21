@@ -11,20 +11,31 @@ Run from `backend/`:
         --timeout 60 --max-steps 20 --max-cost 5
     uv run python scripts/agent.py set-role codex-1a2b coding
     uv run python scripts/agent.py roles
+    uv run python scripts/agent.py define-role coding --allow-command "npm test" \
+        --allow-command "git diff *" --allow-path "src/**" --needs-approval
+    uv run python scripts/agent.py settings coding
 
 Uses the same database as the app: local SQLite, or Postgres when DATABASE_URL is set.
 """
 
 import argparse
 import asyncio
+import json
 import re
 import secrets
 
 from orin.config import get_settings
 from orin.db import PostgresStore, make_store
+from orin.guardrails import claude_settings, codex_config
 from orin.handoffs import release_agent
 from orin.mcp_server import READ_SCOPE, WRITE_SCOPE, hash_token, new_token
 from orin.roles import ROLE_NAME, Role, load_roles, save_roles
+
+
+def allowlist(items: list[str] | None) -> str:
+    if items is None:
+        return "any"
+    return ", ".join(items) or "none"
 
 
 def agent_id(name: str) -> str:
@@ -62,6 +73,32 @@ async def main() -> None:
     define.add_argument("--timeout", type=int, help="minutes per assignment")
     define.add_argument("--max-steps", type=int, help="progress reports allowed")
     define.add_argument("--max-cost", type=float, help="US dollars allowed")
+    define.add_argument(
+        "--allow-command",
+        action="append",
+        help="a command the role may run, `*` for anything (repeatable; default: no limit)",
+    )
+    define.add_argument(
+        "--allow-path",
+        action="append",
+        help="files the role may change, gitignore-style (repeatable; default: no limit)",
+    )
+    define.add_argument("--no-commands", action="store_true", help="the role runs no commands")
+    define.add_argument("--no-writes", action="store_true", help="the role changes no files")
+    define.add_argument(
+        "--needs-approval",
+        action="store_true",
+        help="hold each handoff until you approve the agent's plan",
+    )
+    agent_settings = commands.add_parser(
+        "settings", help="print Claude Code and Codex settings that enforce a role"
+    )
+    agent_settings.add_argument("role")
+    agent_settings.add_argument(
+        "--only",
+        choices=["claude", "codex-config"],
+        help="print just one file, ready to save",
+    )
     remove_role = commands.add_parser(
         "remove-role", help="delete a role (its agents become generalists)"
     )
@@ -116,6 +153,9 @@ async def main() -> None:
                     f"\tpreferred {role.preferred_agent or '-'}"
                     f"\ttimeout {limits['timeout_minutes']}m"
                     f"\tsteps {role.max_steps or '-'}\tcost {role.max_cost_usd or '-'}"
+                    f"\tcommands {allowlist(role.allowed_commands)}"
+                    f"\tpaths {allowlist(role.allowed_paths)}"
+                    f"\tapproval {'yes' if role.needs_approval else 'no'}"
                 )
         elif args.command == "define-role":
             if not ROLE_NAME.match(args.name):
@@ -127,6 +167,10 @@ async def main() -> None:
                     parser.error(f"{flag} must be at least 1")
             if args.max_cost is not None and args.max_cost <= 0:
                 parser.error("--max-cost must be more than 0")
+            if args.no_commands and args.allow_command:
+                parser.error("--no-commands and --allow-command don't go together")
+            if args.no_writes and args.allow_path:
+                parser.error("--no-writes and --allow-path don't go together")
             roles = await load_roles(store)
             roles[args.name] = Role(
                 name=args.name,
@@ -137,9 +181,33 @@ async def main() -> None:
                 timeout_minutes=args.timeout,
                 max_steps=args.max_steps,
                 max_cost_usd=args.max_cost,
+                allowed_commands=[] if args.no_commands else args.allow_command,
+                allowed_paths=[] if args.no_writes else args.allow_path,
+                needs_approval=args.needs_approval,
             )
             await save_roles(store, roles)
             print(f"saved role {args.name}; new handoffs use it, current ones keep their limits")
+        elif args.command == "settings":
+            role = (await load_roles(store)).get(args.role)
+            if role is None:
+                print(f"no role {args.role}; define it first with define-role")
+                return
+            files = {
+                "claude": (
+                    ".claude/settings.json in the repository",
+                    json.dumps(claude_settings(role), indent=2) + "\n",
+                ),
+                "codex-config": (
+                    f"$CODEX_HOME/orin-{role.name}.config.toml, used with"
+                    f" `codex --profile orin-{role.name}`",
+                    codex_config(role),
+                ),
+            }
+            if args.only:
+                print(files[args.only][1], end="")
+            else:
+                for where, text in files.values():
+                    print(f"=== Save as {where}\n{text}")
         elif args.command == "remove-role":
             roles = await load_roles(store)
             if roles.pop(args.name, None) is None:

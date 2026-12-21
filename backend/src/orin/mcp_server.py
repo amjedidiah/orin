@@ -45,6 +45,7 @@ from orin.handoffs import dispatch_waiting, needs_approval, record_progress, req
 from orin.memory import memory_context
 from orin.reminders import (
     ReminderError,
+    RemindersBusy,
     add_reminder,
     load_reminders,
     owner_zone,
@@ -704,7 +705,7 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
         db, agent_id = await ops_caller(WRITE_SCOPE)
         try:
             reminder = await add_reminder(db, text, at)
-        except ReminderError as error:
+        except (ReminderError, RemindersBusy) as error:
             raise ToolError(str(error)) from error
         zone = await owner_zone(db, settings)
         await record(db, agent_id, "create_reminder", wrote=True, text_chars=len(text))

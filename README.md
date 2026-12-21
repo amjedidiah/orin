@@ -174,7 +174,7 @@ Times in chat use the `timezone` in your profile (for example `timezone: Africa/
 
 To connect Google Calendar:
 
-1. In Google Cloud, create an OAuth client of type **Web application**, enable the Google Calendar API, and add `<ORIN_PUBLIC_URL>/api/calendar/callback` as an authorized redirect URI.
+1. In Google Cloud, enable the Google Calendar API and configure the OAuth consent screen with user type **External**, adding your Google account as a test user. While the app's publishing status is **Testing**, Google expires its refresh tokens after 7 days, so publish the app (**In production**) to keep access. Then create an OAuth client of type **Web application** and add `<ORIN_PUBLIC_URL>/api/calendar/callback` as an authorized redirect URI.
 2. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `ORIN_PUBLIC_URL`, and an `ORIN_ENCRYPTION_KEY` made with `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Keep that key safe: without it Orin can't read the stored calendar access.
 3. Ask Orin for the consent page with an owner token, open the `url` it returns in your browser and allow access:
 
@@ -184,7 +184,7 @@ To connect Google Calendar:
 
    `GET /api/calendar` shows whether it's connected, and `DELETE /api/calendar` disconnects and revokes it.
 
-Orin asks only for the `calendar.events` scope, reads and adds events on your primary calendar, and never invites guests. The access it gets is stored encrypted and is never logged or returned by the API. If you revoke it in your Google account, Orin says so and you connect again.
+Orin asks only for the `calendar.events.owned` scope (events on calendars you own), reads and adds events on your primary calendar, and never invites guests. The access it gets is stored encrypted and is never logged or returned by the API. If you revoke it in your Google account, or it expires, Orin says so and you connect again.
 
 Agents get the same tools over MCP (`list_reminders`, `create_reminder`, `calendar_events`, `create_calendar_event`), but only agents in the `ops` role see or can call them:
 

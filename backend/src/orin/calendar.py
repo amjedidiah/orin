@@ -25,8 +25,8 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
-# Read and write events on calendars the owner can reach; nothing else of their account.
-SCOPE = "https://www.googleapis.com/auth/calendar.events"
+# Read and add events on calendars the owner owns; nothing else of their account.
+SCOPE = "https://www.googleapis.com/auth/calendar.events.owned"
 TOKEN_KEY = "calendar:token"
 STATE_KEY = "calendar:state"
 # How long the owner has to finish Google's consent screen.
@@ -164,7 +164,7 @@ async def _access_token(store: Store, settings: Settings, http: httpx.AsyncClien
     if response.status_code == 400 and _error_code(response) == "invalid_grant":
         # Revoked in the Google account, or expired: the stored token is no use any more.
         await store.kv_delete(TOKEN_KEY)
-        raise CalendarError("Google Calendar access was revoked; connect it again")
+        raise CalendarError("Google Calendar access was revoked or has expired; connect it again")
     if response.status_code != 200:
         raise CalendarError(f"Google refused the token refresh (HTTP {response.status_code})")
     return response.json()["access_token"]

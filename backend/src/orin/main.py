@@ -57,6 +57,7 @@ from orin.registry import MODELS
 from orin.reminders import (
     Reminder,
     ReminderError,
+    RemindersBusy,
     add_reminder,
     delete_reminder,
     load_reminders,
@@ -113,6 +114,11 @@ app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None, lif
 
 @app.exception_handler(JobsBusy)
 async def jobs_busy(_request: Request, error: JobsBusy) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=409)
+
+
+@app.exception_handler(RemindersBusy)
+async def reminders_busy(_request: Request, error: RemindersBusy) -> JSONResponse:
     return JSONResponse({"detail": str(error)}, status_code=409)
 
 

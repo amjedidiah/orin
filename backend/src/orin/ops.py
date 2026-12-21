@@ -19,6 +19,7 @@ from orin.db import Store
 from orin.gateway import Gateway, ProviderError
 from orin.reminders import (
     ReminderError,
+    RemindersBusy,
     add_reminder,
     delete_reminder,
     load_reminders,
@@ -176,7 +177,7 @@ async def run_reminders(
                 return f"Snoozed to {when(moved, zone)}: {moved.text}"
             case _:
                 return "I couldn't work out the reminder from that."
-    except ReminderError as error:
+    except (ReminderError, RemindersBusy) as error:
         return f"I couldn't do that: {error}."
     except ValueError:
         return "I couldn't read a time from that. Try a time like 17:00 or tomorrow 9:00."

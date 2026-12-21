@@ -68,8 +68,28 @@ async def load_reminders(store: Store) -> list[Reminder]:
     return [Reminder(**fields) for fields in json.loads(raw)] if raw else []
 
 
-async def save_reminders(store: Store, reminders: list[Reminder]) -> None:
-    await store.kv_set(REMINDERS_KEY, json.dumps([asdict(r) for r in reminders]))
+class RemindersBusy(RuntimeError):
+    """The reminder list kept changing underneath a change; try again."""
+
+
+SWAP_TRIES = 20
+
+
+async def change_reminders(
+    store: Store, change: Callable[[list[Reminder]], list[Reminder] | None]
+) -> bool:
+    """Apply `change` to the reminder list atomically: if the list changed meanwhile, read it
+    again and redo the change, so two changes at once never undo each other. False if `change`
+    returned None (nothing to do)."""
+    for _ in range(SWAP_TRIES):
+        raw = await store.kv_get(REMINDERS_KEY)
+        reminders = [Reminder(**fields) for fields in json.loads(raw)] if raw else []
+        changed = change(reminders)
+        if changed is None:
+            return False
+        if await store.kv_swap(REMINDERS_KEY, raw, json.dumps([asdict(r) for r in changed])):
+            return True
+    raise RemindersBusy("the reminder list kept changing; try again")
 
 
 def pending(reminders: list[Reminder]) -> list[Reminder]:
@@ -87,16 +107,18 @@ async def add_reminder(
         raise ReminderError("a reminder's time needs a time zone")
     if at <= now:
         raise ReminderError("that time has already passed")
-    reminders = await load_reminders(store)
-    if len(pending(reminders)) >= MAX_REMINDERS:
-        raise ReminderError(f"Orin keeps at most {MAX_REMINDERS} reminders")
     reminder = Reminder(
         id=uuid.uuid4().hex[:12],
         text=text,
         due_at=at.astimezone(UTC).isoformat(),
         created_at=now.isoformat(),
     )
-    await save_reminders(store, [*reminders, reminder])
+
+    def change(reminders: list[Reminder]) -> list[Reminder] | None:
+        return None if len(pending(reminders)) >= MAX_REMINDERS else [*reminders, reminder]
+
+    if not await change_reminders(store, change):
+        raise ReminderError(f"Orin keeps at most {MAX_REMINDERS} reminders")
     return reminder
 
 
@@ -107,25 +129,34 @@ async def snooze_reminder(
     now = now or utcnow()
     if until.tzinfo is None or until <= now:
         raise ReminderError("snooze to a time that hasn't passed, with a time zone")
-    reminders = await load_reminders(store)
-    for index, reminder in enumerate(reminders):
-        if reminder.id == reminder_id:
-            moved = replace(
-                reminder, due_at=until.astimezone(UTC).isoformat(), sent_at=None, delivered=False
-            )
-            reminders[index] = moved
-            await save_reminders(store, reminders)
-            return moved
-    raise ReminderError("no such reminder")
+    moved: list[Reminder] = []
+
+    def change(reminders: list[Reminder]) -> list[Reminder] | None:
+        moved.clear()
+        for index, reminder in enumerate(reminders):
+            if reminder.id == reminder_id:
+                moved.append(
+                    replace(
+                        reminder,
+                        due_at=until.astimezone(UTC).isoformat(),
+                        sent_at=None,
+                        delivered=False,
+                    )
+                )
+                return [*reminders[:index], moved[0], *reminders[index + 1 :]]
+        return None
+
+    if not await change_reminders(store, change):
+        raise ReminderError("no such reminder")
+    return moved[0]
 
 
 async def delete_reminder(store: Store, reminder_id: str) -> bool:
-    reminders = await load_reminders(store)
-    kept = [r for r in reminders if r.id != reminder_id]
-    if len(kept) == len(reminders):
-        return False
-    await save_reminders(store, kept)
-    return True
+    def change(reminders: list[Reminder]) -> list[Reminder] | None:
+        kept = [r for r in reminders if r.id != reminder_id]
+        return kept if len(kept) < len(reminders) else None
+
+    return await change_reminders(store, change)
 
 
 def when(reminder: Reminder, zone: ZoneInfo) -> str:
@@ -146,10 +177,15 @@ async def send_due_reminders(
         delivered = await send(f"Reminder: {reminder.text}")
         sent.append(replace(reminder, sent_at=at.isoformat(), delivered=delivered))
     if sent:
-        # Read again: a reminder added or snoozed meanwhile must survive this write.
+        # Mark them sent atomically: a reminder added, snoozed or marked by another run
+        # meanwhile must survive this write.
         by_id = {(r.id, r.due_at): r for r in sent}
-        current = [by_id.get((r.id, r.due_at), r) for r in await load_reminders(store)]
-        done = sorted((r for r in current if r.sent_at), key=lambda r: r.sent_at or "")
-        dropped = {r.id for r in done[:-KEEP_SENT]} if len(done) > KEEP_SENT else set()
-        await save_reminders(store, [r for r in current if r.id not in dropped])
+
+        def mark(reminders: list[Reminder]) -> list[Reminder]:
+            current = [by_id.get((r.id, r.due_at), r) for r in reminders]
+            done = sorted((r for r in current if r.sent_at), key=lambda r: r.sent_at or "")
+            dropped = {r.id for r in done[:-KEEP_SENT]} if len(done) > KEEP_SENT else set()
+            return [r for r in current if r.id not in dropped]
+
+        await change_reminders(store, mark)
     return sent

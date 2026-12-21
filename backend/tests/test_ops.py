@@ -2,6 +2,7 @@
 
 Every event, calendar and token here is synthetic; Google is a mock transport."""
 
+import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,7 @@ from orin.main import app
 from orin.ops import CALENDAR, REMINDERS
 from orin.registry import MUSE_SPARK
 from orin.reminders import (
+    REMINDERS_KEY,
     ReminderError,
     add_reminder,
     load_reminders,
@@ -150,6 +152,47 @@ async def test_two_cron_runs_at_once_send_a_reminder_once(orchestrator: Orchestr
         raise AssertionError("sent twice")
 
     assert await send_due_reminders(store, send, NOW + timedelta(minutes=2)) == []
+
+
+async def test_two_cron_runs_at_once_leave_no_reminder_waiting(orchestrator: Orchestrator):
+    store = orchestrator.store
+    for text in ("stand-up", "call the bank"):
+        await add_reminder(store, text, NOW + timedelta(minutes=1), now=NOW)
+    sent: list[str] = []
+    both_sent = asyncio.Event()
+    both_read = asyncio.Event()
+    reads = 0
+    real_get = store.kv_get
+
+    async def send(text: str) -> bool:
+        # Each run claims and sends one reminder, then waits for the other run to send its own.
+        sent.append(text)
+        if len(sent) == 2:
+            both_sent.set()
+        await both_sent.wait()
+        return True
+
+    async def get_after_the_other_run_reads(key: str) -> str | None:
+        # Both runs read the list before either marks its reminder sent.
+        nonlocal reads
+        value = await real_get(key)
+        if key == REMINDERS_KEY and both_sent.is_set() and reads < 2:
+            reads += 1
+            if reads == 2:
+                both_read.set()
+            await both_read.wait()
+        return value
+
+    store.kv_get = get_after_the_other_run_reads  # type: ignore[method-assign]
+    at = NOW + timedelta(minutes=2)
+    first, second = await asyncio.gather(
+        send_due_reminders(store, send, at), send_due_reminders(store, send, at)
+    )
+    store.kv_get = real_get  # type: ignore[method-assign]
+
+    assert (len(first), len(second)) == (1, 1)
+    assert sorted(sent) == ["Reminder: call the bank", "Reminder: stand-up"]
+    assert pending(await load_reminders(store)) == []
 
 
 async def test_a_snoozed_reminder_goes_out_again(orchestrator: Orchestrator):
@@ -327,7 +370,8 @@ async def test_connecting_stores_the_refresh_token_sealed(
     )
 
     assert query["redirect_uri"] == ["https://orin.example/api/calendar/callback"]
-    assert query["access_type"] == ["offline"] and query["scope"] == [calendar.SCOPE]
+    assert query["access_type"] == ["offline"]
+    assert query["scope"] == ["https://www.googleapis.com/auth/calendar.events.owned"]
     sealed = await store.kv_get(calendar.TOKEN_KEY)
     assert sealed is not None and REFRESH not in sealed
     assert unseal(settings, sealed) == REFRESH
@@ -386,7 +430,7 @@ async def test_a_revoked_token_is_dropped_with_a_clear_error(
     await connect(store, settings, google)
     google.revoked = True
 
-    with pytest.raises(CalendarError, match="revoked"):
+    with pytest.raises(CalendarError, match="revoked or has expired; connect it again"):
         await calendar.upcoming(store, settings, client=google.client())
     assert not await calendar.connected(store)
 

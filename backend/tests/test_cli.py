@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from orin.cli import commands as cli
@@ -281,6 +282,51 @@ def test_login_checks_access_and_saves_a_private_config(
     assert config_file.read_file(path) == Config(url="http://orin.test", token=TOKEN)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert TOKEN not in result.output
+
+
+def test_login_keeps_the_vault_settings(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.delenv("ORIN_URL")
+    monkeypatch.delenv("ORIN_TOKEN")
+    path = tmp_path / "config.toml"
+    config_file.save(Config(vault_allow=("/home/synthetic/notes",), vault_deny=("private/*",)))
+
+    result = runner.invoke(cli.app, ["login", "--url", "http://orin.test"], input=f"{TOKEN}\n")
+
+    assert result.exit_code == 0, result.output
+    assert config_file.read_file(path) == Config(
+        url="http://orin.test",
+        token=TOKEN,
+        vault_allow=("/home/synthetic/notes",),
+        vault_deny=("private/*",),
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['vault = "~/notes"\n', '[vault]\nallow = "~/notes"\n', '[vault]\ndeny = ["a", 1]\n'],
+)
+def test_malformed_vault_settings_are_refused(
+    text: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+
+    with pytest.raises(typer.Exit):
+        config_file.read_file(path)
+    assert "vault" in capsys.readouterr().err
+
+
+def test_malformed_vault_settings_stop_the_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text('[vault]\nallow = "~/notes"\n')
+    monkeypatch.setenv("ORIN_CONFIG", str(path))
+
+    result = runner.invoke(cli.app, ["vault", "sync", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "must be a list of strings" in result.stderr
 
 
 def test_login_with_a_bad_token_saves_nothing(

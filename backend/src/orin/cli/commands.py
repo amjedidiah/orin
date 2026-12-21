@@ -2,6 +2,7 @@
 
 import sys
 import time
+from dataclasses import replace
 from typing import Annotated, Any
 
 import click
@@ -76,12 +77,8 @@ def login(
         hide_input=True,
         show_default=False,
     ).strip()
-    new = Config(
-        url=url,
-        token=token or None,
-        local_model_url=current.local_model_url,
-        local_model=current.local_model,
-    )
+    # Keep everything else in the file, such as the local model and [vault] settings.
+    new = replace(current, url=url, token=token or None)
     with client_for(new) as client:
         try:
             client.check_access()
@@ -251,6 +248,9 @@ memory_app = typer.Typer(help="See and export what Orin remembers.", no_args_is_
 profile_app = typer.Typer(help="The profile Orin keeps about you.", no_args_is_help=True)
 app.add_typer(memory_app, name="memory")
 app.add_typer(profile_app, name="profile")
+from orin.cli.vault import vault_app  # noqa: E402  (vault.py imports helpers from here)
+
+app.add_typer(vault_app, name="vault")
 
 
 @app.command()

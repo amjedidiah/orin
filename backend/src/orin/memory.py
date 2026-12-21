@@ -39,6 +39,12 @@ async def memory_context(store: Store, query: str) -> str:
     `profile_truncated` says entries were left out."""
     profile = await store.profile()
     facts = relevant_facts(await store.live_facts(FACT_POOL), query)
+    # Half the slots at most, so word matches and open tasks keep room after them.
+    related = await store.related_facts(query, FACT_LIMIT // 2)
+    if related:
+        # Closest in meaning first, then the word matches and open tasks.
+        ids = {fact.id for fact in related}
+        facts = [*related, *(fact for fact in facts if fact.id not in ids)][:FACT_LIMIT]
     if not profile and not facts:
         return ""
     kept: dict[str, str] = {}

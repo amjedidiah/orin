@@ -222,6 +222,22 @@ async def test_an_edit_makes_the_editor_the_facts_source(orchestrator: Orchestra
     assert await store.fact(fact.id) == changed
 
 
+async def test_an_older_match_outranks_newer_unrelated_facts(orchestrator: Orchestrator):
+    store = orchestrator.store
+    await store.add_note("owner", "takes insulin on the Accra flight")
+    await store.add_note("owner", "flight to Accra on Friday")
+    for n in range(200):
+        await store.add_note("owner", f"unrelated note {n}")
+    await store.add_note("owner", "finish the deck", kind="task")
+
+    text = await memory_context(store, "when is my Accra flight?")
+
+    texts = [fact["text"] for fact in json.loads(text)["facts"]]
+    assert len(text) <= MEMORY_CHARS
+    assert texts[:2] == ["flight to Accra on Friday", "finish the deck"]
+    assert all("insulin" not in fact for fact in texts)
+
+
 async def test_no_memory_means_no_block(orchestrator: Orchestrator):
     assert await memory_context(orchestrator.store, "hi") == ""
     assert memory_block("") == ""

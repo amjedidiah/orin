@@ -868,6 +868,11 @@ class Store(Protocol):
         (updated_at, id) of the last fact of the previous page."""
         ...
 
+    async def matching_facts(self, words: Sequence[str], limit: int) -> list[Fact]:
+        """Live facts containing any of `words` (case-insensitive), most recently updated
+        first, however old they are."""
+        ...
+
     async def fact(self, fact_id: str) -> Fact | None:
         """A fact that isn't deleted."""
         ...
@@ -1476,6 +1481,19 @@ class SQLiteStore:
             " AND (? = '' OR updated_at < ? OR (updated_at = ? AND id > ?))"
             " ORDER BY updated_at DESC, id LIMIT ?",
             (stamp, stamp, stamp, last_id, limit),
+        )
+        return [_fact(row, self.cipher) for row in rows]
+
+    async def matching_facts(self, words: Sequence[str], limit: int) -> list[Fact]:
+        if not words:
+            return []
+        match = " OR ".join(
+            ["orin_fold(orin_open(text, sealed & 1)) LIKE ? ESCAPE '\\'"] * len(words)
+        )
+        rows = await self._fetch(
+            f"SELECT * FROM facts WHERE deleted = 0 AND ({match})"
+            " ORDER BY updated_at DESC, id LIMIT ?",
+            (*(like_pattern(word.casefold()) for word in words), limit),
         )
         return [_fact(row, self.cipher) for row in rows]
 
@@ -2610,6 +2628,36 @@ class PostgresStore:
             " ORDER BY updated_at DESC, id LIMIT $3",
             stamp,
             last_id,
+            limit,
+        )
+        return [_fact(row, self.cipher) for row in rows]
+
+    async def matching_facts(self, words: Sequence[str], limit: int) -> list[Fact]:
+        if not words:
+            return []
+        pool = await self._get_pool()
+        if self.cipher.can_read_sealed:
+            # Sealed text can't be matched in SQL, so it is opened and matched here, as in
+            # _sealed_word_search.
+            needles = [word.casefold() for word in words]
+            found: list[Fact] = []
+            for row in await pool.fetch(
+                "SELECT * FROM facts WHERE NOT deleted ORDER BY updated_at DESC, id"
+            ):
+                try:
+                    fact = _fact(row, self.cipher)
+                except Unreadable:
+                    continue
+                if any(needle in fact.text.casefold() for needle in needles):
+                    found.append(fact)
+                    if len(found) == limit:
+                        break
+            return found
+        # No key at all: only plain text can match. LIKE's default escape is the backslash.
+        rows = await pool.fetch(
+            "SELECT * FROM facts WHERE NOT deleted AND sealed & 1 = 0"
+            " AND text ILIKE ANY($1::text[]) ORDER BY updated_at DESC, id LIMIT $2",
+            [like_pattern(word) for word in words],
             limit,
         )
         return [_fact(row, self.cipher) for row in rows]

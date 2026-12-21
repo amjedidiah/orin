@@ -13,6 +13,7 @@ import asyncpg
 import pytest
 
 from orin.db import PostgresStore
+from orin.memory import memory_context
 
 DSN = os.environ.get("TEST_DATABASE_URL")
 
@@ -331,6 +332,23 @@ async def test_live_facts_page_without_gaps_or_repeats(store: PostgresStore):
         page = await store.live_facts(2, (page[-1].updated_at, page[-1].id))
 
     assert sorted(seen) == [f"fact {n}" for n in range(5)]
+
+
+async def test_older_matching_facts_reach_the_memory_context(store: PostgresStore):
+    await store.add_note("owner", "takes insulin on the Accra flight")
+    await store.add_note("owner", "flight to Accra on Friday")
+    for n in range(200):
+        await store.add_note("owner", f"unrelated note {n}")
+    await store.add_note("owner", "finish the deck", kind="task")
+
+    texts = [f["text"] for f in json.loads(await memory_context(store, "Accra flight?"))["facts"]]
+
+    assert [f.text for f in await store.matching_facts(["accra"], 5)] == [
+        "flight to Accra on Friday",
+        "takes insulin on the Accra flight",
+    ]
+    assert texts[:2] == ["flight to Accra on Friday", "finish the deck"]
+    assert all("insulin" not in text for text in texts)
 
 
 async def test_health_facts_are_tagged_and_can_be_shared(store: PostgresStore):

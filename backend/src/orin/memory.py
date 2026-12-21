@@ -10,6 +10,9 @@ MEMORY_CHARS = 3000
 # The most of MEMORY_CHARS the profile may fill, leaving the rest for facts.
 PROFILE_SHARE = 2 / 3
 FACT_POOL = 200
+# The most words of a request matched against older facts, longest first, so a long task
+# stays one bounded query.
+MATCH_WORDS = 32
 FACT_LIMIT = 12
 FACT_CHARS = 400
 
@@ -38,8 +41,20 @@ async def memory_context(store: Store, query: str) -> str:
     profile may take up to PROFILE_SHARE of it, so a long profile still leaves room for facts;
     `profile_truncated` says entries were left out."""
     profile = await store.profile()
+    # The newest facts, plus those sharing a word with the request however old they are, so
+    # a match isn't lost behind FACT_POOL newer notes. Newest first, as relevant_facts expects.
+    words = sorted(_words(query), key=lambda word: (-len(word), word))[:MATCH_WORDS]
+    found = {
+        fact.id: fact
+        for fact in [
+            *await store.live_facts(FACT_POOL),
+            *await store.matching_facts(words, FACT_POOL),
+        ]
+    }
+    by_id = sorted(found.values(), key=lambda fact: fact.id)
+    newest = sorted(by_id, key=lambda fact: fact.updated_at, reverse=True)
     # A health fact the owner hasn't shared never reaches a model or an agent.
-    pool = [fact for fact in await store.live_facts(FACT_POOL) if not fact.withheld]
+    pool = [fact for fact in newest if not fact.withheld]
     facts = relevant_facts(pool, query)
     # Half the slots at most, so word matches and open tasks keep room after them.
     related = [

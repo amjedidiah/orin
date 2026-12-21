@@ -154,6 +154,17 @@ async def test_sealed_memory_is_still_searchable(open_store: Open):
     ]
 
 
+async def test_sealed_older_facts_still_match_by_word(open_store: Open):
+    store = open_store(Cipher([NEW_KEY]))
+    await store.add_note("owner", SECRET_NOTE)
+    await store.add_note("owner", "A sealed synthetic note")
+
+    found = await store.matching_facts(["street", "absent"], 5)
+
+    assert [fact.text for fact in found] == [SECRET_NOTE]
+    assert await store.matching_facts([], 5) == []
+
+
 async def test_without_a_key_old_text_reads_and_sealed_text_refuses(open_store: Open):
     plain = open_store(PLAIN)
     await fill(plain)

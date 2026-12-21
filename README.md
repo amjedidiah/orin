@@ -295,7 +295,9 @@ Every model Orin calls and every connected agent is a third party, so:
   or undo a Google Calendar connect or disconnect made meanwhile. The script also rotates the
   stored Google Calendar token. Old keys only read: with no `ORIN_ENCRYPTION_KEY`, nothing new is
   sealed and the health check says encryption is off. Keep the key safe: without it Orin can't read
-  what it sealed.
+  what it sealed. With meaning search on, the first seal and each rotation send facts,
+  conversations and vault text to the embeddings provider again (Orin tracks each vector by its
+  stored, sealed text, which changes), so expect a one-off re-embedding cost.
 - **What the script clears, and what it can't.** Sealing rewrites each row, but databases keep the
   old version of a row for a while. So the script then rewrites the database's storage: SQLite
   runs `VACUUM` with `secure_delete` on and empties its write-ahead log, and PostgreSQL runs

@@ -23,7 +23,7 @@ from orin.availability import Availability
 from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
-from orin.crypto import Cipher
+from orin.crypto import Cipher, Unreadable
 from orin.db import Agent, Fact, Handoff, Store, make_store
 from orin.gateway import HealthStatus, ModelGateway
 from orin.handoffs import (
@@ -130,6 +130,18 @@ async def jobs_busy(_request: Request, error: JobsBusy) -> JSONResponse:
 @app.exception_handler(RemindersBusy)
 async def reminders_busy(_request: Request, error: RemindersBusy) -> JSONResponse:
     return JSONResponse({"detail": str(error)}, status_code=409)
+
+
+SEALED_DETAIL = (
+    "Stored memory is sealed. Set ORIN_ENCRYPTION_KEY, or add the old key to"
+    " ORIN_OLD_ENCRYPTION_KEYS."
+)
+
+
+@app.exception_handler(Unreadable)
+async def sealed_memory(_request: Request, _error: Unreadable) -> JSONResponse:
+    """Sealed text that no configured key opens: a setup problem, not a server bug."""
+    return JSONResponse({"detail": SEALED_DETAIL}, status_code=503)
 
 
 app.add_middleware(SecurityHeaders)

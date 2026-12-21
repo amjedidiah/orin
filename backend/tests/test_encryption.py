@@ -12,11 +12,14 @@ from pathlib import Path
 import asyncpg
 import pytest
 from cryptography.fernet import Fernet
+from httpx import ASGITransport, AsyncClient
 
 from orin.calendar import TOKEN_KEY, reseal_token
+from orin.chat import Orchestrator
 from orin.config import Settings
 from orin.crypto import PLAIN, Cipher, NoKey, Unreadable, seal, unseal
 from orin.db import SEALED_COLUMNS, PostgresStore, SQLiteStore, Store
+from orin.main import app
 
 DSN = os.environ.get("TEST_DATABASE_URL")
 OLD_KEY = Fernet.generate_key().decode()
@@ -166,6 +169,24 @@ async def test_without_a_key_old_text_reads_and_sealed_text_refuses(open_store: 
     assert {f.text for f in await sealed.facts("note", 10)} == {
         SECRET_NOTE,
         "A sealed synthetic note",
+    }
+
+
+async def test_the_api_says_how_to_open_sealed_memory_when_no_key_does(
+    orchestrator: Orchestrator,
+):
+    # A row sealed with a key this server wasn't started with.
+    sealed = SQLiteStore(orchestrator.settings.database_path, cipher=Cipher([NEW_KEY]))
+    await sealed.add_note("owner", "A sealed synthetic note")
+    app.state.orchestrator = orchestrator
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/api/memory")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Stored memory is sealed. Set ORIN_ENCRYPTION_KEY, or add the old key to"
+        " ORIN_OLD_ENCRYPTION_KEYS."
     }
 
 

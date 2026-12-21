@@ -106,16 +106,14 @@ async def test_synced_vault_text_is_searchable_by_meaning(store: PostgresStore):
 
 
 async def test_edited_and_forgotten_facts_leave_no_old_vector(store: PostgresStore):
-    cursor = await store.add_note("owner", "Prefers tea")
-    fact = await store.fact_by_cursor(cursor)
-    assert fact is not None
+    _, fact = await store.add_note("owner", "Prefers tea")
     await store.search_memory("coffee", 3)  # embeds the fact
 
     await store.update_fact(fact.id, "Ships the release on Fridays", "owner")
     [hit] = await store.related_facts("deploy", 1) or []
     assert hit.text == "Ships the release on Fridays"
 
-    await store.delete_fact(fact.id)
+    await store.delete_fact(fact.id, "owner")
     pool = await store._get_pool()
     assert await pool.fetchval("SELECT count(*) FROM embeddings WHERE kind = 'fact'") == 0
 
@@ -149,16 +147,14 @@ def test_chunks_split_on_paragraphs_within_the_size():
 
 
 async def test_forgetting_during_indexing_leaves_no_vector(store: PostgresStore):
-    cursor = await store.add_note("owner", "Prefers tea")
-    fact = await store.fact_by_cursor(cursor)
-    assert fact is not None
+    _, fact = await store.add_note("owner", "Prefers tea")
     await store.put_vault_file("notes/trip.md", "a" * 64, ["Renew the passport."])
     assert store.embedder is not None
     embed = store.embedder.embed
 
     async def forget_while_embedding(texts: list[str]) -> list[list[float]]:
         vectors = await embed(texts)
-        await store.delete_fact(fact.id)
+        await store.delete_fact(fact.id, "owner")
         await store.remove_vault_files(["notes/trip.md"])
         return vectors
 

@@ -2,7 +2,10 @@
 them. Only folders listed under [vault] allow are read; the denylist always wins."""
 
 import hashlib
+import os
 import subprocess
+import tempfile
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
@@ -105,6 +108,25 @@ def collect(target: Path, root: Path, extra_deny: tuple[str, ...]) -> dict[str, 
     return {vault_path(root, f): f for f in candidates if f not in ignored}
 
 
+def install_id() -> str:
+    """This install's vault id, kept in a file beside its config and made once. Two syncs
+    racing to make it agree: each links a finished file into place, only the first link
+    lands, and both read back that one."""
+    path = config_file.config_path().with_suffix(".vault-id")
+    if path.exists():
+        return path.read_text().strip()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as file:
+        file.write(uuid.uuid4().hex)
+    try:
+        os.link(file.name, path)
+    except FileExistsError:
+        pass  # another sync made it first
+    finally:
+        Path(file.name).unlink(missing_ok=True)
+    return path.read_text().strip()
+
+
 def under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix.rstrip("/") + "/")
 
@@ -133,6 +155,13 @@ def allow(
 @vault_app.command("sync")
 def sync(
     target: Annotated[Path, typer.Argument(exists=True, resolve_path=True)],
+    take_over: Annotated[
+        bool,
+        typer.Option(
+            "--take-over",
+            help="sync this folder's name even though another install synced one with it",
+        ),
+    ] = False,
 ) -> None:
     """Send new and changed text files under TARGET, and drop ones that are gone."""
     from orin.cli.commands import client_for, err, fail
@@ -154,8 +183,16 @@ def sync(
     except IgnoreCheckFailed as error:
         raise fail(f"{escape(str(error))}. Nothing was sent.") from error
     prefix = vault_path(root, target)
+    owner = install_id()
     with client_for(config) as client:
         try:
+            if not client.claim_vault_root(root.name, owner, take_over):
+                name = escape(root.name)
+                raise fail(
+                    f"Another Orin CLI install syncs a folder named {name}, and this sync would"
+                    " overwrite or remove its files. Rename this folder, or if that install is"
+                    f" gone, run `orin vault sync {escape(str(target))} --take-over`."
+                )
             remote = {f["path"]: f["sha256"] for f in client.vault_files()}
             sent = 0
             kept: set[str] = set()

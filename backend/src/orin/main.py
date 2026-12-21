@@ -858,6 +858,12 @@ class VaultFileIn(BaseModel):
     text: Annotated[str, StringConstraints(max_length=MAX_FILE_BYTES)]
 
 
+class VaultRootClaim(BaseModel):
+    name: VaultPath
+    owner: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+    take_over: bool = False
+
+
 class VaultRemove(BaseModel):
     paths: Annotated[
         list[Annotated[str, StringConstraints(max_length=512)]], Field(max_length=1000)
@@ -884,6 +890,22 @@ async def put_vault_file(body: VaultFileIn, orchestrator: OrchestratorDep) -> Re
     if denied(body.path):
         raise HTTPException(status_code=422, detail="that file is on the vault denylist")
     await orchestrator.store.put_vault_file(body.path, body.sha256, chunk_text(body.text))
+    return Response(status_code=204)
+
+
+@owner_only.post("/vault/roots", status_code=204)
+async def claim_vault_root(body: VaultRootClaim, orchestrator: OrchestratorDep) -> Response:
+    """Keep the top folder `name` for the CLI install `owner`, the first to sync it, so two
+    installs syncing different folders with the same name can't overwrite or remove each
+    other's files. `take_over` hands it to `owner`, for an install that replaces the old one."""
+    if "/" in body.name or not valid_vault_path(body.name):
+        raise HTTPException(status_code=422, detail="not a vault folder name")
+    key = f"vault:root:{body.name}"
+    store = orchestrator.store
+    if body.take_over:
+        await store.kv_set(key, body.owner)
+    elif not await store.kv_claim(key, body.owner) and await store.kv_get(key) != body.owner:
+        raise HTTPException(status_code=409, detail="another install syncs this folder name")
     return Response(status_code=204)
 
 

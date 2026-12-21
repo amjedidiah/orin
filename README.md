@@ -152,6 +152,8 @@ orin vault remove ~/notes/old    # a folder, a file, or a vault path such as not
 
 Only text files (`.md`, `.txt`, `.rst`, `.org`, `.csv`, `.yaml` and similar, up to 512 KB) are sent. Secrets are always skipped, inside an allowed folder too: `.env` files, keys and certificates, anything named like a token, password, secret or credential, folders such as `.git`, `.ssh` and `node_modules`, and anything git ignores, in nested repositories too (if git can't check a repository, sync stops before sending anything). Add your own patterns under `[vault] deny` in the config file. The server checks the denylist again before it stores a file, and symlinks are never followed.
 
+Synced files are kept under the folder's name, such as `notes/plans/q1.md`. Each CLI install saves its own id in a `.vault-id` file beside its config, and Orin keeps a folder name for the install that first synced it, so two machines that each sync a different `notes` folder can't overwrite or remove each other's files: the second one is refused. Files synced before this keep working, and the first install to sync them again keeps the name. If the install that holds a name is gone, run `orin vault sync ~/notes --take-over` from the new one.
+
 ### Run handoffs with the agents on this machine
 
 `orin` opens setup on the first interactive run when there is no server configured. You can also

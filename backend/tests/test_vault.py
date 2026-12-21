@@ -1,6 +1,7 @@
 """The vault: the denylist, the API's own checks, and `orin vault` syncing a folder through
 the real API into SQLite. Synthetic files only."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from typer.testing import CliRunner
 
 from orin.chat import Orchestrator
 from orin.cli import commands as cli
+from orin.cli import vault
 from orin.main import app
 from orin.mcp_server import hash_token
 from orin.owner_tokens import new_owner_token, owner_token_id
@@ -289,3 +291,67 @@ async def test_file_names_with_brackets_print_as_they_are(live: Orchestrator, tm
     result = runner.invoke(cli.app, ["vault", "list"])
 
     assert "notes/Plans [draft].md" in result.stdout
+
+
+async def test_installs_with_same_named_folders_keep_their_own_files(
+    live: Orchestrator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    laptop, desktop = tmp_path / "laptop" / "notes", tmp_path / "desktop" / "notes"
+    for notes, name in ((laptop, "a.md"), (desktop, "b.md")):
+        notes.mkdir(parents=True)
+        (notes / name).write_text("synthetic")
+    # Synced before folders had an owner: the first install to sync again keeps the name.
+    await live.store.put_vault_file("notes/a.md", "0" * 64, ["older copy"])
+
+    def vault(install: str, *args: str):
+        monkeypatch.setenv("ORIN_CONFIG", str(tmp_path / f"{install}.toml"))
+        return runner.invoke(cli.app, ["vault", *args])
+
+    async def synced() -> list[str]:
+        return [f.path for f in await live.store.vault_files()]
+
+    assert vault("laptop", "allow", str(laptop)).exit_code == 0
+    assert vault("laptop", "sync", str(laptop)).exit_code == 0
+    assert vault("desktop", "allow", str(desktop)).exit_code == 0
+    refused = vault("desktop", "sync", str(desktop))
+    assert refused.exit_code == 1
+    assert "--take-over" in refused.stderr
+    assert await synced() == ["notes/a.md"]
+
+    # The laptop still updates and drops its own files.
+    (laptop / "a.md").unlink()
+    (laptop / "c.md").write_text("synthetic")
+    again = vault("laptop", "sync", str(laptop))
+    assert again.exit_code == 0, again.output
+    assert "1 sent, 1 removed" in again.stderr
+    assert await synced() == ["notes/c.md"]
+
+    # A new install can take a name over; the old one is then refused.
+    assert vault("desktop", "sync", str(desktop), "--take-over").exit_code == 0
+    assert await synced() == ["notes/b.md"]
+    assert vault("laptop", "sync", str(laptop)).exit_code == 1
+    assert await synced() == ["notes/b.md"]
+
+
+async def test_api_refuses_odd_vault_folder_names(api: AsyncClient):
+    owner = "0" * 32
+    for name in ("a/b", "..", ""):
+        response = await api.post("/api/vault/roots", json={"name": name, "owner": owner})
+        assert response.status_code == 422, name
+    bad = await api.post("/api/vault/roots", json={"name": "notes", "owner": "not-an-id"})
+    assert bad.status_code == 422
+
+
+def test_racing_syncs_agree_on_one_install_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ORIN_CONFIG", str(tmp_path / "config.toml"))
+    link = os.link
+
+    def another_sync_got_there_first(source: str, target: str) -> None:
+        Path(target).write_text("f" * 32)
+        link(source, target)
+
+    monkeypatch.setattr(vault.os, "link", another_sync_got_there_first)
+    assert vault.install_id() == "f" * 32
+    monkeypatch.setattr(vault.os, "link", link)
+    assert vault.install_id() == "f" * 32
+    assert [p.name for p in tmp_path.iterdir()] == ["config.vault-id"]

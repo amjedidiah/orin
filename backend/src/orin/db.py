@@ -6,6 +6,7 @@ prepare their schema on first use, so nothing depends on app startup hooks.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -1442,11 +1443,42 @@ SELECT t.kind, t.ref, t.text FROM (
 WHERE t.text <> '' AND NOT EXISTS (
     SELECT 1 FROM embeddings e
     WHERE e.kind = t.kind AND e.ref = t.ref AND e.model = $1 AND e.digest = md5(t.text)
-)
+) AND t.kind || ':' || t.ref || ':' || md5(t.text) <> ALL($3::text[])
 LIMIT $2
 """
 # Embedded per search at most, so a large backlog fills in over a few searches.
 PENDING_LIMIT = 64
+# Where each kind's text lives. A vector is written only while that text is still there
+# unchanged, and the row is locked meanwhile, so a fact or file forgotten while the embeddings
+# request was in flight doesn't get its vector back.
+_VECTOR_SOURCES = {
+    "fact": ("facts t", "t.id = $2::text AND NOT t.deleted AND md5(t.text) = md5($4::text)"),
+    "conversation": (
+        "conversations t",
+        "t.event_cursor = $2::text::bigint"
+        " AND md5(t.prompt || E'\\n\\n' || t.response) = md5($4::text)",
+    ),
+    "vault": ("vault_chunks t", "t.id = $2::text::bigint AND md5(t.text) = md5($4::text)"),
+}
+UPSERT_VECTOR = {
+    kind: "INSERT INTO embeddings (kind, ref, model, digest, embedding)"
+    f" SELECT $1::text, $2::text, $3::text, md5($4::text), $5::text::vector FROM {source}"
+    f" WHERE {match} FOR SHARE"
+    " ON CONFLICT (kind, ref, model)"
+    " DO UPDATE SET digest = EXCLUDED.digest, embedding = EXCLUDED.embedding"
+    for kind, (source, match) in _VECTOR_SOURCES.items()
+}
+# Meaning search is optional, so it gets a short budget, and filling in new vectors a part of
+# it, before word matches are used on their own.
+MEANING_SECONDS = 5.0
+INDEX_SECONDS = 2.0
+# Why meaning search can't run right now; word matches are used instead.
+MEANING_FAILURES = (EmbeddingError, asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError)
+
+
+def _md5(text: str) -> str:
+    """Postgres's md5() of the same text."""
+    return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
 
 
 class PostgresStore:
@@ -1460,6 +1492,8 @@ class PostgresStore:
         self.server_settings = server_settings
         self.embedder = embedder
         self._vectors = False
+        # "kind:ref:digest" of text the embeddings API refused, skipped until a restart.
+        self._unembeddable: set[str] = set()
         self._pool: asyncpg.Pool | None = None
         self._lock = asyncio.Lock()
 
@@ -1511,27 +1545,52 @@ class PostgresStore:
             )
 
     async def _index_pending(self, pool: asyncpg.Pool, embedder: Embedder) -> None:
-        rows = await pool.fetch(PENDING_EMBEDDINGS, embedder.model, PENDING_LIMIT)
+        rows = await pool.fetch(
+            PENDING_EMBEDDINGS, embedder.model, PENDING_LIMIT, sorted(self._unembeddable)
+        )
         if not rows:
             return
-        vectors = await embedder.embed([row["text"] for row in rows])
-        await pool.executemany(
-            "INSERT INTO embeddings (kind, ref, model, digest, embedding)"
-            " VALUES ($1, $2, $3, md5($4), $5::vector)"
-            " ON CONFLICT (kind, ref, model)"
-            " DO UPDATE SET digest = EXCLUDED.digest, embedding = EXCLUDED.embedding",
-            [
-                (row["kind"], row["ref"], embedder.model, row["text"], vector_literal(vector))
-                for row, vector in zip(rows, vectors, strict=True)
-            ],
-        )
+        indexed: list[tuple[Any, list[float]]] = []
+        try:
+            vectors = await embedder.embed([row["text"] for row in rows])
+            indexed = list(zip(rows, vectors, strict=True))
+        except EmbeddingError as error:
+            if len(rows) == 1:
+                raise
+            # Find the inputs the API refuses, so they don't hold back the rest.
+            refused: list[Any] = []
+            for row in rows:
+                try:
+                    [vector] = await embedder.embed([row["text"]])
+                    indexed.append((row, vector))
+                except EmbeddingError:
+                    refused.append(row)
+            if not indexed:
+                raise error  # nothing went through: the API is down, not one input
+            self._unembeddable |= {
+                f"{row['kind']}:{row['ref']}:{_md5(row['text'])}" for row in refused
+            }
+            log.warning("embeddings API refused %d item(s); skipping them", len(refused))
+        for kind, sql in UPSERT_VECTOR.items():
+            args = [
+                (kind, row["ref"], embedder.model, row["text"], vector_literal(vector))
+                for row, vector in indexed
+                if row["kind"] == kind
+            ]
+            if args:
+                await pool.executemany(sql, args)
 
     async def _nearest(self, query: str, kinds: list[str], limit: int) -> list[tuple[str, str]]:
-        """(kind, ref) of the closest embedded items, nearest first. Raises EmbeddingError or
-        asyncpg.PostgresError when meaning search can't run right now."""
+        """(kind, ref) of the closest embedded items, nearest first. Raises one of
+        MEANING_FAILURES when meaning search can't run right now."""
         assert self.embedder is not None
         pool = await self._get_pool()
-        await self._index_pending(pool, self.embedder)
+        try:
+            async with asyncio.timeout(INDEX_SECONDS):
+                await self._index_pending(pool, self.embedder)
+        except MEANING_FAILURES as error:
+            # What's already indexed can still answer the query.
+            log.warning("couldn't index new text for meaning search: %s", error)
         [vector] = await self.embedder.embed([query])
         rows = await pool.fetch(
             "SELECT kind, ref FROM embeddings WHERE model = $1 AND kind = ANY($2::text[])"
@@ -1908,6 +1967,8 @@ class PostgresStore:
             note = await self._insert_event(
                 connection, "note", source, {"text": text, "fact": fact_id, "replaces": cursors}
             )
+            # The old wording's vector would still be found until the next search re-embeds it.
+            await self._drop_embeddings(connection, "fact", [fact_id])
             row = await connection.fetchrow(
                 "UPDATE facts SET text = $1, source = $5, source_event_cursors = $2,"
                 " updated_at = $3 WHERE id = $4 RETURNING *",
@@ -1983,8 +2044,9 @@ class PostgresStore:
         if not self._vectors:
             return words
         try:
-            meaning = await self._meaning_search(query, limit)
-        except (EmbeddingError, asyncpg.PostgresError) as error:
+            async with asyncio.timeout(MEANING_SECONDS):
+                meaning = await self._meaning_search(query, limit)
+        except MEANING_FAILURES as error:
             log.warning("meaning search failed, using word matches: %s", error)
             return words
         return interleave(words, meaning, limit=limit)
@@ -1994,8 +2056,9 @@ class PostgresStore:
         if not self._vectors:
             return None
         try:
-            hits = await self._nearest(query, ["fact"], limit)
-        except (EmbeddingError, asyncpg.PostgresError) as error:
+            async with asyncio.timeout(MEANING_SECONDS):
+                hits = await self._nearest(query, ["fact"], limit)
+        except MEANING_FAILURES as error:
             log.warning("meaning search failed, using word overlap: %s", error)
             return None
         pool = await self._get_pool()
@@ -2014,7 +2077,10 @@ class PostgresStore:
     async def put_vault_file(self, path: str, sha256: str, chunks: list[str]) -> None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
-            old = await connection.fetch("SELECT id FROM vault_chunks WHERE path = $1", path)
+            # Locked, so a vector being written for these chunks finishes before it's dropped.
+            old = await connection.fetch(
+                "SELECT id FROM vault_chunks WHERE path = $1 FOR UPDATE", path
+            )
             await self._drop_embeddings(connection, "vault", [str(row["id"]) for row in old])
             await connection.execute("DELETE FROM vault_files WHERE path = $1", path)
             await connection.execute(
@@ -2032,7 +2098,7 @@ class PostgresStore:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             old = await connection.fetch(
-                "SELECT id FROM vault_chunks WHERE path = ANY($1::text[])", list(paths)
+                "SELECT id FROM vault_chunks WHERE path = ANY($1::text[]) FOR UPDATE", list(paths)
             )
             await self._drop_embeddings(connection, "vault", [str(row["id"]) for row in old])
             status = await connection.execute(

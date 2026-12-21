@@ -1,6 +1,7 @@
 """Meaning search on Postgres with pgvector, using a stand-in embeddings API whose vectors
 group words by topic. Synthetic data only."""
 
+import asyncio
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import asyncpg
 import httpx
 import pytest
 
+from orin import db
 from orin.db import PostgresStore, SQLiteStore
 from orin.semantic import Embedder, chunk_text
 
@@ -32,12 +34,15 @@ class FakeEmbeddings:
     def __init__(self) -> None:
         self.calls = 0
         self.down = False
+        self.refused_word: str | None = None  # inputs holding it get a 400, like a bad input
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.calls += 1
         if self.down:
             return httpx.Response(503)
         body = json.loads(request.content)
+        if self.refused_word and any(self.refused_word in text for text in body["input"]):
+            return httpx.Response(400)
         assert body["model"] == "test-embed"
         data = [{"index": n, "embedding": vector_for(text)} for n, text in enumerate(body["input"])]
         return httpx.Response(200, json={"data": data})
@@ -141,3 +146,63 @@ def test_chunks_split_on_paragraphs_within_the_size():
     text = "one\n\ntwo\n\n" + "x" * 25
     assert chunk_text(text, size=10) == ["one\n\ntwo", "x" * 10, "x" * 10, "x" * 5]
     assert chunk_text("\n\n  \n\n") == []
+
+
+async def test_forgetting_during_indexing_leaves_no_vector(store: PostgresStore):
+    cursor = await store.add_note("owner", "Prefers tea")
+    fact = await store.fact_by_cursor(cursor)
+    assert fact is not None
+    await store.put_vault_file("notes/trip.md", "a" * 64, ["Renew the passport."])
+    assert store.embedder is not None
+    embed = store.embedder.embed
+
+    async def forget_while_embedding(texts: list[str]) -> list[list[float]]:
+        vectors = await embed(texts)
+        await store.delete_fact(fact.id)
+        await store.remove_vault_files(["notes/trip.md"])
+        return vectors
+
+    store.embedder.embed = forget_while_embedding  # pyright: ignore[reportAttributeAccessIssue]
+    pool = await store._get_pool()
+    await store._index_pending(pool, store.embedder)
+
+    assert await pool.fetchval("SELECT count(*) FROM embeddings") == 0
+
+
+async def test_a_refused_input_does_not_stop_meaning_search(
+    store: PostgresStore, embeddings: FakeEmbeddings
+):
+    await store.add_note("owner", "Friday deploys are frozen until January")
+    await store.search_memory("coffee", 3)  # indexes the fact
+    embeddings.refused_word = "unembeddable"
+    await store.add_note("owner", "An unembeddable note about espresso")
+    await store.add_note("owner", "Travel needs a visa")
+
+    [first, *_] = await store.search_memory("shipping", 2)
+
+    assert first.body["note"] == "Friday deploys are frozen until January"
+    related = await store.related_facts("passport", 1)
+    assert related is not None
+    assert [f.text for f in related] == ["Travel needs a visa"]
+    calls = embeddings.calls
+    await store.related_facts("passport", 1)
+    assert embeddings.calls == calls + 1  # only the query: the refused note isn't retried
+
+
+async def test_slow_embeddings_fall_back_to_word_match(
+    store: PostgresStore, monkeypatch: pytest.MonkeyPatch
+):
+    await store.add_note("owner", "Friday deploys are frozen")
+    assert store.embedder is not None
+
+    async def stall(texts: list[str]) -> list[list[float]]:
+        await asyncio.sleep(5)
+        return []
+
+    monkeypatch.setattr(db, "MEANING_SECONDS", 0.1)
+    monkeypatch.setattr(store.embedder, "embed", stall)
+
+    found = await store.search_memory("frozen", 5)
+
+    assert [i.body["note"] for i in found] == ["Friday deploys are frozen"]
+    assert await store.related_facts("shipping", 3) is None

@@ -96,7 +96,7 @@ The profile and the facts most relevant to each request go to the answering mode
 
 ### Search by meaning and sync your notes
 
-With Postgres, Orin can search memory by meaning, so "shipping" finds a note about deploys. Set `EMBEDDINGS_BASE_URL` and `EMBEDDINGS_MODEL` (and `EMBEDDINGS_API_KEY` if the API needs one) to any OpenAI-compatible embeddings API. Orin turns on the `vector` extension (pgvector, which Neon includes) and fills in vectors a few dozen at a time as searches run. Without these settings, or on SQLite, search matches words as before.
+With Postgres, Orin can search memory by meaning, so "shipping" finds a note about deploys. Set `EMBEDDINGS_BASE_URL` and `EMBEDDINGS_MODEL` (and `EMBEDDINGS_API_KEY` if the API needs one) to any OpenAI-compatible embeddings API. Orin turns on the `vector` extension (pgvector, which Neon includes) and fills in vectors a few dozen at a time as searches run. Without these settings, or on SQLite, search matches words as before. With them on, search queries, remembered facts, conversations and synced vault text are sent to that embeddings endpoint to be turned into vectors.
 
 The vault adds your own text files to what Orin and your agents can search:
 

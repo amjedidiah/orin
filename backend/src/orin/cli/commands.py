@@ -2,6 +2,7 @@
 
 import sys
 import time
+from dataclasses import replace
 from typing import Annotated, Any
 
 import click
@@ -76,12 +77,8 @@ def login(
         hide_input=True,
         show_default=False,
     ).strip()
-    new = Config(
-        url=url,
-        token=token or None,
-        local_model_url=current.local_model_url,
-        local_model=current.local_model,
-    )
+    # Keep everything else in the file, such as the local model and [vault] settings.
+    new = replace(current, url=url, token=token or None)
     with client_for(new) as client:
         try:
             client.check_access()

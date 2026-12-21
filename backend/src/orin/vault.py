@@ -68,7 +68,7 @@ def denied(path: str, extra: Sequence[str] = ()) -> bool:
     name = parts[-1].lower() if parts else ""
     patterns = (*DENY_NAMES, *(p.lower() for p in extra))
     return any(fnmatch.fnmatch(name, pattern) for pattern in patterns) or any(
-        fnmatch.fnmatch(path.lower(), pattern) for pattern in extra
+        fnmatch.fnmatch(path.lower(), pattern.lower()) for pattern in extra
     )
 
 
@@ -81,4 +81,4 @@ def valid_vault_path(path: str) -> bool:
     if not path or len(path) > MAX_PATH_CHARS or path.startswith("/"):
         return False
     segments = path.split("/")
-    return all(_SEGMENT.match(s) and s not in (".", "..") for s in segments)
+    return all(_SEGMENT.fullmatch(s) and s not in (".", "..") for s in segments)

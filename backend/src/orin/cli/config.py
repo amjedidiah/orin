@@ -6,6 +6,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -41,15 +42,32 @@ def config_path() -> Path:
     return Path(typer.get_app_dir("orin")) / "config.toml"
 
 
+def _refuse(path: Path, problem: str) -> typer.Exit:
+    """Say what's wrong with the config file and stop the command, before anything is read."""
+    typer.echo(f"{path}: {problem}", err=True)
+    return typer.Exit(1)
+
+
+def _strings(path: Path, vault: dict[str, Any], key: str) -> tuple[str, ...]:
+    """A [vault] list, refused unless it's an array of strings: a bare string would otherwise
+    be read one character at a time."""
+    value = vault.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise _refuse(path, f'[vault] {key} must be a list of strings, like ["~/notes"].')
+    return tuple(value)
+
+
 def read_file(path: Path) -> Config:
     if not path.exists():
         return Config()
     data = tomllib.loads(path.read_text())
     vault = data.get("vault", {})
+    if not isinstance(vault, dict):
+        raise _refuse(path, "vault must be a [vault] table.")
     return Config(
         **{key: str(data[key]) for key in KEYS if data.get(key)},
-        vault_allow=tuple(str(p) for p in vault.get("allow", [])),
-        vault_deny=tuple(str(p) for p in vault.get("deny", [])),
+        vault_allow=_strings(path, vault, "allow"),
+        vault_deny=_strings(path, vault, "deny"),
     )
 
 

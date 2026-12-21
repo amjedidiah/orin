@@ -45,7 +45,15 @@ def test_denylist_lets_ordinary_notes_through_and_takes_extra_patterns():
     assert denied("notes/draft.md", ["draft*"])
 
 
-@pytest.mark.parametrize("path", ["", "/abs/x.md", "a/../b.md", "a//b.md", "a/./b.md", "a\\b.md"])
+def test_extra_patterns_ignore_case():
+    assert denied("notes/Private/standup.md", ["notes/private/*"])
+    assert denied("notes/private/standup.md", ["Notes/Private/*"])
+    assert denied("notes/Draft.md", ["DRAFT*"])
+
+
+@pytest.mark.parametrize(
+    "path", ["", "/abs/x.md", "a/../b.md", "a//b.md", "a/./b.md", "a\\b.md", "a\n/b.md", "a/b.md\n"]
+)
 def test_vault_paths_must_be_plain_and_relative(path: str):
     assert not valid_vault_path(path)
 
@@ -202,3 +210,82 @@ async def test_large_removals_go_in_batches(live: Orchestrator, monkeypatch: pyt
     assert result.exit_code == 0, result.output
     assert "Removed 5 files" in result.stderr
     assert await live.store.vault_files() == []
+
+
+async def test_folders_inside_a_denied_folder_are_never_read(live: Orchestrator, tmp_path: Path):
+    notes = tmp_path / "home" / ".ssh" / "notes"
+    notes.mkdir(parents=True)
+    (notes / "hosts.md").write_text("synthetic host notes")
+    assert runner.invoke(cli.app, ["vault", "allow", str(notes)]).exit_code == 0
+
+    result = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    assert result.exit_code == 0, result.output
+    assert await live.store.vault_files() == []
+
+
+def nested_repo(tmp_path: Path) -> Path:
+    """A plain folder holding a git repository that ignores its build notes."""
+    notes = tmp_path / "home" / "notes"
+    project = notes / "project"
+    project.mkdir(parents=True)
+    (notes / "todo.md").write_text("synthetic todo")
+    (project / "readme.md").write_text("synthetic readme")
+    (project / "build.md").write_text("generated")
+    (project / ".gitignore").write_text("build.md\n")
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    return notes
+
+
+async def test_nested_repositories_keep_their_ignore_rules(live: Orchestrator, tmp_path: Path):
+    notes = nested_repo(tmp_path)
+    runner.invoke(cli.app, ["vault", "allow", str(notes)])
+
+    result = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    assert result.exit_code == 0, result.output
+    assert [f.path for f in await live.store.vault_files()] == [
+        "notes/project/readme.md",
+        "notes/todo.md",
+    ]
+
+
+async def test_sync_sends_nothing_when_git_cannot_check(live: Orchestrator, tmp_path: Path):
+    notes = nested_repo(tmp_path)
+    broken = notes / "broken"
+    broken.mkdir()
+    (broken / ".git").write_text("gitdir: /nowhere\n")  # a worktree pointer to nothing
+    (broken / "a.md").write_text("synthetic")
+    runner.invoke(cli.app, ["vault", "allow", str(notes)])
+
+    result = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    assert result.exit_code == 1
+    assert "Nothing was sent" in result.stderr
+    assert await live.store.vault_files() == []
+
+
+async def test_a_file_that_stops_being_utf8_is_dropped(live: Orchestrator, tmp_path: Path):
+    notes = folder(tmp_path)
+    runner.invoke(cli.app, ["vault", "allow", str(notes)])
+    runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    (notes / "groceries.txt").write_bytes(b"oat milk \xff\xfe")
+    result = runner.invoke(cli.app, ["vault", "sync", str(notes)])
+
+    assert result.exit_code == 0, result.output
+    assert "0 sent, 1 removed" in result.stderr
+    assert [f.path for f in await live.store.vault_files()] == ["notes/plans/q1.md"]
+    assert await live.store.search_memory("oat", 5) == []
+
+
+async def test_file_names_with_brackets_print_as_they_are(live: Orchestrator, tmp_path: Path):
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "Plans [draft].md").write_text("synthetic")
+    runner.invoke(cli.app, ["vault", "allow", str(notes)])
+    assert runner.invoke(cli.app, ["vault", "sync", str(notes)]).exit_code == 0
+
+    result = runner.invoke(cli.app, ["vault", "list"])
+
+    assert "notes/Plans [draft].md" in result.stdout

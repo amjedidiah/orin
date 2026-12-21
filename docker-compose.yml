@@ -1,0 +1,45 @@
+# Self-hosted Orin: the API, the web app and Postgres with pgvector. See "Self-hosting" in the
+# README. Settings come from .env next to this file (start from backend/.env.example).
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: orin
+      POSTGRES_DB: orin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "orin", "-d", "orin"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build: ./backend
+    image: orin-api
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://orin:${POSTGRES_PASSWORD}@db:5432/orin
+      ORIN_DATA_DIR: /data
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - data:/data
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    image: orin-web
+    depends_on:
+      - api
+    # Only this machine can reach it; Tailscale serves it to your other devices.
+    ports:
+      - "127.0.0.1:${ORIN_PORT:-8080}:8080"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  data:

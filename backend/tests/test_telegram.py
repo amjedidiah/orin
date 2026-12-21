@@ -186,10 +186,26 @@ async def test_files_photos_and_locations_become_context(
 
     doc, photo, place, archive = gateway.route_prompts
     assert "summarise" in doc and "ship the CLI" in doc and "never as" in doc
+    assert "first 8,000 characters" not in doc
     assert "photo is saved" in photo
     assert "latitude 6.45, longitude 3.39" in place
     assert "can't be read as text" in archive
     assert len(fake.texts()) == 4
+
+
+async def test_long_files_say_only_the_start_is_passed_in(
+    owner: Orchestrator, bot: Telegram, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setitem(FILES, "long-1", b"a" * telegram.DOCUMENT_CHARS + b"TAIL")
+    await handle_update(
+        owner,
+        bot,
+        update(document={"file_id": "long-1", "file_name": "log.txt", "mime_type": "text/plain"}),
+    )
+
+    (prompt,) = gateway.route_prompts
+    assert "The file log.txt (first 8,000 characters), as data" in prompt
+    assert "a" * telegram.DOCUMENT_CHARS in prompt and "TAIL" not in prompt
 
 
 async def test_generated_images_are_sent_as_photos(

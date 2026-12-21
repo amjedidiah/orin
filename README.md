@@ -136,7 +136,7 @@ In the chat:
 
 - `/run <task>` hands a task to one of your agents; Orin messages you once when it's done or cancelled. So does any answer Orin hands to an agent.
 - `/voice on` adds spoken replies as voice notes. They need `SPEECH_BASE_URL` and `SPEECH_MODEL` for any OpenAI-compatible `/audio/speech` API (plus `SPEECH_API_KEY` if it needs one); they're off until you turn them on.
-- Photos are saved in Orin, and the caption is answered, since the models don't read images yet. Text files up to 20 MB are passed in as data.
+- Photos are saved in Orin, and the caption is answered, since the models don't read images yet. The first 8,000 characters of text files up to 20 MB are passed in as data.
 
 The web app can use the same transcription: `POST /api/transcribe` with a recording as the body returns `{"text": ...}`.
 

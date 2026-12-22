@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from orin import openings
 from orin.db import SQLiteStore, Store
 from orin.openings import (
     ASHBY,
@@ -54,6 +55,10 @@ LEVER_POSTINGS = [
         "hostedUrl": "https://jobs.example/globex/lev-1",
         "createdAt": 1797753600000,
         "descriptionPlain": "React and Node.js with TypeScript.",
+        "lists": [
+            {"text": "Requirements", "content": "<li>Five years of React</li><li>Node.js</li>"}
+        ],
+        "additionalPlain": "We pay in USD.",
     }
 ]
 ASHBY_BOARD = {
@@ -72,6 +77,17 @@ ASHBY_BOARD = {
             "descriptionPlain": "Lead the platform team.",
         },
         {"id": "ash-2", "title": "Hidden role", "isListed": False, "jobUrl": "https://x"},
+        {
+            "id": "ash-3",
+            "title": "Hybrid Engineer",
+            "location": "Lagos",
+            "isRemote": True,  # Ashby sets it for hybrid roles too
+            "workplaceType": "Hybrid",
+            "isListed": True,
+            "jobUrl": "https://jobs.example/initech/ash-3",
+            "publishedAt": "2026-12-01T09:00:00.000+00:00",
+            "descriptionPlain": "Three days a week in the office.",
+        },
     ],
 }
 
@@ -83,7 +99,7 @@ class Boards:
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
-        self.routes: dict[str, httpx.Response | Callable[[], httpx.Response]] = {
+        self.routes: dict[str, httpx.Response | Callable[[httpx.Request], httpx.Response]] = {
             GREENHOUSE.format("acme") + "/jobs": httpx.Response(200, json=GREENHOUSE_JOBS),
             GREENHOUSE.format("acme"): httpx.Response(200, json={"name": "Acme Synthetic"}),
             GREENHOUSE.format("empty") + "/jobs": httpx.Response(200, json={"jobs": []}),
@@ -99,7 +115,7 @@ class Boards:
         route = self.routes.get(str(request.url).split("?")[0])
         if route is None:
             return httpx.Response(404)
-        return route() if callable(route) else route
+        return route(request) if callable(route) else route
 
     def client(self) -> Callable[[], httpx.AsyncClient]:
         return lambda: httpx.AsyncClient(transport=httpx.MockTransport(self))
@@ -159,7 +175,7 @@ async def test_each_board_maps_to_one_opening_shape(store: Store):
     )
 
     by_id = {o.external_id: o for o in found.openings}
-    assert list(by_id) == ["101", "102", "lev-1", "ash-1"]  # newest first on each board
+    assert list(by_id) == ["101", "102", "lev-1", "ash-1", "ash-3"]  # newest first per board
     assert found.errors == [] and found.boards == 3
     acme = by_id["101"]
     assert (acme.source, acme.company, acme.location, acme.remote) == (
@@ -176,6 +192,11 @@ async def test_each_board_maps_to_one_opening_shape(store: Store):
         "Contract",
     )
     assert lev.posted_at.startswith("2026-12-20T08:00:00")
+    assert lev.description == (
+        "React and Node.js with TypeScript.\n\n"
+        "Requirements\n- Five years of React\n- Node.js\n\nWe pay in USD."
+    )
+    assert not by_id["ash-3"].remote  # hybrid, though Ashby's isRemote says true
     assert by_id["ash-1"].remote and by_id["ash-1"].employment_type == "FullTime"
     assert "ash-2" not in by_id  # unlisted on its board
     assert {r.url.host for r in boards.requests} <= API_HOSTS  # official APIs, never a page
@@ -199,8 +220,8 @@ async def test_an_empty_board_gives_nothing_and_a_failing_board_is_named(store: 
 async def test_unreachable_and_odd_answers_are_named(store: Store):
     boards = Boards()
 
-    def down() -> httpx.Response:
-        raise httpx.ConnectError("synthetic outage")
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("synthetic outage", request=request)
 
     boards.routes[ASHBY.format("initech")] = down
     boards.routes[LEVER[0].format("globex")] = httpx.Response(200, json={"not": "a list"})
@@ -235,7 +256,7 @@ async def test_an_opening_is_offered_once_even_when_runs_overlap(store: Store):
     later = await new_openings(store, wanted, client=boards.client())
 
     offered = [o.external_id for o in first.openings + second.openings]
-    assert sorted(offered) == ["101", "102", "ash-1"]
+    assert sorted(offered) == ["101", "102", "ash-1", "ash-3"]
     assert later.openings == []
 
 
@@ -248,3 +269,68 @@ async def test_skipped_companies_and_the_cap_leave_the_rest_for_later(store: Sto
 
     assert [o.external_id for o in first.openings] == ["101", "102"]
     assert [o.external_id for o in second.openings] == ["lev-1"]
+
+
+def greenhouse_board(count: int) -> dict:
+    """A board listing its oldest opening first, as nothing promises any order."""
+    return {
+        "jobs": [
+            {
+                "id": n,
+                "title": f"Role {n}",
+                "location": {"name": "Remote"},
+                "absolute_url": f"https://boards.example/big/{n}",
+                "updated_at": f"2026-12-{n:02d}T10:00:00+00:00",
+                "content": "",
+            }
+            for n in range(1, count + 1)
+        ]
+    }
+
+
+async def test_a_run_reaches_the_newest_openings_on_a_big_board(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(openings, "MAX_PER_BOARD", 3)
+    boards = Boards()
+    boards.routes[GREENHOUSE.format("big") + "/jobs"] = httpx.Response(
+        200, json=greenhouse_board(5)
+    )
+    wanted = prefs("greenhouse:big")
+    claims: list[str] = []
+    claim = store.kv_claim
+
+    async def counted(key: str, value: str) -> bool:
+        if not key.startswith("openings:seen:"):  # the seen list's first write is a claim too
+            claims.append(key)
+        return await claim(key, value)
+
+    store.kv_claim = counted  # type: ignore[method-assign]
+    first = await new_openings(store, wanted, limit=2, client=boards.client())
+    second = await new_openings(store, wanted, limit=2, client=boards.client())
+    asked = len(claims)
+    third = await new_openings(store, wanted, limit=2, client=boards.client())
+
+    assert [o.external_id for o in first.openings] == ["5", "4"]  # the newest, listed last
+    assert [o.external_id for o in second.openings] == ["3"]
+    assert third.openings == []
+    assert len(claims) == asked == 3  # offered ones aren't asked about again
+
+
+async def test_a_lever_board_is_read_a_page_at_a_time(store: Store):
+    boards = Boards()
+    postings = [
+        {**LEVER_POSTINGS[0], "id": f"lev-{n}", "createdAt": 1797753600000 + n} for n in range(105)
+    ]
+
+    def paged(request: httpx.Request) -> httpx.Response:
+        skip, limit = int(request.url.params["skip"]), int(request.url.params["limit"])
+        return httpx.Response(200, json=postings[skip : skip + limit])
+
+    boards.routes[LEVER[0].format("paged")] = paged
+
+    found = await new_openings(store, prefs("lever:paged"), limit=200, client=boards.client())
+
+    assert len(found.openings) == 105
+    assert found.openings[0].external_id == "lev-104"
+    assert [r.url.params["skip"] for r in boards.requests] == ["0", "100"]

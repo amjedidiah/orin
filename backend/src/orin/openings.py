@@ -3,10 +3,15 @@
 Orin talks to outside services only through their official APIs, so openings come from the
 public, read-only job board APIs of Greenhouse, Lever and Ashby. Each lists one company's
 openings, so the owner names the boards to watch in their profile, next to their other job
-preferences (see `PREFERENCE_KEYS`). Each opening is offered once: the first run to see it
-claims `opening:<source>:<id>` in the store, even when two runs overlap.
+preferences (see `PREFERENCE_KEYS`). A run looks at each board's newest MAX_PER_BOARD
+openings. Each opening is offered once: the first run to see it claims
+`opening:<source>:<id>` in the store, even when two runs overlap. Each board also keeps the ids
+it has offered (`openings:seen:<source>:<board>`), so a run doesn't ask the store about every
+opening it offered before.
 """
 
+import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -24,7 +29,10 @@ TIMEOUT = 15.0
 MAX_BOARDS = 10
 # A run offers at most this many new openings; the rest wait, unclaimed, for the next run.
 MAX_NEW = 40
+# Each board's newest openings that a run looks at; Lever is read a page at a time up to MAX_FETCH.
 MAX_PER_BOARD = 200
+MAX_FETCH = 1_000
+LEVER_PAGE = 100
 DESCRIPTION_CHARS = 8_000
 BOARD_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 
@@ -188,7 +196,7 @@ async def greenhouse(http: httpx.AsyncClient, board: Board) -> list[Opening]:
     if isinstance(about, dict) and _text(about.get("name")):
         company = _text(about.get("name"))
     openings = []
-    for job in jobs[:MAX_PER_BOARD]:
+    for job in jobs[:MAX_FETCH]:
         location = _text((job.get("location") or {}).get("name"))
         openings.append(
             Opening(
@@ -207,21 +215,40 @@ async def greenhouse(http: httpx.AsyncClient, board: Board) -> list[Opening]:
     return openings
 
 
+def _lever_description(posting: dict[str, Any]) -> str:
+    """The posting's text: its description, each list (requirements and the like) and its
+    closing text, which Lever keeps apart."""
+    parts = [str(posting.get("descriptionPlain") or "").strip()]
+    for item in posting.get("lists") or []:
+        if isinstance(item, dict):
+            body = html_text(str(item.get("content") or ""))
+            heading = _text(item.get("text"))
+            if heading or body:
+                parts.append(f"{heading}\n{body}".strip())
+    parts.append(str(posting.get("additionalPlain") or "").strip())
+    return _description("\n\n".join(part for part in parts if part))
+
+
 async def lever(http: httpx.AsyncClient, board: Board) -> list[Opening]:
     token = quote(board.token, safe="")
-    params = {"mode": "json", "limit": str(MAX_PER_BOARD)}
-    try:
-        data = await _get_json(http, LEVER[0].format(token), params)
-    except BoardError as error:
-        if str(error) != "no such board":
-            raise
-        data = await _get_json(
-            http, LEVER[1].format(token), params
-        )  # an account on Lever's EU host
-    if not isinstance(data, list):
-        raise BoardError("it didn't answer with a job list")
+    host = LEVER[0]
+    postings: list[Any] = []
+    while len(postings) < MAX_FETCH:
+        params = {"mode": "json", "skip": str(len(postings)), "limit": str(LEVER_PAGE)}
+        try:
+            page = await _get_json(http, host.format(token), params)
+        except BoardError as error:
+            if str(error) != "no such board" or postings or host == LEVER[1]:
+                raise
+            host = LEVER[1]  # accounts on Lever's EU host answer only there
+            continue
+        if not isinstance(page, list):
+            raise BoardError("it didn't answer with a job list")
+        postings += page
+        if len(page) < LEVER_PAGE:
+            break
     openings = []
-    for posting in data[:MAX_PER_BOARD]:
+    for posting in postings[:MAX_FETCH]:
         categories = posting.get("categories") or {}
         workplace = str(posting.get("workplaceType") or "").casefold()
         location = _text(categories.get("location"))
@@ -232,10 +259,10 @@ async def lever(http: httpx.AsyncClient, board: Board) -> list[Opening]:
                 title=_text(posting.get("text")),
                 company=board.token,
                 location=location,
-                remote=workplace == "remote" or "remote" in location.casefold(),
+                remote=workplace == "remote" if workplace else "remote" in location.casefold(),
                 url=str(posting.get("hostedUrl") or ""),
                 posted_at=_iso_from_ms(posting.get("createdAt")),
-                description=_description(str(posting.get("descriptionPlain") or "")),
+                description=_lever_description(posting),
                 employment_type=_text(categories.get("commitment")),
             )
         )
@@ -258,14 +285,17 @@ async def ashby(http: httpx.AsyncClient, board: Board) -> list[Opening]:
                 title=_text(job.get("title")),
                 company=board.token,
                 location=_text(job.get("location")),
-                remote=job.get("workplaceType") == "Remote" or bool(job.get("isRemote")),
+                # `isRemote` is true for hybrid roles too; `workplaceType` tells them apart.
+                remote=job["workplaceType"] == "Remote"
+                if job.get("workplaceType")
+                else bool(job.get("isRemote")),
                 url=str(job.get("jobUrl") or ""),
                 posted_at=str(job.get("publishedAt") or ""),
                 description=_description(str(job.get("descriptionPlain") or "")),
                 employment_type=_text(job.get("employmentType")),
             )
         )
-        if len(openings) >= MAX_PER_BOARD:
+        if len(openings) >= MAX_FETCH:
             break
     return [o for o in openings if o.external_id]
 
@@ -296,34 +326,62 @@ def _skipped(opening: Opening, board: Board, skip: list[str]) -> bool:
     return any(company.casefold() in names for company in skip)
 
 
+def seen_key(board: Board) -> str:
+    return f"openings:seen:{board.source}:{board.token}"
+
+
+async def _fetch(http: httpx.AsyncClient, board: Board) -> list[Opening] | str:
+    """The board's openings, or why it couldn't be read."""
+    try:
+        return await SOURCES[board.source](http, board)
+    except BoardError as error:
+        return str(error)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return "it answered in a shape Orin doesn't know"
+
+
+async def _remember_seen(store: Store, board: Board, on_board: set[str], offered: set[str]) -> None:
+    """Add the ids offered to the board's seen list, dropping ids no longer on the board. Only a
+    shortcut: the claim markers decide what was offered, so a lost race is fine to skip."""
+    key = seen_key(board)
+    for _ in range(3):
+        raw = await store.kv_get(key)
+        seen = set(json.loads(raw)) if raw else set()
+        kept = sorted((seen & on_board) | offered)
+        if kept == sorted(seen) or await store.kv_swap(key, raw, json.dumps(kept)):
+            return
+
+
 async def new_openings(
     store: Store, prefs: Preferences, limit: int = MAX_NEW, client: Client | None = None
 ) -> Found:
     """Openings on the owner's boards that no run has offered yet, newest first per board, at
-    most `limit`. A board that fails is named in `errors` and the others still count."""
+    most `limit`. Boards are read at once; one that fails is named in `errors` and the others
+    still count."""
     errors = list(prefs.problems)
-    candidates: list[tuple[Board, Opening]] = []
     async with (client or http_client)() as http:
-        for board in prefs.boards:
-            try:
-                found = await SOURCES[board.source](http, board)
-            except BoardError as error:
-                errors.append(f"{board.label}: {error}")
-                continue
-            except (KeyError, TypeError, AttributeError, ValueError):
-                errors.append(f"{board.label}: it answered in a shape Orin doesn't know")
-                continue
-            found.sort(key=_posted, reverse=True)
-            candidates += [
-                (board, o) for o in found if not _skipped(o, board, prefs.skip_companies)
-            ]
+        results = await asyncio.gather(*(_fetch(http, board) for board in prefs.boards))
+    boards: list[tuple[Board, list[Opening]]] = []
+    for board, result in zip(prefs.boards, results, strict=True):
+        if isinstance(result, str):
+            errors.append(f"{board.label}: {result}")
+            continue
+        newest = sorted(result, key=_posted, reverse=True)[:MAX_PER_BOARD]
+        boards.append((board, [o for o in newest if not _skipped(o, board, prefs.skip_companies)]))
     fresh: list[Opening] = []
     claimed_at = datetime.now(UTC).isoformat()
-    for _board, opening in candidates:
-        if len(fresh) >= limit:
-            break
-        if await store.kv_get(opening.key) is None and await store.kv_claim(
-            opening.key, claimed_at
-        ):
-            fresh.append(opening)
+    for board, found in boards:
+        raw = await store.kv_get(seen_key(board))
+        seen = set(json.loads(raw)) if raw else set()
+        offered: set[str] = set()
+        for opening in found:
+            if len(fresh) >= limit:
+                break
+            if opening.external_id in seen:
+                continue
+            # The claim, not the seen list, makes each opening go out once across runs.
+            if await store.kv_claim(opening.key, claimed_at):
+                fresh.append(opening)
+            offered.add(opening.external_id)
+        await _remember_seen(store, board, {o.external_id for o in found}, offered)
     return Found(openings=fresh, errors=errors, boards=len(prefs.boards))

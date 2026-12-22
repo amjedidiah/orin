@@ -40,6 +40,7 @@ from orin.db import (
     ProgressNote,
     Store,
 )
+from orin.gmail import GmailError, open_mailbox
 from orin.guardrails import breaches
 from orin.handoffs import dispatch_waiting, needs_approval, record_progress, request_approval
 from orin.memory import memory_context
@@ -70,11 +71,19 @@ HELD_HANDOFF = (
 
 StoreProvider = Callable[[], Awaitable[Store]]
 
-# Reminders and the calendar are the owner's own; only agents in this role get these tools.
+# Reminders, the calendar and mail are the owner's own; only agents in this role get these tools.
 OPS_ROLE = "ops"
 OPS_TOOLS = frozenset(
-    {"list_reminders", "create_reminder", "calendar_events", "create_calendar_event"}
+    {
+        "list_reminders",
+        "create_reminder",
+        "calendar_events",
+        "create_calendar_event",
+        "gmail_search",
+        "gmail_read",
+    }
 )
+MAIL_CHARS = 8000
 NOT_OPS = f"this tool is only for agents in the {OPS_ROLE} role"
 
 INSTRUCTIONS = """Orin holds the user's shared memory and prompt history across every AI \
@@ -744,6 +753,81 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
             raise ToolError(str(error)) from error
         await record(db, agent_id, "create_calendar_event", wrote=True)
         return scrubbed({"id": event.id, "title": event.title, "start": event.start})
+
+    @server.tool(annotations=read_only)
+    async def gmail_search(
+        query: Annotated[
+            str,
+            StringConstraints(min_length=1, max_length=500),
+            Field(description="Gmail search, e.g. `from:me has:attachment newer_than:1y`"),
+        ],
+        limit: Annotated[int, Field(ge=1, le=25)] = 10,
+    ) -> dict[str, Any]:
+        """Messages in the user's Gmail that match a search, newest first. Read only."""
+        db, agent_id = await ops_caller()
+        try:
+            async with open_mailbox(db, settings) as mailbox:
+                found = await mailbox.search(query.strip(), limit)
+        except GmailError as error:
+            raise ToolError(str(error)) from error
+        await record(db, agent_id, "gmail_search", messages=len(found))
+        return scrubbed(
+            {
+                "messages": [
+                    {
+                        "id": m.id,
+                        "from": m.sender,
+                        "to": m.to,
+                        "subject": m.subject,
+                        "date": m.date,
+                        "snippet": m.snippet,
+                    }
+                    for m in found
+                ]
+            }
+        )
+
+    @server.tool(annotations=read_only)
+    async def gmail_read(
+        message_id: Annotated[str, StringConstraints(min_length=1, max_length=64)],
+        attachment_id: Annotated[
+            str | None,
+            Field(max_length=1000, description="Read this attachment's text instead"),
+        ] = None,
+    ) -> dict[str, Any]:
+        """One message's headers, text and attachments; or, with `attachment_id`, the text of
+        one PDF, Word or text attachment. Read only."""
+        db, agent_id = await ops_caller()
+        try:
+            async with open_mailbox(db, settings) as mailbox:
+                message = await mailbox.message(message_id.strip())
+                attachment = next((a for a in message.attachments if a.id == attachment_id), None)
+                if attachment_id is not None and attachment is None:
+                    raise ToolError("that message has no attachment with this id")
+                text = (
+                    await mailbox.attachment_text(message.id, attachment)
+                    if attachment is not None
+                    else None
+                )
+        except GmailError as error:
+            raise ToolError(str(error)) from error
+        await record(db, agent_id, "gmail_read")
+        if attachment is not None:
+            return scrubbed({"filename": attachment.filename, "text": clip(text or "", MAIL_CHARS)})
+        return scrubbed(
+            {
+                "id": message.id,
+                "from": message.sender,
+                "to": message.to,
+                "subject": message.subject,
+                "date": message.date,
+                "text": clip(message.text, MAIL_CHARS),
+                "attachments": [
+                    {"id": a.id, "filename": a.filename, "size": a.size, "readable": a.readable}
+                    for a in message.attachments
+                ],
+            }
+        )
 
     return server
 

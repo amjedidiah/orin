@@ -9,7 +9,6 @@ for the next one. Nothing here sends mail or submits an application: the owner d
 """
 
 import json
-import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -86,15 +85,6 @@ DRAFT_SCHEMA: dict[str, Any] = {
     "required": ["cv", "cover_letter"],
     "additionalProperties": False,
 }
-
-_FOOTNOTE_REF = re.compile(r" ?\[\^[^\]\s]+\](?!:)")
-_FOOTNOTE_DEF = re.compile(r"(?m)^\[\^[^\]\s]+\]:.*(?:\n|$)")
-
-
-def cv_for_models(settings: Settings, markdown: str) -> str:
-    """The accepted CV without its source footnotes (they name the owner's mail), redacted."""
-    text = _FOOTNOTE_DEF.sub("", _FOOTNOTE_REF.sub("", markdown))
-    return settings.redactor.text(text.strip())
 
 
 @dataclass
@@ -188,7 +178,7 @@ async def search(
     found = await new_openings(store, prefs)
     await applications.add_openings(store, found.openings)
     outcome = Outcome(ok=True, found=len(found.openings), boards=found.boards, errors=found.errors)
-    cv_text = cv_for_models(settings, markdown)
+    cv_text = cv.shareable(settings, markdown)
 
     def time_left() -> bool:
         if clock() + CALL_SECONDS > deadline:

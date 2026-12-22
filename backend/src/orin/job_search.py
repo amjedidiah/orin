@@ -8,19 +8,23 @@ instructions. Whatever a run finishes is kept, so a run that runs short of time 
 for the next one. Nothing here sends mail or submits an application: the owner does that.
 """
 
+import asyncio
 import json
+import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from orin import applications, cv
-from orin.applications import Application, Draft
+from orin.applications import Application, ApplicationError, Draft
 from orin.config import Settings
 from orin.db import Store
 from orin.documents import clip
 from orin.gateway import Gateway, ProviderError
 from orin.openings import new_openings, preferences
+
+logger = logging.getLogger(__name__)
 
 SCORE_BATCH = 10
 SCORE_PER_RUN = 40
@@ -180,24 +184,30 @@ async def search(
     outcome = Outcome(ok=True, found=len(found.openings), boards=found.boards, errors=found.errors)
     cv_text = cv.shareable(settings, markdown)
 
-    def time_left() -> bool:
-        if clock() + CALL_SECONDS > deadline:
+    def time_left() -> float | None:
+        """Seconds a model call may take, or None when there's too little left to start one."""
+        left = deadline - clock()
+        if left < CALL_SECONDS:
             outcome.out_of_time = True
-            return False
-        return True
+            return None
+        return left
+
+    async def within[T](call: Awaitable[T], left: float) -> T:
+        # A call that would run past the deadline is cut, so the run still ends in time.
+        return await asyncio.wait_for(call, timeout=left)
 
     # Openings from earlier runs that weren't scored yet come first: they waited longest.
     waiting = [a for a in await applications.load(store) if a.status == "new" and a.score is None]
     waiting = waiting[:SCORE_PER_RUN]
     try:
         for start in range(0, len(waiting), SCORE_BATCH):
-            if not time_left():
+            if (left := time_left()) is None:
                 break
             batch = [
                 (a, await applications.posting(store, a.id))
                 for a in waiting[start : start + SCORE_BATCH]
             ]
-            scores = await _score(gateway, cv_text, prefs.for_model(), batch)
+            scores = await within(_score(gateway, cv_text, prefs.for_model(), batch), left)
             await applications.set_scores(store, scores)
             outcome.scored += len(scores)
         best = sorted(
@@ -209,11 +219,16 @@ async def search(
             key=lambda a: (-(a.score or 0), a.created_at),
         )
         for application in best[:DRAFTS_PER_RUN]:
-            if not time_left():
+            if (left := time_left()) is None:
                 break
             text = await applications.posting(store, application.id)
-            new = await _draft(gateway, cv_text, application, text)
-            outcome.drafted.append(await applications.save_draft(store, application.id, new))
+            new = await within(_draft(gateway, cv_text, application, text), left)
+            try:
+                outcome.drafted.append(await applications.save_draft(store, application.id, new))
+            except ApplicationError:
+                continue  # the owner deleted it while it was being drafted
+    except TimeoutError:
+        outcome.out_of_time = True
     except ProviderError as error:
         outcome.ok = False
         outcome.stopped = (
@@ -255,8 +270,13 @@ def summary(outcome: Outcome, top: list[Application]) -> str:
 async def run(
     store: Store, settings: Settings, gateway: Gateway, deadline: float | None = None
 ) -> tuple[bool, str]:
-    """Run a job search and give the job its result: whether it went well, and its summary."""
-    outcome = await search(store, settings, gateway, deadline)
+    """Run a job search and give the job its result: whether it went well, and its summary.
+    A run that breaks still gives one, so its slot shows in history and other jobs still run."""
+    try:
+        outcome = await search(store, settings, gateway, deadline)
+    except Exception:
+        logger.exception("the job search run failed")
+        return False, "The job search couldn't finish this time; the next run tries again."
     open_ones = [
         a
         for a in await applications.load(store)

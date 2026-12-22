@@ -2,7 +2,9 @@
 and the CLI. Every CV, board, posting and draft here is synthetic; the boards are a mock
 transport and Muse Spark is the fake gateway."""
 
+import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -121,7 +123,9 @@ async def test_a_run_scores_openings_drafts_the_best_and_shows_in_history(
     store = orchestrator.store
     await ready(orchestrator)
     Replies(
-        store, {"101": 90, "102": 20, "lev-1": 75, "ash-1": 65}, [draft(n) for n in "ABC"]
+        store,
+        {"101": 90, "102": 20, "lev-1": 75, "ash-1": 65, "ash-3": 30},
+        [draft(n) for n in "ABC"],
     ).install(gateway)
     await save_jobs(store, [search_job()])
 
@@ -133,11 +137,12 @@ async def test_a_run_scores_openings_drafts_the_best_and_shows_in_history(
         "102": (20, "new"),
         "lev-1": (75, "drafted"),
         "ash-1": (65, "drafted"),
+        "ash-3": (30, "new"),
     }
     first = await applications.draft(store, saved["101"].id)
     assert first == applications.Draft("# Tailored for A", "Dear A team")
     assert run.ok and run.summary.startswith(
-        "Job search: 4 new openings from 3 boards, 4 scored, 3 drafts ready."
+        "Job search: 5 new openings from 3 boards, 5 scored, 3 drafts ready."
     )
     assert (
         "- Senior Backend Engineer at Acme Synthetic (90): fits Senior Backend Engineer"
@@ -210,7 +215,71 @@ async def test_a_model_failure_keeps_the_openings_for_the_next_run(
     ok, text = await job_search.run(store, orchestrator.settings, gateway)
 
     assert not ok and "Muse Spark wasn't available (rate_limited)" in text
-    assert [(a.external_id, a.score) for a in await applications.load(store)] == [("ash-1", None)]
+    assert [(a.external_id, a.score) for a in await applications.load(store)] == [
+        ("ash-1", None),
+        ("ash-3", None),
+    ]
+
+
+async def test_a_model_call_that_hangs_is_cut_at_the_deadline(
+    orchestrator: Orchestrator,
+    gateway: FakeGateway,
+    boards: Boards,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    store = orchestrator.store
+    await ready(orchestrator, boards="ashby:initech")
+    monkeypatch.setattr(job_search, "CALL_SECONDS", 0.01)
+
+    async def hangs(*_: object) -> str:
+        await asyncio.sleep(60)
+        return "{}"
+
+    gateway.route_json = hangs  # type: ignore[method-assign]
+    outcome = await job_search.search(
+        store, orchestrator.settings, gateway, deadline=time.monotonic() + 0.05
+    )
+
+    assert outcome.ok and outcome.out_of_time and outcome.scored == 0
+    assert [(a.external_id, a.score) for a in await applications.load(store)] == [
+        ("ash-1", None),
+        ("ash-3", None),
+    ]
+
+
+async def test_an_application_deleted_while_drafting_is_skipped(
+    orchestrator: Orchestrator, gateway: FakeGateway, boards: Boards
+):
+    store = orchestrator.store
+    await ready(orchestrator, boards="greenhouse:acme")
+    Replies(store, {"101": 88, "102": 70}, [draft("A"), draft("B")]).install(gateway)
+    replying = gateway.route_json
+
+    async def owner_deletes_first(instructions: str, prompt: str, schema: object, name: str) -> str:
+        reply = await replying(instructions, prompt, schema, name)
+        if name == "job_draft" and "Tailored for A" in reply:
+            first = next(a for a in await applications.load(store) if a.external_id == "101")
+            await applications.delete(store, first.id)
+        return reply
+
+    gateway.route_json = owner_deletes_first  # type: ignore[method-assign]
+    outcome = await job_search.search(store, orchestrator.settings, gateway)
+
+    assert outcome.ok and [a.external_id for a in outcome.drafted] == ["102"]
+    assert [a.external_id for a in await applications.load(store)] == ["102"]
+
+
+async def test_a_run_that_breaks_still_gives_the_job_a_result(
+    orchestrator: Orchestrator, gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+):
+    async def breaks(*_: object, **__: object) -> job_search.Outcome:
+        raise RuntimeError("synthetic store failure")
+
+    monkeypatch.setattr(job_search, "search", breaks)
+
+    ok, text = await job_search.run(orchestrator.store, orchestrator.settings, gateway)
+
+    assert not ok and "couldn't finish this time" in text
 
 
 async def test_a_job_search_slot_runs_once_however_often_the_cron_calls(
@@ -308,7 +377,7 @@ async def test_the_oldest_finished_applications_make_room(
     await applications.save_draft(store, first[0].id, applications.Draft("# CV", "Dear Acme"))
     await applications.set_status(store, first[1].id, "dismissed")
 
-    later = await applications.add_openings(store, found.openings[3:])
+    later = await applications.add_openings(store, found.openings[3:4])
 
     kept = [a.id for a in await applications.load(store)]
     assert kept == [first[0].id, first[2].id, later[0].id]  # the dismissed one made room

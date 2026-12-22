@@ -35,7 +35,7 @@ Meta's Muse models do the routing and the model work; Muse Spark Open is the fre
 - Targets: Meta models now (Muse Spark, Muse Spark Open, Muse Image); agents over MCP (Cursor, plus Claude, Grok or ChatGPT where their plans allow) from stage 2.
 - Every reply streams in; image requests return inline images.
 - Routing must stay transparent: the user can always see the target, the reason, alternatives, any fallback, and whether a free model answered.
-- Grok Bot and dots are "designed for, not yet tested"; never claim otherwise in the UI.
+- Grok Bot, dots and Muse are "designed for, not yet tested"; never claim otherwise in the UI.
 
 ## Brand Commitments
 

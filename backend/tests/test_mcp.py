@@ -12,6 +12,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from mcp.server.mcpserver import MCPServer
 
+from orin import cv
 from orin.chat import Orchestrator, format_context
 from orin.config import Settings
 from orin.db import SQLiteStore, Store
@@ -975,3 +976,47 @@ async def test_only_ops_agents_see_and_use_the_ops_tools(hub: Hub, store: Store)
     assert [r["id"] for r in listed["reminders"]] == [created["id"]]
     with pytest.raises(ToolRefused, match="isn't connected"):
         await hub.call(ops_token, "calendar_events")
+
+
+# --- role-gated tools: ops and career
+
+
+async def test_each_role_sees_and_uses_only_its_own_gated_tools(hub: Hub, store: Store):
+    career = await hub.agent("muse", write=False)
+    await store.set_agent_role("muse", "career")
+    ops = await hub.agent("planner")
+    await store.set_agent_role("planner", "ops")
+    generalist = await hub.agent("cursor")
+    ops_names = {"list_reminders", "create_reminder", "calendar_events", "gmail_search"}
+
+    def names(listed: Any) -> set[str]:
+        return {t["name"] for t in listed.json()["result"]["tools"]}
+
+    career_tools = names(await hub.rpc(career, "tools/list"))
+    ops_tools = names(await hub.rpc(ops, "tools/list"))
+    other_tools = names(await hub.rpc(generalist, "tools/list"))
+
+    assert "get_master_cv" in career_tools and not ops_names & career_tools
+    assert ops_names <= ops_tools and "get_master_cv" not in ops_tools
+    assert "get_master_cv" not in other_tools and not ops_names & other_tools
+    assert READ_TOOLS <= career_tools  # the shared tools stay for every role
+    for token in (ops, generalist):
+        with pytest.raises(ToolRefused, match="career role"):
+            await hub.call(token, "get_master_cv")
+    with pytest.raises(ToolRefused, match="ops role"):
+        await hub.call(career, "list_reminders")
+
+
+async def test_a_career_agent_reads_only_the_accepted_cv(hub: Hub, store: Store):
+    token = await hub.agent("muse", write=False)
+    await store.set_agent_role("muse", "career")
+    settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+
+    before = await hub.call(token, "get_master_cv")
+    await cv.propose(store, settings, "- Proposed, not accepted", "upload", "x")
+    proposed = await hub.call(token, "get_master_cv")
+    await cv.save(store, settings, '- Staff engineer [^1]\n\n[^1]: Mail "Private subject"')
+    accepted = await hub.call(token, "get_master_cv")
+
+    assert before == proposed == {"cv": None, "note": "The user hasn't accepted a CV yet."}
+    assert accepted == {"cv": "- Staff engineer"}  # its sources name the owner's mail

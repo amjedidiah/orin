@@ -14,7 +14,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 - **Picks the best-fit model or agent for each task.** Meta's Muse models decide where each task goes and what context it needs. Muse Spark handles reasoning, code and long writing, Muse Spark Open handles quick answers and summaries, and Muse Image draws images from a prompt that a text model writes first. You can also add your own model through an OpenAI-compatible streaming Chat Completions API. Every answer shows where it went and why.
 - **Hands work to your agents.** Tasks that need an agent's own tools, such as editing your repository in Cursor, become handoffs over MCP. Connected agents can pick up tasks, report progress and send results back. If you report a usage limit or revoke an agent's token, Orin moves its unfinished work and progress notes to the next available agent. The task waits if no agent is available.
 - **Falls back to a free model.** When no paid model or agent is available, Orin answers with Muse Spark Open, an open-weights model.
-- **Works with agents that accept custom MCP servers.** It is designed for persistent agents such as xAI's Grok Bot and OpenAI's dots, but not yet tested with them; what each can do depends on the vendor's plan.
+- **Works with agents that accept custom MCP servers.** It is designed for persistent agents such as xAI's Grok Bot, OpenAI's dots and Meta's Muse, but not yet tested with them; what each can do depends on the vendor's plan (see [Muse and dots](#muse-and-dots)).
 
 ## Progress
 
@@ -43,6 +43,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Master CV from an upload, Google Docs or Gmail, reviewed before use   | 5     | Done    |
 | Job preferences, and openings from official job board APIs            | 5     | Done    |
 | Scheduled job search with scored openings and drafts to review        | 5     | Done    |
+| Muse and dots read the CV over MCP (designed for, not yet tested)     | 5     | Planned |
 
 ## Run it locally
 
@@ -286,6 +287,24 @@ A job search is a kind of [scheduled job](#schedule-jobs): in **Jobs** on the bo
 The run's summary (how many openings it found, the top matches and any board it couldn't read) is the job's answer, so it shows in your history and can go to Telegram. Review the openings in **Applications**: open one to read, edit or copy its drafts, follow the link to the posting, and mark it as applied once you've sent it, dismiss it or delete it. Orin never sends mail, fills in a job site's form or submits an application for you.
 
 A run stops starting model calls after four minutes, inside Vercel's 300-second limit on Hobby; what it finished is kept, and the next run scores and drafts the rest. With no accepted CV or no boards, a run says so and does nothing else. The openings, scores and drafts are stored encrypted with your other private data. From the terminal: `orin applications` lists them, and `orin applications show|applied|dismiss|delete ID` works on one. The owner API is `/api/applications`.
+
+### Muse and dots
+
+The job search runs in Orin on Muse Spark, the model, so it works without any agent. Meta's Muse agent and OpenAI's dots can also connect to Orin as agents, to read your memory or your accepted CV. Neither has a public API, so Orin can't send them work; they have to connect to Orin's MCP hub themselves. Both are **designed for, not yet tested**. What their vendors document today (December 2026):
+
+| Agent | Read memory | Read the CV | Take handoffs and report back | Where |
+| ----- | ----------- | ----------- | ----------------------------- | ----- |
+| Muse (Meta) | Expected: it connects to a public HTTPS MCP server when asked in chat, with a bearer token | Expected, as a `career` agent | Not documented | The Meta AI app, launched in the US and since in other markets, the EU included |
+| dots (OpenAI) | Expected on ChatGPT Pro, which gives custom MCP servers read and fetch actions | Expected on Pro, as a `career` agent | Business and Enterprise only, which add write actions; OpenAI doesn't say whether dots use custom MCP servers | ChatGPT |
+
+To give one of them the CV, connect it read-only and put it in the `career` role. Only `career` agents see or can call `get_master_cv`, which returns the accepted CV with its source notes (they name your mail) left out and secrets redacted; the `ops` tools stay with `ops` agents:
+
+```sh
+# backend/
+uv run python scripts/agent.py add "Muse"   # read-only; prints the token once
+uv run python scripts/agent.py define-role career --description "job search and CV"
+uv run python scripts/agent.py set-role YOUR_AGENT_ID career
+```
 
 ## Talk to Orin on Telegram
 

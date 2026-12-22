@@ -26,7 +26,7 @@ from mcp_types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field, StringConstraints
 from starlette.applications import Starlette
 
-from orin import calendar
+from orin import calendar, cv
 from orin.calendar import CalendarError
 from orin.chat import clip
 from orin.config import Settings
@@ -71,8 +71,10 @@ HELD_HANDOFF = (
 
 StoreProvider = Callable[[], Awaitable[Store]]
 
-# Reminders, the calendar and mail are the owner's own; only agents in this role get these tools.
+# Some tools reach the owner's own things, so only agents in one role see or can call them:
+# reminders, the calendar and mail for `ops`, the master CV for `career`.
 OPS_ROLE = "ops"
+CAREER_ROLE = "career"
 OPS_TOOLS = frozenset(
     {
         "list_reminders",
@@ -84,7 +86,14 @@ OPS_TOOLS = frozenset(
     }
 )
 MAIL_CHARS = 8000
-NOT_OPS = f"this tool is only for agents in the {OPS_ROLE} role"
+CAREER_TOOLS = frozenset({"get_master_cv"})
+ROLE_TOOLS = {OPS_ROLE: OPS_TOOLS, CAREER_ROLE: CAREER_TOOLS}
+GATED_TOOLS = frozenset().union(*ROLE_TOOLS.values())
+
+
+def not_in_role(role: str) -> str:
+    return f"this tool is only for agents in the {role} role"
+
 
 INSTRUCTIONS = """Orin holds the user's shared memory and prompt history across every AI \
 model and agent they use.
@@ -249,16 +258,17 @@ def _progress(note: ProgressNote) -> dict[str, Any]:
     }
 
 
-async def in_ops_role(store: StoreProvider) -> bool:
+async def caller_role(store: StoreProvider) -> str | None:
+    """The calling agent's role, or None without one (or without a token)."""
     token = get_access_token()
     if token is None:
-        return False
+        return None
     agent = await (await store()).agent(token.client_id)
-    return agent is not None and agent.role == OPS_ROLE
+    return agent.role if agent is not None else None
 
 
 class OrinMCPServer(MCPServer):
-    """Lists the ops tools only to agents in the ops role; the tools refuse everyone else."""
+    """Lists each role's tools only to agents in that role; the tools refuse everyone else."""
 
     def __init__(self, store: StoreProvider, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -266,9 +276,9 @@ class OrinMCPServer(MCPServer):
 
     async def list_tools(self) -> list[MCPTool]:
         tools = await super().list_tools()
-        if await in_ops_role(self._orin_store):
-            return tools
-        return [tool for tool in tools if tool.name not in OPS_TOOLS]
+        role = await caller_role(self._orin_store)
+        allowed = ROLE_TOOLS.get(role or "", frozenset())
+        return [tool for tool in tools if tool.name not in GATED_TOOLS or tool.name in allowed]
 
 
 def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
@@ -679,12 +689,15 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
             }
         )
 
-    async def ops_caller(scope: str = READ_SCOPE) -> tuple[Store, str]:
+    async def role_caller(role: str, scope: str = READ_SCOPE) -> tuple[Store, str]:
         db, agent_id = await caller(scope)
         agent = await db.agent(agent_id)
-        if agent is None or agent.role != OPS_ROLE:
-            raise ToolError(NOT_OPS)
+        if agent is None or agent.role != role:
+            raise ToolError(not_in_role(role))
         return db, agent_id
+
+    async def ops_caller(scope: str = READ_SCOPE) -> tuple[Store, str]:
+        return await role_caller(OPS_ROLE, scope)
 
     @server.tool(annotations=read_only)
     async def list_reminders() -> dict[str, Any]:
@@ -828,6 +841,16 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
                 ],
             }
         )
+
+    @server.tool(annotations=read_only)
+    async def get_master_cv() -> dict[str, Any]:
+        """The user's master CV in Markdown, as they accepted it. Read only."""
+        db, agent_id = await role_caller(CAREER_ROLE)
+        markdown = await cv.accepted_markdown(db)
+        await record(db, agent_id, "get_master_cv", chars=len(markdown or ""))
+        if markdown is None:
+            return {"cv": None, "note": "The user hasn't accepted a CV yet."}
+        return {"cv": cv.shareable(settings, markdown)}
 
     return server
 

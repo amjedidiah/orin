@@ -4,11 +4,12 @@ import json
 import logging
 import re
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,7 +19,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from orin import calendar
+from orin import calendar, gmail, google, google_docs
 from orin.availability import Availability
 from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
@@ -1150,15 +1151,15 @@ async def remove_reminder(reminder_id: str, orchestrator: OrchestratorDep) -> Re
     return Response(status_code=204)
 
 
-# --- Google Calendar
+# --- Google: Calendar, Gmail and Google Docs connect the same way, each with its own token
 
 
-class CalendarStatus(BaseModel):
+class GoogleStatus(BaseModel):
     configured: bool
     connected: bool
 
 
-class CalendarLink(BaseModel):
+class GoogleLink(BaseModel):
     url: str
 
 
@@ -1182,66 +1183,81 @@ def calendar_failed(error: CalendarError) -> HTTPException:
     return HTTPException(status_code=409, detail=str(error))
 
 
-@owner_only.get("/calendar")
-async def calendar_status(orchestrator: OrchestratorDep) -> CalendarStatus:
-    return CalendarStatus(
-        configured=calendar.configured(orchestrator.settings),
-        connected=await calendar.connected(orchestrator.store),
-    )
-
-
-@owner_only.post("/calendar/connect")
-async def calendar_connect(orchestrator: OrchestratorDep) -> CalendarLink:
-    """The Google consent page to open in the browser. Google sends it back to the callback."""
-    try:
-        url = await calendar.start_connect(orchestrator.store, orchestrator.settings)
-    except CalendarError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    return CalendarLink(url=url)
-
-
 CALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" \
 content="width=device-width"><title>Orin</title><p style="font:16px system-ui;margin:2em">{}</p>"""
 
+# Each product's module keeps its own `http_client`, which tests swap for a mock transport.
+GOOGLE_PRODUCTS = (
+    (calendar.PRODUCT, "/calendar", lambda: calendar.http_client()),
+    (gmail.PRODUCT, "/gmail", lambda: gmail.http_client()),
+    (google_docs.PRODUCT, "/google-docs", lambda: google_docs.http_client()),
+)
 
-@public.get("/calendar/callback", response_class=HTMLResponse)
-async def calendar_callback(
-    orchestrator: OrchestratorDep,
-    state: Annotated[str, Query(max_length=200)] = "",
-    code: Annotated[str, Query(max_length=2000)] = "",
-    error: Annotated[str, Query(max_length=200)] = "",
-) -> HTMLResponse:
-    """Where Google sends the browser back. Public because the session cookie is SameSite
-    strict and doesn't ride along on Google's redirect; the single-use state guards it."""
-    settings = orchestrator.settings
-    if settings.orin_public_demo:
-        raise HTTPException(status_code=404, detail="not found")
-    if error or not code:
-        return HTMLResponse(
-            CALLBACK_PAGE.format("Google Calendar wasn't connected. You can close this page."),
-            status_code=400,
+
+def add_google_routes(
+    product: google.Product, path: str, client: Callable[[], httpx.AsyncClient]
+) -> None:
+    """Status, connect, Google's callback and disconnect for one product, at `/api{path}`."""
+
+    async def status(orchestrator: OrchestratorDep) -> GoogleStatus:
+        return GoogleStatus(
+            configured=google.configured(orchestrator.settings),
+            connected=await google.connected(product, orchestrator.store),
         )
-    try:
-        await calendar.finish_connect(orchestrator.store, settings, code, state)
-    except CalendarError as failure:
-        # This page is public, so it gets a fixed line; the reason goes to the server log.
-        logger.warning("Google Calendar callback failed: %s", failure)
+
+    async def connect(orchestrator: OrchestratorDep) -> GoogleLink:
+        """The Google consent page to open in the browser. Google sends it back to the callback."""
+        try:
+            url = await google.start_connect(product, orchestrator.store, orchestrator.settings)
+        except product.error as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        return GoogleLink(url=url)
+
+    async def callback(
+        orchestrator: OrchestratorDep,
+        state: Annotated[str, Query(max_length=200)] = "",
+        code: Annotated[str, Query(max_length=2000)] = "",
+        error: Annotated[str, Query(max_length=200)] = "",
+    ) -> HTMLResponse:
+        """Where Google sends the browser back. Public because the session cookie is SameSite
+        strict and doesn't ride along on Google's redirect; the single-use state guards it."""
+        settings = orchestrator.settings
+        if settings.orin_public_demo:
+            raise HTTPException(status_code=404, detail="not found")
+        if error or not code:
+            return HTMLResponse(
+                CALLBACK_PAGE.format(f"{product.name} wasn't connected. You can close this page."),
+                status_code=400,
+            )
+        try:
+            await google.finish_connect(product, orchestrator.store, settings, code, state, client)
+        except product.error as failure:
+            # This page is public, so it gets a fixed line; the reason goes to the server log.
+            logger.warning("%s callback failed: %s", product.name, failure)
+            return HTMLResponse(
+                CALLBACK_PAGE.format(
+                    f"{product.name} wasn't connected. Start connecting again from Orin."
+                ),
+                status_code=400,
+            )
         return HTMLResponse(
-            CALLBACK_PAGE.format(
-                "Google Calendar wasn't connected. Start connecting again from Orin."
-            ),
-            status_code=400,
+            CALLBACK_PAGE.format(f"{product.name} is connected. You can close this page.")
         )
-    return HTMLResponse(
-        CALLBACK_PAGE.format("Google Calendar is connected. You can close this page.")
-    )
+
+    async def disconnect(orchestrator: OrchestratorDep) -> Response:
+        store, settings = orchestrator.store, orchestrator.settings
+        if not await google.disconnect(product, store, settings, client):
+            raise HTTPException(status_code=404, detail=f"{product.name} isn't connected")
+        return Response(status_code=204)
+
+    owner_only.add_api_route(path, status, methods=["GET"])
+    owner_only.add_api_route(f"{path}/connect", connect, methods=["POST"])
+    public.add_api_route(f"{path}/callback", callback, methods=["GET"], response_class=HTMLResponse)
+    owner_only.add_api_route(path, disconnect, methods=["DELETE"], status_code=204)
 
 
-@owner_only.delete("/calendar", status_code=204)
-async def calendar_disconnect(orchestrator: OrchestratorDep) -> Response:
-    if not await calendar.disconnect(orchestrator.store, orchestrator.settings):
-        raise HTTPException(status_code=404, detail="Google Calendar isn't connected")
-    return Response(status_code=204)
+for _product, _path, _client in GOOGLE_PRODUCTS:
+    add_google_routes(_product, _path, _client)
 
 
 @owner_only.get("/calendar/events")

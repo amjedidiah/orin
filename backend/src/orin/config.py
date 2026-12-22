@@ -62,12 +62,13 @@ class Settings(BaseSettings):
     cron_secret: SecretStr | None = None
     orin_timezone: str = "UTC"
 
-    # Seals secrets Orin stores, such as the Google Calendar token (see orin.crypto).
+    # Seals secrets Orin stores, such as the Google tokens (see orin.crypto).
     orin_encryption_key: SecretStr | None = None
     # Earlier keys, comma separated, kept only while a rotation re-seals what they sealed.
     orin_old_encryption_keys: SecretStr | None = None
-    # Google Calendar: an OAuth client of type "Web application" whose redirect URI is
-    # <ORIN_PUBLIC_URL>/api/calendar/callback.
+    # Google Calendar, Gmail and Google Docs: one OAuth client of type "Web application" with
+    # the redirect URIs <ORIN_PUBLIC_URL>/api/calendar/callback, /api/gmail/callback and
+    # /api/google-docs/callback.
     google_client_id: str | None = None
     google_client_secret: SecretStr | None = None
 

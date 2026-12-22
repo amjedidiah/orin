@@ -65,10 +65,13 @@ class Summary:
 
 @dataclass(frozen=True)
 class Attachment:
+    # Gmail's attachment id, or `part:<part id>` for a file Gmail sent inside the message.
     id: str
     filename: str
     mime_type: str
     size: int
+    # The file itself, base64url, when Gmail sent it inside the message.
+    inline: str | None = field(default=None, repr=False)
 
     @property
     def readable(self) -> bool:
@@ -124,18 +127,27 @@ def _body(payload: dict[str, Any]) -> str:
 
 
 def _attachments(payload: dict[str, Any]) -> list[Attachment]:
+    """Named files: fetched by attachment id, or sent inside the message itself."""
     found = []
     for part in _parts(payload):
         body = part.get("body") or {}
-        if part.get("filename") and body.get("attachmentId"):
-            found.append(
-                Attachment(
-                    id=body["attachmentId"],
-                    filename=part["filename"],
-                    mime_type=part.get("mimeType", ""),
-                    size=int(body.get("size") or 0),
-                )
+        if not part.get("filename"):
+            continue
+        if body.get("attachmentId"):
+            attachment_id, inline = body["attachmentId"], None
+        elif body.get("data") and part.get("partId"):
+            attachment_id, inline = f"part:{part['partId']}", body["data"]
+        else:
+            continue
+        found.append(
+            Attachment(
+                id=attachment_id,
+                filename=part["filename"],
+                mime_type=part.get("mimeType", ""),
+                size=int(body.get("size") or 0),
+                inline=inline,
             )
+        )
     return found
 
 
@@ -199,11 +211,14 @@ class Mailbox:
         if attachment.size > MAX_BYTES:
             # Gmail takes files up to 25 MB; Orin reads up to MAX_BYTES, so skip the download.
             raise GmailError(f"{attachment.filename}: files can be {MAX_BYTES // 2**20} MB at most")
-        response = await self.session.get(
-            f"{API}/messages/{message_id}/attachments/{attachment.id}",
-            what="read the attachment",
-        )
-        data = _decode(response.json().get("data", ""))
+        if attachment.inline is not None:
+            data = _decode(attachment.inline)
+        else:
+            response = await self.session.get(
+                f"{API}/messages/{message_id}/attachments/{attachment.id}",
+                what="read the attachment",
+            )
+            data = _decode(response.json().get("data", ""))
         try:
             return text_of(attachment.filename, attachment.mime_type, data)
         except DocumentError as error:

@@ -167,6 +167,23 @@ class Google:
                 },
             },
         }
+        # Gmail may send a small file inside the message instead of behind an attachment id.
+        self.messages["m3"] = {
+            "id": "m3",
+            "threadId": "t3",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "headers": [{"name": "Subject", "value": "Notes"}],
+                "parts": [
+                    {
+                        "partId": "1",
+                        "mimeType": "text/plain",
+                        "filename": "inline.txt",
+                        "body": {"data": b64(b"Inline synthetic notes"), "size": 22},
+                    }
+                ],
+            },
+        }
         self.docs = [
             {"id": "d2", "name": "CV 2026", "modifiedTime": "2026-12-01T10:00:00Z"},
             {"id": "d1", "name": "Resume old", "modifiedTime": "2024-01-01T10:00:00Z"},
@@ -365,6 +382,45 @@ async def test_a_message_reads_as_text_with_its_attachments(
     assert "Synthetic Person, software engineer" in pdf
     assert word == "Led the synthetic billing rewrite\n2024 | Synthetic Labs"
     assert text == "Plain synthetic notes"
+
+
+async def test_an_attachment_sent_inside_the_message_is_read(
+    orchestrator: Orchestrator, fake: Google
+):
+    store, settings = orchestrator.store, connectable(orchestrator.settings)
+    await connect(store, settings, gmail.PRODUCT, fake)
+
+    async with open_mailbox(store, settings) as mailbox:
+        message = await mailbox.message("m3")
+        [attachment] = message.attachments
+        text = await mailbox.attachment_text("m3", attachment)
+
+    assert (attachment.id, attachment.filename) == ("part:1", "inline.txt")
+    assert message.text == ""  # a named part is a file, not the body
+    assert text == "Inline synthetic notes"
+    assert not any("/attachments/" in str(r.url) for r in fake.requests)
+
+
+async def test_only_the_last_google_disconnect_revokes_at_google(
+    client: AsyncClient, orchestrator: Orchestrator, fake: Google
+):
+    store, settings = orchestrator.store, connectable(orchestrator.settings)
+    await connect(store, settings, gmail.PRODUCT, fake)
+    await connect(store, settings, google_docs.PRODUCT, fake)
+
+    def revokes() -> int:
+        return sum(1 for r in fake.requests if str(r.url) == google.REVOKE_URL)
+
+    first = await client.delete("/api/gmail")
+    after_first = revokes()
+    docs_still = (await client.get("/api/google-docs")).json()["connected"]
+    last = await client.delete("/api/google-docs")
+
+    # Revoking any token ends the owner's whole grant to the OAuth client, Docs' included.
+    assert first.status_code == last.status_code == 204
+    assert after_first == 0 and docs_still is True
+    assert (await client.get("/api/google-docs")).json()["connected"] is False
+    assert revokes() == 1
 
 
 async def test_an_oversized_attachment_is_refused_before_download(

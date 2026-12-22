@@ -55,6 +55,13 @@ class Product:
     # Raised for anything the owner has to fix or retry, with a message they can act on.
     error: type[Exception]
 
+    def __post_init__(self) -> None:
+        PRODUCTS[self.token_key] = self
+
+
+# Every product, by token key: revoking at Google ends the grant for all of them (see disconnect).
+PRODUCTS: dict[str, Product] = {}
+
 
 def redirect_uri(product: Product, settings: Settings) -> str:
     if not settings.orin_public_url:
@@ -195,15 +202,21 @@ def _error_code(response: httpx.Response) -> str | None:
 
 
 async def disconnect(product: Product, store: Store, settings: Settings, client: Client) -> bool:
-    """Revoke the token at Google (best effort) and forget it. False if none was stored."""
+    """Forget the product's token. False if none was stored.
+
+    Every product shares one OAuth client, and revoking any of its tokens at Google ends the
+    owner's whole grant to that client, so the others would stop working too. So only the last
+    product to disconnect revokes at Google (best effort); the others are forgotten here."""
     if not await connected(product, store):
         return False
-    try:
-        refresh = await _refresh_token(product, store, settings)
-        async with client() as http:
-            await http.post(REVOKE_URL, data={"token": refresh})
-    except (product.error, httpx.HTTPError):
-        pass  # forgetting it locally is what matters
+    others = [p for p in PRODUCTS.values() if p is not product and await connected(p, store)]
+    if not others:
+        try:
+            refresh = await _refresh_token(product, store, settings)
+            async with client() as http:
+                await http.post(REVOKE_URL, data={"token": refresh})
+        except (product.error, httpx.HTTPError):
+            pass  # forgetting it locally is what matters
     await store.kv_delete(product.token_key)
     return True
 

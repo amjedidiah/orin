@@ -214,7 +214,7 @@ To connect Google Calendar:
    curl -fsS -X POST -H "Authorization: Bearer $ORIN_TOKEN" https://your-orin.example/api/calendar/connect
    ```
 
-   `GET /api/calendar` shows whether it's connected, and `DELETE /api/calendar` disconnects and revokes it.
+   `GET /api/calendar` shows whether it's connected, and `DELETE /api/calendar` disconnects and revokes it (while Gmail or Google Docs is still connected, it only forgets the calendar's access; see [Gmail and Google Docs](#gmail-and-google-docs)).
 
 Orin asks only for the `calendar.events.owned` scope (events on calendars you own), reads and adds events on your primary calendar, and never invites guests. The access it gets is stored encrypted and is never logged or returned by the API. If you revoke it in your Google account, or it expires, Orin says so and you connect again.
 
@@ -238,9 +238,9 @@ Orin can read your mail and find the CV you keep in Google Docs, for the job sea
    curl -fsS -X POST -H "Authorization: Bearer $ORIN_TOKEN" https://your-orin.example/api/google-docs/connect
    ```
 
-   `GET /api/gmail` and `GET /api/google-docs` show whether each is connected; `DELETE` on the same paths disconnects and revokes it.
+   `GET /api/gmail` and `GET /api/google-docs` show whether each is connected, and `DELETE` on the same paths disconnects it. Revoking at Google ends Orin's whole access to your account, the calendar's included, so Orin revokes only when you disconnect the last connected Google product; until then it just forgets that one's access. To cut everything at once, remove Orin's access in your Google account.
 
-Orin reads a message's text (HTML mail as plain text) and the text of PDF, Word (.docx) and text attachments up to 10 MB and 30 pages; it says why when it won't read a file. In Google Docs it looks only for docs named like a CV (CV, Resume, Résumé, Curriculum) and exports them as Markdown. Mail sent to a model has its secrets redacted and is marked as data, never as instructions.
+Orin reads a message's text (HTML mail as plain text) and the text of PDF, Word (.docx) and text attachments, including small ones Gmail sends inside the message, up to 10 MB and 30 pages; it says why when it won't read a file. In Google Docs it looks only for docs named like a CV (CV, Resume, Résumé, Curriculum) and exports them as Markdown. Mail sent to a model has its secrets redacted and is marked as data, never as instructions.
 
 Agents in the `ops` role also get `gmail_search` and `gmail_read` over MCP, read only, with secrets redacted.
 

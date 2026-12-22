@@ -573,6 +573,54 @@ def profile_edit() -> None:
             err.print(f"{label}: {', '.join(keys)}", markup=False)
 
 
+cv_app = typer.Typer(help="Your master CV, used by the job search.", no_args_is_help=True)
+app.add_typer(cv_app, name="cv")
+
+
+@cv_app.command("show")
+def cv_show() -> None:
+    """Print the accepted CV as Markdown, and say if a new one waits for review."""
+    with client_for(config_file.load()) as client:
+        try:
+            found = client.cv()
+        except OrinError as error:
+            raise fail(str(error)) from error
+    if found["proposal"]:
+        err.print(
+            f"A proposed CV from {found['proposal']['detail']} waits for review in Applications"
+            " on the board.",
+            markup=False,
+        )
+    if not found["accepted"]:
+        err.print("No accepted CV yet. Try `orin cv edit`, or Applications on the board.")
+        return
+    out.print(found["accepted"]["markdown"], markup=False)
+
+
+CV_HELP = """\
+<!-- Your master CV, in Markdown. Save and close to keep it; delete everything to cancel. -->
+"""
+
+
+@cv_app.command("edit")
+def cv_edit() -> None:
+    """Open the accepted CV in $EDITOR and save it back. The text is never kept on disk."""
+    with client_for(config_file.load()) as client:
+        try:
+            accepted = client.cv()["accepted"]
+            current = accepted["markdown"] if accepted else ""
+            # click writes a temporary file for the editor and removes it afterwards.
+            edited = click.edit(CV_HELP + current, extension=".md", require_save=True)
+            text = (edited or "").replace(CV_HELP, "", 1).strip()
+            if not text or text == current.strip():
+                err.print("No changes.")
+                return
+            client.save_cv(text)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print("Saved your CV.")
+
+
 from orin.cli.agents import agents_app, scan_agents  # noqa: E402 - agents imports these helpers
 
 app.add_typer(agents_app, name="agents")

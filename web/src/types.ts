@@ -173,3 +173,24 @@ export type NewJob = {
   timezone?: string
   telegram: boolean
 }
+
+/** One version of the master CV: accepted, or proposed and waiting for the owner's review. */
+export type CVVersion = {
+  /** Names this version, so an accept or discard acts on the proposal the owner reviewed. */
+  id: string
+  markdown: string
+  source: 'upload' | 'edit' | 'google_docs' | 'gmail'
+  /** Where it came from: a file name, a doc's name, or how much mail. */
+  detail: string
+  created_at: string
+  /** What the owner should know before accepting it, such as lines left out. */
+  note: string
+}
+
+/** GET /api/cv */
+export type CV = {
+  accepted: CVVersion | null
+  proposal: CVVersion | null
+  /** Which Google sources a build can use now. */
+  sources: { google_docs: boolean; gmail: boolean }
+}

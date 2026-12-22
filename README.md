@@ -40,6 +40,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Reminders and Google Calendar, from chat, Telegram, the CLI and MCP   | 4     | Done    |
 | Find local agents and models, and run handoffs with them              | 4     | Done    |
 | Read Gmail and Google Docs, read only, for the job search             | 5     | Done    |
+| Master CV from an upload, Google Docs or Gmail, reviewed before use   | 5     | Done    |
 
 ## Run it locally
 
@@ -244,6 +245,18 @@ Orin reads a message's text (HTML mail as plain text) and the text of PDF, Word 
 
 Agents in the `ops` role also get `gmail_search` and `gmail_read` over MCP, read only, with secrets redacted.
 
+## Your master CV
+
+The job search works from one master CV, which you accept before anything uses it. Open **Applications** on the board. Orin takes it from one of three places, in this order:
+
+1. **Yours:** upload a PDF, Word or text file (Orin shows the text it read, for you to accept), or paste or write it in Markdown (saved as it is).
+2. **Google Docs:** with [Google Docs connected](#gmail-and-google-docs), **Find or build** proposes your newest doc named like a CV.
+3. **Gmail:** with no CV doc found, or Google Docs not connected, it builds one with Muse Spark from your own sent mail and its attachments, with a footnote on each line naming the message it came from. A build reads at most 15 messages and 4 attachments, so it finishes within a minute or so.
+
+Anything Orin found or built waits as a proposal: accept it, edit it first, or discard it. Building again proposes changes against your accepted CV and keeps its lines and your edits; your accepted CV stays until you accept the new one. Secrets are redacted from the CV, and lines that read as health are left out of proposals (the proposal says how many). The CV is stored encrypted with your other private data.
+
+From the terminal, `orin cv show` prints the accepted CV and `orin cv edit` opens it in `$EDITOR` (nothing is kept on disk). The owner API is `/api/cv`.
+
 ## Talk to Orin on Telegram
 
 Orin answers you on Telegram through the same chat flow as the web app: text, voice notes (transcribed with Muse Voice Transcribe), photos, text files and locations. It answers only your own private chat and ignores everyone else.
@@ -302,11 +315,11 @@ Every model Orin calls and every connected agent is a third party, so:
   the memory editor you can share one anyway, mark another as health, or untag it.
 - **Memory and conversations are sealed at rest** when `ORIN_ENCRYPTION_KEY` is set: facts, your
   profile, synced notes, conversations, the history feed, handoffs (their task, reason, plan and
-  result summary, and progress notes), scheduled-job prompts with their latest replies, and
-  reminders are stored encrypted, so a copy of the database reads as noise. Each row records which
-  of its columns are sealed, so text stored before a key was set still reads as it is. Search still
-  works, because Orin opens the text to match it. Without a key everything is stored as plain text
-  and `/api/health` says `"encryption": "off"`.
+  result summary, and progress notes), scheduled-job prompts with their latest replies,
+  reminders, and your master CV are stored encrypted, so a copy of the database reads as noise.
+  Each row records which of its columns are sealed, so text stored before a key was set still
+  reads as it is. Search still works, because Orin opens the text to match it. Without a key
+  everything is stored as plain text and `/api/health` says `"encryption": "off"`.
 - **Turning it on, or changing the key.** After you set a key for the first time, stop all Orin
   processes that can write to the database (the server, the Telegram bot, scheduled jobs, local
   runners) and run `uv run python scripts/rotate_key.py` from `backend/`. To rotate, stop those

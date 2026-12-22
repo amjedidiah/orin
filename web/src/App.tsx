@@ -23,6 +23,7 @@ import {
   turnFromHistory,
   unfinishedHandoffIds,
 } from './board'
+import { ApplicationsPanel } from './components/ApplicationsPanel'
 import { CallSlip } from './components/CallSlip'
 import { Composer } from './components/Composer'
 import { Cord } from './components/Cord'
@@ -70,6 +71,8 @@ function App() {
   const [memoryOpen, setMemoryOpen] = useState(false)
   const memoryButtonRef = useRef<HTMLButtonElement>(null)
   const [jobsOpen, setJobsOpen] = useState(false)
+  const [applicationsOpen, setApplicationsOpen] = useState(false)
+  const applicationsButtonRef = useRef<HTMLButtonElement>(null)
   const line = useRef<Line>(LIVE_LINE)
 
   const boardRef = useRef<HTMLDivElement>(null)
@@ -264,6 +267,11 @@ function App() {
     setJobsOpen(false)
     setLock('locked')
   }, [])
+  const closeApplications = useCallback(() => setApplicationsOpen(false), [])
+  const applicationsLocked = useCallback(() => {
+    setApplicationsOpen(false)
+    setLock('locked')
+  }, [])
 
   async function lockBoard() {
     try {
@@ -335,8 +343,10 @@ function App() {
   const socket = patched ? (sockets[patched] ?? null) : null
   const patchKey = lastTurn ? `${lastTurn.key}:${patched}` : ''
 
-  // Any lock closes the memory panel, so it doesn't reopen by itself after the next unlock.
+  // Any lock closes the memory and applications panels, so they don't reopen by themselves
+  // after the next unlock.
   if (lock !== 'open' && memoryOpen) setMemoryOpen(false)
+  if (lock !== 'open' && applicationsOpen) setApplicationsOpen(false)
 
   if (unreachable) {
     return (
@@ -371,6 +381,8 @@ function App() {
         onMemory={replay ? undefined : () => setMemoryOpen(true)}
         memoryRef={memoryButtonRef}
         onJobs={replay ? undefined : () => setJobsOpen(true)}
+        onApplications={replay ? undefined : () => setApplicationsOpen(true)}
+        applicationsRef={applicationsButtonRef}
       />
 
       <main className="exchange">
@@ -426,6 +438,13 @@ function App() {
         <MemoryPanel onClose={closeMemory} onLocked={memoryLocked} returnFocus={memoryButtonRef} />
       )}
       {jobsOpen && <JobsPanel onClose={closeJobs} onLocked={jobsLocked} />}
+      {applicationsOpen && (
+        <ApplicationsPanel
+          onClose={closeApplications}
+          onLocked={applicationsLocked}
+          returnFocus={applicationsButtonRef}
+        />
+      )}
       <Cord boardRef={boardRef} logRef={logRef} socket={socket} plug={plug} patchKey={patchKey} />
       <output className="visually-hidden" aria-live="polite">
         {announcement}

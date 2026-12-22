@@ -1121,6 +1121,55 @@ details[open] > summary .summary-chevron {
   gap: 0.5rem;
 }
 
+/* The master CV and the job search's drafts, inside the Applications panel. */
+.cv-version {
+  padding: 0.6rem 0;
+  border-bottom: 1px solid var(--slip-rule);
+}
+
+.cv-version-title {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.cv-document {
+  max-height: 22rem;
+  margin: 0.4rem 0 0.6rem;
+  padding: 0.5rem 0.75rem;
+  overflow-y: auto;
+  border: 1px solid var(--slip-rule);
+  border-radius: 4px;
+  background: #fff;
+}
+
+.cv-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.cv-sources .fact-meta {
+  flex-basis: 100%;
+}
+
+/* A label styled as a button around a hidden file input; it shows the input's focus ring. */
+.cv-upload {
+  display: inline-flex;
+  align-items: center;
+}
+
+.cv-upload:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.cv-upload:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 .kind-choice {
   display: inline-flex;
   align-items: center;

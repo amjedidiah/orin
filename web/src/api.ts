@@ -1,4 +1,5 @@
 import type {
+  CV,
   ChatEvent,
   Fact,
   FactKind,
@@ -30,8 +31,15 @@ export function forgetLegacyToken() {
   document.cookie = `${LEGACY_TOKEN_COOKIE}=; Path=/; Max-Age=0; SameSite=Strict`
 }
 
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
+/** A call to the API. With `refusable`, a 409, 413 or 422 throws `Refused` with the server's
+ * reason, for requests whose refusal the owner can act on. */
+async function request(
+  path: string,
+  init: RequestInit = {},
+  refusable = false,
+): Promise<Response> {
   const response = await fetch(`/api${path}`, init)
+  if (refusable && [409, 413, 422].includes(response.status)) throw await refusal(response)
   if (response.status === 401) throw new Unauthorized()
   if (response.status === 429) throw new RateLimited()
   if (response.status === 503) throw new NotConfigured()
@@ -219,15 +227,11 @@ export async function fetchJobs(): Promise<Job[]> {
 }
 
 export async function createJob(job: NewJob): Promise<Job> {
-  const response = await fetch('/api/jobs', {
-    method: 'POST',
-    body: JSON.stringify(job),
-    headers: JSON_HEADERS,
-  })
-  if (response.status === 401) throw new Unauthorized()
-  if (response.status === 404) throw new NotFound()
-  if (response.status === 409 || response.status === 422) throw await refusal(response)
-  if (!response.ok) throw new Error(`/jobs failed with HTTP ${response.status}`)
+  const response = await request(
+    '/jobs',
+    { method: 'POST', body: JSON.stringify(job), headers: JSON_HEADERS },
+    true,
+  )
   return response.json()
 }
 
@@ -246,4 +250,44 @@ export async function runJob(id: string): Promise<JobRun> {
 
 export async function deleteJob(id: string): Promise<void> {
   await request(`/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function fetchCV(): Promise<CV> {
+  return (await request('/cv')).json()
+}
+
+/** The owner's own CV text, saved as accepted. */
+export async function saveCV(markdown: string): Promise<CV> {
+  const init = { method: 'PUT', body: JSON.stringify({ markdown }), headers: JSON_HEADERS }
+  return (await request('/cv', init, true)).json()
+}
+
+/** A CV file, proposed so the owner can check the text Orin read from it. */
+export async function uploadCV(file: File): Promise<CV> {
+  const init = {
+    method: 'POST',
+    body: file,
+    headers: {
+      'Content-Type': file.type || 'application/octet-stream',
+      'X-Filename': encodeURIComponent(file.name),
+    },
+  }
+  return (await request('/cv/upload', init, true)).json()
+}
+
+/** Propose a CV from Google Docs, else from Gmail. */
+export async function buildCV(): Promise<CV> {
+  return (await request('/cv/build', { method: 'POST' }, true)).json()
+}
+
+/** Accept the proposal the owner reviewed (`id`), as edited when `markdown` is given. */
+export async function acceptCV(id: string, markdown?: string): Promise<CV> {
+  const init = { method: 'POST', body: JSON.stringify({ id, markdown }), headers: JSON_HEADERS }
+  return (await request('/cv/accept', init, true)).json()
+}
+
+/** Discard the proposal the owner reviewed. */
+export async function discardCVProposal(id: string): Promise<CV> {
+  const init = { method: 'DELETE' }
+  return (await request(`/cv/proposal?id=${encodeURIComponent(id)}`, init, true)).json()
 }

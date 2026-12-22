@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -19,13 +20,14 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from orin import calendar, gmail, google, google_docs
+from orin import calendar, cv, gmail, google, google_docs
 from orin.availability import Availability
 from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
 from orin.crypto import Cipher, Unreadable
 from orin.db import Agent, Fact, Handoff, Store, make_store
+from orin.documents import MAX_BYTES as MAX_DOCUMENT_BYTES
 from orin.gateway import HealthStatus, ModelGateway
 from orin.handoffs import (
     NoAgent,
@@ -1285,6 +1287,137 @@ async def add_calendar_event(body: EventRequest, orchestrator: OrchestratorDep) 
     except CalendarError as error:
         raise calendar_failed(error) from error
     return EventOut(**asdict(event))
+
+
+# --- the master CV
+
+CVText = Annotated[str, StringConstraints(min_length=1, max_length=cv.MAX_CHARS)]
+# A CV file is small; this also bounds what a request body can make the server hold.
+MAX_CV_UPLOAD = MAX_DOCUMENT_BYTES
+
+
+class CVVersionOut(BaseModel):
+    id: str
+    markdown: str
+    source: str
+    detail: str
+    created_at: str
+    note: str
+
+
+class CVSources(BaseModel):
+    google_docs: bool
+    gmail: bool
+
+
+class CVOut(BaseModel):
+    accepted: CVVersionOut | None
+    proposal: CVVersionOut | None
+    # Which Google sources a build can use now; with neither, the owner uploads or pastes.
+    sources: CVSources
+
+
+class CVSave(BaseModel):
+    markdown: CVText
+
+
+class CVAccept(BaseModel):
+    # The proposal the owner reviewed, so a newer one is never accepted unseen.
+    id: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    # The proposal as the owner edited it; leave it out to accept it as proposed.
+    markdown: CVText | None = None
+
+
+async def cv_out(orchestrator: Orchestrator) -> CVOut:
+    store = orchestrator.store
+    found = await cv.load(store)
+
+    def version(v: cv.Version | None) -> CVVersionOut | None:
+        return CVVersionOut(**asdict(v)) if v else None
+
+    return CVOut(
+        accepted=version(found.accepted),
+        proposal=version(found.proposal),
+        sources=CVSources(**await cv.sources(store, orchestrator.settings)),
+    )
+
+
+def cv_refused(error: cv.CVError) -> HTTPException:
+    return HTTPException(status_code=409, detail=str(error))
+
+
+@owner_only.get("/cv")
+async def get_cv(orchestrator: OrchestratorDep) -> CVOut:
+    """The accepted CV, the proposal waiting for review, and which sources can build one."""
+    return await cv_out(orchestrator)
+
+
+@owner_only.put("/cv")
+async def save_cv(body: CVSave, orchestrator: OrchestratorDep) -> CVOut:
+    """The owner's own CV text, pasted or edited: saved as accepted."""
+    try:
+        await cv.save(orchestrator.store, orchestrator.settings, body.markdown)
+    except cv.CVError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return await cv_out(orchestrator)
+
+
+@owner_only.post("/cv/upload")
+async def upload_cv(request: Request, orchestrator: OrchestratorDep) -> CVOut:
+    """A PDF, Word or text CV sent as the request body, its name in `X-Filename`: proposed,
+    so the owner can check the text Orin read from it."""
+    too_big = f"a CV file can be {MAX_CV_UPLOAD // 2**20} MB at most"
+    if int(request.headers.get("content-length") or 0) > MAX_CV_UPLOAD:
+        raise HTTPException(status_code=413, detail=too_big)
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > MAX_CV_UPLOAD:
+            raise HTTPException(status_code=413, detail=too_big)
+    if not data:
+        raise HTTPException(status_code=422, detail="send the CV file as the request body")
+    name = unquote(request.headers.get("x-filename", ""))[:200]
+    mime_type = request.headers.get("content-type", "")
+    try:
+        await cv.from_upload(
+            orchestrator.store, orchestrator.settings, name, mime_type, bytes(data)
+        )
+    except cv.CVError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return await cv_out(orchestrator)
+
+
+@owner_only.post("/cv/build")
+async def build_cv(orchestrator: OrchestratorDep) -> CVOut:
+    """Propose a CV: the newest CV doc in Google Docs, else one built from Gmail."""
+    try:
+        await cv.build(orchestrator.store, orchestrator.settings, orchestrator.gateway)
+    except cv.CVError as error:
+        raise cv_refused(error) from error
+    return await cv_out(orchestrator)
+
+
+@owner_only.post("/cv/accept")
+async def accept_cv(body: CVAccept, orchestrator: OrchestratorDep) -> CVOut:
+    try:
+        await cv.accept(orchestrator.store, orchestrator.settings, body.id, body.markdown)
+    except cv.CVError as error:
+        raise cv_refused(error) from error
+    return await cv_out(orchestrator)
+
+
+@owner_only.delete("/cv/proposal")
+async def discard_cv_proposal(
+    orchestrator: OrchestratorDep, proposal_id: Annotated[str, Query(alias="id", max_length=64)]
+) -> CVOut:
+    """Discard the proposal the owner reviewed, named by its `id`."""
+    try:
+        discarded = await cv.discard(orchestrator.store, proposal_id)
+    except cv.CVError as error:
+        raise cv_refused(error) from error
+    if not discarded:
+        raise HTTPException(status_code=404, detail="there's no proposed CV")
+    return await cv_out(orchestrator)
 
 
 @protected.get("/images/{name}")

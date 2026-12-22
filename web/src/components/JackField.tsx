@@ -1,4 +1,4 @@
-import { BookOpen, CalendarClock, Lock } from 'lucide-react'
+import { BookOpen, Briefcase, CalendarClock, Lock } from 'lucide-react'
 import { type Ref, useEffect, useRef } from 'react'
 import type { Target } from '../types'
 
@@ -14,6 +14,9 @@ type Props = {
   memoryRef?: Ref<HTMLButtonElement>
   /** Opens the scheduled jobs. Absent where there are none to show. */
   onJobs?: () => void
+  /** Opens the job search's CV and applications. Absent where there are none to show. */
+  onApplications?: () => void
+  applicationsRef?: Ref<HTMLButtonElement>
 }
 
 export function JackField({
@@ -25,6 +28,8 @@ export function JackField({
   onMemory,
   memoryRef,
   onJobs,
+  onApplications,
+  applicationsRef,
 }: Props) {
   const fieldRef = useRef<HTMLElement>(null)
 
@@ -97,6 +102,18 @@ export function JackField({
         <button type="button" className="lock-board memory-button" aria-label="Jobs" onClick={onJobs}>
           <CalendarClock aria-hidden="true" size={15} />
           <span className="lock-board-label">Jobs</span>
+        </button>
+      )}
+      {onApplications && (
+        <button
+          type="button"
+          ref={applicationsRef}
+          className="lock-board memory-button"
+          aria-label="Applications"
+          onClick={onApplications}
+        >
+          <Briefcase aria-hidden="true" size={15} />
+          <span className="lock-board-label">Applications</span>
         </button>
       )}
       {onLock && (

@@ -1,4 +1,7 @@
 import type {
+  Application,
+  ApplicationDetail,
+  ApplicationDraft,
   CV,
   ChatEvent,
   Fact,
@@ -290,4 +293,34 @@ export async function acceptCV(id: string, markdown?: string): Promise<CV> {
 export async function discardCVProposal(id: string): Promise<CV> {
   const init = { method: 'DELETE' }
   return (await request(`/cv/proposal?id=${encodeURIComponent(id)}`, init, true)).json()
+}
+
+export async function fetchApplications(): Promise<Application[]> {
+  return (await request('/applications')).json()
+}
+
+export async function fetchApplication(id: string): Promise<ApplicationDetail> {
+  return (await request(`/applications/${encodeURIComponent(id)}`)).json()
+}
+
+/** The owner's edit of an application's tailored CV and cover letter. */
+export async function saveApplicationDraft(
+  id: string,
+  draft: ApplicationDraft,
+): Promise<ApplicationDetail> {
+  const init = { method: 'PUT', body: JSON.stringify(draft), headers: JSON_HEADERS }
+  return (await request(`/applications/${encodeURIComponent(id)}/draft`, init, true)).json()
+}
+
+/** The owner's own steps: they sent it, or they don't want it. */
+export async function markApplication(
+  id: string,
+  status: 'applied' | 'dismissed',
+): Promise<Application> {
+  const init = { method: 'PATCH', body: JSON.stringify({ status }), headers: JSON_HEADERS }
+  return (await request(`/applications/${encodeURIComponent(id)}`, init, true)).json()
+}
+
+export async function deleteApplication(id: string): Promise<void> {
+  await request(`/applications/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }

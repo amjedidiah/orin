@@ -1,6 +1,7 @@
 import { X } from 'lucide-react'
 import { type RefObject, useEffect, useRef } from 'react'
 import { CVSection } from './CVSection'
+import { OpeningsSection } from './OpeningsSection'
 
 type Props = {
   onClose: () => void
@@ -10,7 +11,7 @@ type Props = {
   returnFocus?: RefObject<HTMLElement | null>
 }
 
-/** The job search: the master CV it works from. */
+/** The job search: the master CV it works from, and the openings and drafts it found. */
 export function ApplicationsPanel({ onClose, onLocked, returnFocus }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -52,10 +53,11 @@ export function ApplicationsPanel({ onClose, onLocked, returnFocus }: Props) {
         </button>
       </header>
       <p className="memory-note">
-        Orin works from the CV you accept here. It drafts; you review and send everything
-        yourself.
+        Orin works from the CV you accept here, scores the openings on your job boards and drafts
+        applications for the best. It drafts; you review and send everything yourself.
       </p>
       <CVSection onLocked={onLocked} />
+      <OpeningsSection onLocked={onLocked} />
     </dialog>
   )
 }

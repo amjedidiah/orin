@@ -93,6 +93,17 @@ async def accepted_markdown(store: Store) -> str | None:
     return version.markdown if version else None
 
 
+_FOOTNOTE_REF = re.compile(r" ?\[\^[^\]\s]+\](?!:)")
+_FOOTNOTE_DEF = re.compile(r"(?m)^\[\^[^\]\s]+\]:.*(?:\n|$)")
+
+
+def shareable(settings: Settings, markdown: str) -> str:
+    """The CV as a model or an agent gets it: without the source footnotes a Gmail build adds
+    (they name the owner's mail), and with secrets redacted."""
+    text = _FOOTNOTE_DEF.sub("", _FOOTNOTE_REF.sub("", markdown))
+    return settings.redactor.text(text.strip())
+
+
 def redacted(settings: Settings, markdown: str) -> str:
     return clip(settings.redactor.text(markdown.strip()), MAX_CHARS)
 

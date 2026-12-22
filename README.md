@@ -42,6 +42,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Read Gmail and Google Docs, read only, for the job search             | 5     | Done    |
 | Master CV from an upload, Google Docs or Gmail, reviewed before use   | 5     | Done    |
 | Job preferences, and openings from official job board APIs            | 5     | Done    |
+| Scheduled job search with scored openings and drafts to review        | 5     | Done    |
 
 ## Run it locally
 
@@ -187,7 +188,7 @@ Grok Build (`grok`) is found and named, but not run, since it has no documented 
 
 ## Schedule jobs
 
-A job is a prompt Orin runs on a schedule, such as "every weekday at 9, summarize my open pull requests". Add, pause, run and delete jobs from **Jobs** on the board, or with the owner API at `/api/jobs`. Schedules use cron's five fields and are read in the job's time zone. Each run's answer is saved in your history, and a job can also send it to Telegram or hand the prompt to one of your agents instead. A Telegram job sends one message a run: the answer, or, when the run hands work to an agent, how that work ended.
+A job is a prompt Orin runs on a schedule, such as "every weekday at 9, summarize my open pull requests", or a [job search](#search-for-jobs). Add, pause, run and delete jobs from **Jobs** on the board, or with the owner API at `/api/jobs`. Schedules use cron's five fields and are read in the job's time zone. Each run's answer is saved in your history, and a job can also send it to Telegram or hand the prompt to one of your agents instead. A Telegram job sends one message a run: the answer, or, when the run hands work to an agent, how that work ended.
 
 A scheduler runs due jobs by calling `/api/cron/jobs` with `Authorization: Bearer $CRON_SECRET`. Each schedule slot runs once, however often the route is called. On Vercel, set `CRON_SECRET` and `vercel.json` calls the route once a day, the most Vercel's Hobby plan allows. On a Pro plan, or anywhere else, call it more often for jobs that run more than once a day:
 
@@ -274,6 +275,18 @@ job_boards: greenhouse:acme, lever:globex, ashby:initech
 
 Openings come only from the official, public job board APIs of Greenhouse, Lever and Ashby, which need no key; Orin never scrapes a site. Each of those lists one company's openings, so `job_boards` names the boards to watch, by the name in the company's job board address (for example `acme` in `boards.greenhouse.io/acme`). Orin watches up to 10 boards, offers each opening once, and names a board it couldn't read instead of stopping. Your profile goes to the answering model with each request, so keep these lines to what you'd share with it.
 
+## Search for jobs
+
+A job search is a kind of [scheduled job](#schedule-jobs): in **Jobs** on the board, add a job, pick **Searches for jobs** and give it a schedule such as `0 7 * * 1-5`. It needs no prompt; it uses your [accepted CV](#your-master-cv) and your [job preferences and boards](#job-preferences-and-boards). Each run:
+
+1. Fetches openings on your boards that no run has offered before.
+2. Scores them from 0 to 100 against your CV and preferences with Muse Spark, ten at a time, each with a one-line reason.
+3. Drafts a tailored CV and a cover letter for the three best that score 60 or more, using only what your CV says.
+
+The run's summary (how many openings it found, the top matches and any board it couldn't read) is the job's answer, so it shows in your history and can go to Telegram. Review the openings in **Applications**: open one to read, edit or copy its drafts, follow the link to the posting, and mark it as applied once you've sent it, dismiss it or delete it. Orin never sends mail, fills in a job site's form or submits an application for you.
+
+A run stops starting model calls after four minutes, inside Vercel's 300-second limit on Hobby; what it finished is kept, and the next run scores and drafts the rest. With no accepted CV or no boards, a run says so and does nothing else. The openings, scores and drafts are stored encrypted with your other private data. From the terminal: `orin applications` lists them, and `orin applications show|applied|dismiss|delete ID` works on one. The owner API is `/api/applications`.
+
 ## Talk to Orin on Telegram
 
 Orin answers you on Telegram through the same chat flow as the web app: text, voice notes (transcribed with Muse Voice Transcribe), photos, text files and locations. It answers only your own private chat and ignores everyone else.
@@ -333,10 +346,11 @@ Every model Orin calls and every connected agent is a third party, so:
 - **Memory and conversations are sealed at rest** when `ORIN_ENCRYPTION_KEY` is set: facts, your
   profile, synced notes, conversations, the history feed, handoffs (their task, reason, plan and
   result summary, and progress notes), scheduled-job prompts with their latest replies,
-  reminders, and your master CV are stored encrypted, so a copy of the database reads as noise.
-  Each row records which of its columns are sealed, so text stored before a key was set still
-  reads as it is. Search still works, because Orin opens the text to match it. Without a key
-  everything is stored as plain text and `/api/health` says `"encryption": "off"`.
+  reminders, your master CV, and the job search's openings and drafts are stored encrypted, so a
+  copy of the database reads as noise. Each row records which of its columns are sealed, so text
+  stored before a key was set still reads as it is. Search still works, because Orin opens the
+  text to match it. Without a key everything is stored as plain text and `/api/health` says
+  `"encryption": "off"`.
 - **Turning it on, or changing the key.** After you set a key for the first time, stop all Orin
   processes that can write to the database (the server, the Telegram bot, scheduled jobs, local
   runners) and run `uv run python scripts/rotate_key.py` from `backend/`. To rotate, stop those

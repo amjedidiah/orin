@@ -152,11 +152,15 @@ export type JobRun = {
   sent_to_telegram: boolean
 }
 
-/** GET /api/jobs: a prompt Orin runs on a cron schedule, or hands to an agent. */
+/** What a job does: answer (or hand off) its prompt, or run the job search. */
+export type JobKind = 'prompt' | 'job_search'
+
+/** GET /api/jobs: a prompt Orin runs on a cron schedule or hands to an agent, or a job search. */
 export type Job = {
   id: string
   name: string
   schedule: string
+  kind: JobKind
   prompt: string
   timezone: string
   agent_id: string | null
@@ -169,7 +173,9 @@ export type Job = {
 export type NewJob = {
   name: string
   schedule: string
-  prompt: string
+  kind: JobKind
+  /** Left out for a job search. */
+  prompt?: string
   timezone?: string
   telegram: boolean
 }
@@ -193,4 +199,34 @@ export type CV = {
   proposal: CVVersion | null
   /** Which Google sources a build can use now. */
   sources: { google_docs: boolean; gmail: boolean }
+}
+
+export type ApplicationStatus = 'new' | 'drafted' | 'applied' | 'dismissed'
+
+/** GET /api/applications: an opening the job search found, with its score and status. */
+export type Application = {
+  id: string
+  source: string
+  external_id: string
+  title: string
+  company: string
+  location: string
+  remote: boolean
+  url: string
+  posted_at: string
+  employment_type: string
+  created_at: string
+  updated_at: string
+  /** 0 to 100; null until scored. */
+  score: number | null
+  reason: string
+  status: ApplicationStatus
+}
+
+export type ApplicationDraft = { cv: string; cover_letter: string }
+
+/** GET /api/applications/{id}: the opening with its posting text and tailored drafts. */
+export type ApplicationDetail = Application & {
+  posting: string
+  draft: ApplicationDraft | null
 }

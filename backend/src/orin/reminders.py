@@ -9,15 +9,15 @@ Times are stored in UTC. The owner's time zone (the profile's `timezone`, else O
 is used to read times like "5pm" and to show them back.
 """
 
-import json
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from orin.config import Settings
 from orin.db import Store
+from orin.kvlist import change_list, load_list
 
 REMINDERS_KEY = "reminders"
 MAX_REMINDERS = 500
@@ -64,32 +64,25 @@ async def owner_zone(store: Store, settings: Settings) -> ZoneInfo:
 
 
 async def load_reminders(store: Store) -> list[Reminder]:
-    raw = await store.kv_get(REMINDERS_KEY)
-    return [Reminder(**fields) for fields in json.loads(raw)] if raw else []
+    return await load_list(store, REMINDERS_KEY, Reminder)
 
 
 class RemindersBusy(RuntimeError):
     """The reminder list kept changing underneath a change; try again."""
 
 
-SWAP_TRIES = 20
-
-
 async def change_reminders(
     store: Store, change: Callable[[list[Reminder]], list[Reminder] | None]
 ) -> bool:
-    """Apply `change` to the reminder list atomically: if the list changed meanwhile, read it
-    again and redo the change, so two changes at once never undo each other. False if `change`
+    """Apply `change` to the reminder list atomically (see `orin.kvlist`). False if `change`
     returned None (nothing to do)."""
-    for _ in range(SWAP_TRIES):
-        raw = await store.kv_get(REMINDERS_KEY)
-        reminders = [Reminder(**fields) for fields in json.loads(raw)] if raw else []
-        changed = change(reminders)
-        if changed is None:
-            return False
-        if await store.kv_swap(REMINDERS_KEY, raw, json.dumps([asdict(r) for r in changed])):
-            return True
-    raise RemindersBusy("the reminder list kept changing; try again")
+    return await change_list(
+        store,
+        REMINDERS_KEY,
+        Reminder,
+        change,
+        lambda: RemindersBusy("the reminder list kept changing; try again"),
+    )
 
 
 def pending(reminders: list[Reminder]) -> list[Reminder]:

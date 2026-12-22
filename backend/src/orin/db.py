@@ -645,14 +645,21 @@ FEED_TYPES = ("conversation", "note")
 FEED_LOCK = 0x6F72696E  # "orin"
 
 # The settings in `kv` that hold the owner's own words (scheduled-job prompts and their latest
-# replies, reminders, the master CV and its proposal): sealed like memory. Every other `kv`
-# value is a marker or setting.
-PRIVATE_KV_KEYS = ("jobs", "reminders", "cv", "cv:proposal")
-PRIVATE_KV_WHERE = "(key IN ('jobs', 'reminders', 'cv', 'cv:proposal') OR key LIKE 'job:%:last')"
+# replies, reminders, the master CV and its proposal, the job search's applications with
+# their drafts and postings): sealed like memory. Every other `kv` value is a marker or setting.
+PRIVATE_KV_KEYS = ("jobs", "reminders", "cv", "cv:proposal", "applications")
+PRIVATE_KV_WHERE = (
+    "(key IN ('jobs', 'reminders', 'cv', 'cv:proposal', 'applications')"
+    " OR key LIKE 'job:%:last' OR key LIKE 'application:%')"
+)
 
 
 def private_kv(key: str) -> bool:
-    return key in PRIVATE_KV_KEYS or (key.startswith("job:") and key.endswith(":last"))
+    return (
+        key in PRIVATE_KV_KEYS
+        or (key.startswith("job:") and key.endswith(":last"))
+        or key.startswith("application:")
+    )
 
 
 # What a key seals: each table's row key, its text columns and which rows (see

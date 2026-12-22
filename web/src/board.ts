@@ -6,6 +6,7 @@ export const ROLE_PREFIX = 'role:'
 export const TOOL_NAMES: Record<string, string> = {
   'tool:reminders': 'Reminders',
   'tool:calendar': 'Google Calendar',
+  'tool:job_search': 'Job search',
 }
 export const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting', 'awaiting_approval']
 

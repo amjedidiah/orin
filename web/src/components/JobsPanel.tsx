@@ -10,7 +10,7 @@ import {
   pauseJob,
   runJob,
 } from '../api'
-import type { Job, NewJob } from '../types'
+import type { Job, JobKind, NewJob } from '../types'
 
 type Props = {
   onClose: () => void
@@ -118,8 +118,9 @@ export function JobsPanel({ onClose, onLocked }: Props) {
           </button>
         </header>
         <p className="memory-note">
-          Orin runs each job's prompt on its schedule and keeps the answer in your history. Times
-          use cron's five fields: minute, hour, day of month, month and weekday.
+          Orin runs each job on its schedule and keeps the result in your history: a prompt's
+          answer, or what a job search found. Times use cron's five fields: minute, hour, day of
+          month, month and weekday.
         </p>
 
         {load.state === 'loading' && <p className="log-quiet">Loading jobs…</p>}
@@ -162,7 +163,11 @@ export function JobsPanel({ onClose, onLocked }: Props) {
                       {job.telegram && ' · sent to Telegram'}
                       {job.agent_id && ` · handed to ${job.agent_id}`}
                     </p>
-                    <p className="fact-meta">{job.prompt}</p>
+                    <p className="fact-meta">
+                      {job.kind === 'job_search'
+                        ? 'Searches your job boards and drafts applications to review.'
+                        : job.prompt}
+                    </p>
                     <p className="fact-meta">{lastRunLine(job)}</p>
                     <div className="memory-actions">
                       <button
@@ -224,10 +229,11 @@ export function JobsPanel({ onClose, onLocked }: Props) {
 function AddJob({ onAdd }: { onAdd: (job: NewJob) => Promise<boolean> }) {
   const [name, setName] = useState('')
   const [schedule, setSchedule] = useState('0 9 * * 1-5')
+  const [kind, setKind] = useState<JobKind>('prompt')
   const [prompt, setPrompt] = useState('')
   const [telegram, setTelegram] = useState(false)
   const [busy, setBusy] = useState(false)
-  const ready = Boolean(name.trim() && schedule.trim() && prompt.trim())
+  const ready = Boolean(name.trim() && schedule.trim() && (kind === 'job_search' || prompt.trim()))
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -236,7 +242,8 @@ function AddJob({ onAdd }: { onAdd: (job: NewJob) => Promise<boolean> }) {
     const added = await onAdd({
       name: name.trim(),
       schedule: schedule.trim(),
-      prompt: prompt.trim(),
+      kind,
+      prompt: kind === 'prompt' ? prompt.trim() : undefined,
       timezone: localZone(),
       telegram,
     })
@@ -267,16 +274,46 @@ function AddJob({ onAdd }: { onAdd: (job: NewJob) => Promise<boolean> }) {
       <p id="job-schedule-help" className="fact-meta">
         0 9 * * 1-5 runs at 9:00 on weekdays, in this device's time zone.
       </p>
-      <label htmlFor="job-prompt" className="field-label">
-        Prompt
-      </label>
-      <textarea
-        id="job-prompt"
-        rows={3}
-        maxLength={8000}
-        value={prompt}
-        onChange={(e) => setPrompt(e.target.value)}
-      />
+      <fieldset className="kind-choices">
+        <legend className="field-label">What it does</legend>
+        <label className="kind-choice">
+          <input
+            type="radio"
+            name="job-kind"
+            checked={kind === 'prompt'}
+            onChange={() => setKind('prompt')}
+          />
+          Answers a prompt
+        </label>
+        <label className="kind-choice">
+          <input
+            type="radio"
+            name="job-kind"
+            checked={kind === 'job_search'}
+            onChange={() => setKind('job_search')}
+          />
+          Searches for jobs
+        </label>
+      </fieldset>
+      {kind === 'prompt' ? (
+        <>
+          <label htmlFor="job-prompt" className="field-label">
+            Prompt
+          </label>
+          <textarea
+            id="job-prompt"
+            rows={3}
+            maxLength={8000}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+          />
+        </>
+      ) : (
+        <p className="fact-meta">
+          Uses your accepted CV from Applications and the job_ lines in your profile, and drafts
+          applications for you to review there.
+        </p>
+      )}
       <div className="memory-actions">
         <label className="kind-choice">
           <input type="checkbox" checked={telegram} onChange={(e) => setTelegram(e.target.checked)} />

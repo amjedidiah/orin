@@ -8,6 +8,7 @@ const JOB: Job = {
   id: 'j1',
   name: 'Morning summary',
   schedule: '0 9 * * 1-5',
+  kind: 'prompt',
   prompt: 'Summarize my open pull requests',
   timezone: 'Africa/Lagos',
   agent_id: null,
@@ -66,6 +67,26 @@ it('adds a job in this device time zone', async () => {
   const sent = JSON.parse(String(init?.body))
   expect(sent).toMatchObject({ name: 'Morning summary', schedule: '0 9 * * 1-5', telegram: false })
   expect(sent.timezone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone)
+})
+
+it('adds a job search, which needs no prompt', async () => {
+  const server = stub((method, path, body) => {
+    if (method === 'GET' && path === '/api/jobs') return { status: 200, body: [] }
+    if (method === 'POST' && path === '/api/jobs')
+      return { status: 201, body: { ...JOB, ...(body as object), prompt: '' } }
+  })
+  open()
+
+  await userEvent.type(await screen.findByLabelText('Name'), 'Job search')
+  await userEvent.click(screen.getByRole('radio', { name: 'Searches for jobs' }))
+  expect(screen.queryByLabelText('Prompt')).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Add job' }))
+
+  expect(await screen.findByText(/Searches your job boards/)).toBeInTheDocument()
+  const [, init] = server.mock.calls.find(([, i]) => i?.method === 'POST') ?? []
+  const sent = JSON.parse(String(init?.body))
+  expect(sent).toMatchObject({ name: 'Job search', kind: 'job_search' })
+  expect(sent).not.toHaveProperty('prompt')
 })
 
 it("shows the server's reason for a bad schedule", async () => {

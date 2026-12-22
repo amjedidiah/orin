@@ -14,13 +14,13 @@ import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, model_validator
 from starlette.datastructures import State
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from orin import calendar, cv, gmail, google, google_docs
+from orin import applications, calendar, cv, gmail, google, google_docs
 from orin.availability import Availability
 from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
@@ -45,6 +45,7 @@ from orin.jobs import (
     MAX_JOBS,
     CronError,
     Job,
+    JobKind,
     JobsBusy,
     add_job,
     delete_job,
@@ -125,14 +126,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Orin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
-@app.exception_handler(JobsBusy)
-async def jobs_busy(_request: Request, error: JobsBusy) -> JSONResponse:
+async def list_busy(_request: Request, error: Exception) -> JSONResponse:
+    """A list (jobs, reminders, applications) kept changing underneath a change: retry."""
     return JSONResponse({"detail": str(error)}, status_code=409)
 
 
-@app.exception_handler(RemindersBusy)
-async def reminders_busy(_request: Request, error: RemindersBusy) -> JSONResponse:
-    return JSONResponse({"detail": str(error)}, status_code=409)
+for _busy in (JobsBusy, RemindersBusy, applications.ApplicationsBusy):
+    app.add_exception_handler(_busy, list_busy)
 
 
 SEALED_DETAIL = (
@@ -972,10 +972,20 @@ JobPrompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 class JobRequest(BaseModel):
     name: JobName
     schedule: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-    prompt: JobPrompt
+    # A prompt job answers (or hands off) its prompt; a job search needs none.
+    kind: JobKind = "prompt"
+    prompt: JobPrompt | None = None
     timezone: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
     agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
     telegram: bool = False
+
+    @model_validator(mode="after")
+    def _fits_kind(self) -> "JobRequest":
+        if self.kind == "prompt" and not self.prompt:
+            raise ValueError("a prompt job needs a prompt")
+        if self.kind == "job_search" and self.agent_id is not None:
+            raise ValueError("a job search runs in Orin; it can't be handed to an agent")
+        return self
 
 
 class JobChange(BaseModel):
@@ -996,6 +1006,7 @@ class JobOut(BaseModel):
     id: str
     name: str
     schedule: str
+    kind: str
     prompt: str
     timezone: str
     agent_id: str | None
@@ -1029,10 +1040,11 @@ async def create_job(body: JobRequest, orchestrator: OrchestratorDep) -> JobOut:
         job = new_job(
             body.name,
             body.schedule,
-            body.prompt,
+            body.prompt if body.kind == "prompt" and body.prompt else "",
             body.timezone or orchestrator.settings.orin_timezone,
             body.agent_id,
             body.telegram,
+            body.kind,
         )
     except CronError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -1418,6 +1430,119 @@ async def discard_cv_proposal(
     if not discarded:
         raise HTTPException(status_code=404, detail="there's no proposed CV")
     return await cv_out(orchestrator)
+
+
+# --- the job search's applications
+
+DraftText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30_000)
+]
+
+
+class ApplicationOut(BaseModel):
+    id: str
+    source: str
+    external_id: str
+    title: str
+    company: str
+    location: str
+    remote: bool
+    url: str
+    posted_at: str
+    employment_type: str
+    created_at: str
+    updated_at: str
+    score: int | None
+    reason: str
+    status: str
+
+
+class DraftOut(BaseModel):
+    cv: str
+    cover_letter: str
+
+
+class ApplicationDetail(ApplicationOut):
+    # The posting's text, as the board gave it.
+    posting: str
+    draft: DraftOut | None
+
+
+class DraftIn(BaseModel):
+    cv: DraftText
+    cover_letter: DraftText
+
+
+class ApplicationChange(BaseModel):
+    # The owner's own steps: Orin never applies or sends anything.
+    status: Literal["applied", "dismissed"]
+
+
+async def application_detail(store: Store, found: applications.Application) -> ApplicationDetail:
+    draft = await applications.draft(store, found.id)
+    return ApplicationDetail(
+        **asdict(found),
+        posting=await applications.posting(store, found.id),
+        draft=DraftOut(**asdict(draft)) if draft else None,
+    )
+
+
+async def application_or_404(store: Store, application_id: str) -> applications.Application:
+    found = await applications.find(store, application_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="no such application")
+    return found
+
+
+@owner_only.get("/applications")
+async def list_applications(orchestrator: OrchestratorDep) -> list[ApplicationOut]:
+    """Every application, best match first; unscored ones last, newest first."""
+    found = await applications.load(orchestrator.store)
+    found.sort(key=lambda a: a.created_at, reverse=True)
+    found.sort(key=lambda a: -1 if a.score is None else a.score, reverse=True)
+    return [ApplicationOut(**asdict(a)) for a in found]
+
+
+@owner_only.get("/applications/{application_id}")
+async def get_application(application_id: str, orchestrator: OrchestratorDep) -> ApplicationDetail:
+    store = orchestrator.store
+    return await application_detail(store, await application_or_404(store, application_id))
+
+
+@owner_only.put("/applications/{application_id}/draft")
+async def save_application_draft(
+    application_id: str, body: DraftIn, orchestrator: OrchestratorDep
+) -> ApplicationDetail:
+    """The owner's edit of the tailored CV and cover letter."""
+    store = orchestrator.store
+    redact = orchestrator.settings.redactor.text
+    try:
+        saved = await applications.save_draft(
+            store, application_id, applications.Draft(redact(body.cv), redact(body.cover_letter))
+        )
+    except applications.ApplicationError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return await application_detail(store, saved)
+
+
+@owner_only.patch("/applications/{application_id}")
+async def change_application(
+    application_id: str, body: ApplicationChange, orchestrator: OrchestratorDep
+) -> ApplicationOut:
+    """Mark an application as applied (the owner sent it) or dismiss it."""
+    try:
+        changed = await applications.set_status(orchestrator.store, application_id, body.status)
+    except applications.ApplicationError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return ApplicationOut(**asdict(changed))
+
+
+@owner_only.delete("/applications/{application_id}", status_code=204)
+async def delete_application(application_id: str, orchestrator: OrchestratorDep) -> Response:
+    """Delete an application with its draft."""
+    if not await applications.delete(orchestrator.store, application_id):
+        raise HTTPException(status_code=404, detail="no such application")
+    return Response(status_code=204)
 
 
 @protected.get("/images/{name}")

@@ -1,4 +1,5 @@
-"""Scheduled jobs: a prompt Orin runs on a cron schedule, or a task it hands to an agent.
+"""Scheduled jobs: a prompt Orin runs on a cron schedule, a task it hands to an agent, or a job
+search (`orin.job_search`).
 
 A scheduler (Vercel Cron, or anything that can call a URL) calls the cron route; each call runs
 every job whose latest schedule slot hasn't run yet. A slot runs once even if the route is called
@@ -6,26 +7,34 @@ twice, because each run first claims `job:<id>:run:<slot>` in the store.
 """
 
 import json
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from orin import job_search
 from orin.chat import Orchestrator, StepResult, gather_reply
 from orin.db import Store
 from orin.handoffs import NoAgent, hand_off, utcnow
-from orin.router import AGENT_PREFIX
+from orin.kvlist import change_list, load_list
+from orin.router import AGENT_PREFIX, TOOL_PREFIX
 from orin.telegram import handoff_key, notify
 
 JOBS_KEY = "jobs"
+JobKind = Literal["prompt", "job_search"]
 MAX_JOBS = 50
 # Jobs run one after another inside one function call, so a call runs only so many.
 RUNS_PER_CALL = 5
 # How far back a schedule is searched for its latest slot (covers yearly schedules).
 LOOKBACK_DAYS = 366
 SUMMARY_CHARS = 500
+JOB_SEARCH = f"{TOOL_PREFIX}job_search"
+# Jobs in one cron call run one after another; a job search starts no model call after this
+# long, so the call ends inside Vercel's 300 seconds on Hobby.
+CALL_BUDGET = 240.0
 
 
 class CronError(ValueError):
@@ -134,6 +143,8 @@ class Job:
     telegram: bool = False
     paused: bool = False
     created_at: str = field(default_factory=lambda: utcnow().isoformat())
+    # "prompt" answers or hands off `prompt`; "job_search" runs the job search and needs none.
+    kind: JobKind = "prompt"
 
     def due_slot(self, at: datetime) -> datetime | None:
         """The slot to run now, if the job's latest slot came after it was created."""
@@ -150,17 +161,24 @@ def new_job(
     timezone: str = "UTC",
     agent_id: str | None = None,
     telegram: bool = False,
+    kind: JobKind = "prompt",
 ) -> Job:
     Cron.parse(schedule)
     zone(timezone)
     return Job(
-        uuid.uuid4().hex, name, " ".join(schedule.split()), prompt, timezone, agent_id, telegram
+        uuid.uuid4().hex,
+        name,
+        " ".join(schedule.split()),
+        prompt,
+        timezone,
+        agent_id,
+        telegram,
+        kind=kind,
     )
 
 
 async def load_jobs(store: Store) -> list[Job]:
-    raw = await store.kv_get(JOBS_KEY)
-    return [Job(**fields) for fields in json.loads(raw)] if raw else []
+    return await load_list(store, JOBS_KEY, Job)
 
 
 async def save_jobs(store: Store, jobs: list[Job]) -> None:
@@ -171,22 +189,12 @@ class JobsBusy(RuntimeError):
     """The job list kept changing underneath a change; try again."""
 
 
-SWAP_TRIES = 20
-
-
 async def change_jobs(store: Store, change: Callable[[list[Job]], list[Job] | None]) -> bool:
-    """Apply `change` to the job list atomically: if the list changed meanwhile, read it again
-    and redo the change, so two changes at once never undo each other. False if `change`
+    """Apply `change` to the job list atomically (see `orin.kvlist`). False if `change`
     returned None (nothing to do)."""
-    for _ in range(SWAP_TRIES):
-        raw = await store.kv_get(JOBS_KEY)
-        jobs = [Job(**fields) for fields in json.loads(raw)] if raw else []
-        changed = change(jobs)
-        if changed is None:
-            return False
-        if await store.kv_swap(JOBS_KEY, raw, json.dumps([asdict(job) for job in changed])):
-            return True
-    raise JobsBusy("the job list kept changing; try again")
+    return await change_list(
+        store, JOBS_KEY, Job, change, lambda: JobsBusy("the job list kept changing; try again")
+    )
 
 
 async def add_job(store: Store, job: Job) -> bool:
@@ -244,15 +252,33 @@ def _short(text: str) -> str:
     return text if len(text) <= SUMMARY_CHARS else text[: SUMMARY_CHARS - 1] + "…"
 
 
-async def run_job(orchestrator: Orchestrator, job: Job, slot: datetime) -> Run:
-    """Run one job now and keep its result in history (and the job's last run)."""
+async def run_job(
+    orchestrator: Orchestrator, job: Job, slot: datetime, deadline: float | None = None
+) -> Run:
+    """Run one job now and keep its result in history (and the job's last run). A job search
+    starts no model call after `deadline`, a `time.monotonic()` time."""
     store, settings = orchestrator.store, orchestrator.settings
     heading = f"Scheduled: {job.name}"
     conversation_id: str | None = None
     handoff_id: str | None = None
     # A handoff registered for Telegram gets its one message from handoff_finished.
     told_later = False
-    if job.agent_id is not None:
+    if job.kind == "job_search":
+        ok, text = await job_search.run(store, settings, orchestrator.gateway, deadline)
+        step = StepResult(target=JOB_SEARCH, served_by="Orin", output=text)
+        if not ok:
+            step.error = text
+        # Saved like a chat turn, so every run shows in history.
+        conversation_id = uuid.uuid4().hex
+        route = {
+            "target": JOB_SEARCH,
+            "reason": heading,
+            "alternatives": [],
+            "steps": [{"target": JOB_SEARCH, "instruction": "Search for jobs"}],
+            "routed_by": "default",
+        }
+        await store.save_conversation(conversation_id, heading, text, route, [step.record()])
+    elif job.agent_id is not None:
         try:
             handoff = await hand_off(store, job.prompt, heading, agent_id=job.agent_id)
         except NoAgent as error:
@@ -325,6 +351,7 @@ async def run_due_jobs(orchestrator: Orchestrator, at: datetime | None = None) -
     The jobs that ran longest ago (or never) go first, so a cap reached on one call doesn't
     keep the same jobs out of every call."""
     at = at or datetime.now(UTC)
+    deadline = time.monotonic() + CALL_BUDGET
     store = orchestrator.store
     due: list[tuple[str, Job, datetime]] = []
     for job in await load_jobs(store):
@@ -340,5 +367,5 @@ async def run_due_jobs(orchestrator: Orchestrator, at: datetime | None = None) -
             break
         if not await store.kv_claim(f"job:{job.id}:run:{slot.isoformat()}", at.isoformat()):
             continue
-        runs.append(await run_job(orchestrator, job, slot))
+        runs.append(await run_job(orchestrator, job, slot, deadline))
     return runs

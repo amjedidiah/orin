@@ -29,7 +29,9 @@ function stub(handler: (method: string, path: string, body: unknown) => Reply | 
   const server = vi.fn(async (url: string, init: RequestInit = {}) => {
     const method = init.method ?? 'GET'
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body
-    const reply = handler(method, url, body) ?? { status: 404 }
+    // The openings list has its own tests; here it is empty unless a test answers for it.
+    const fallback = method === 'GET' && url === '/api/applications' ? { status: 200, body: [] } : { status: 404 }
+    const reply = handler(method, url, body) ?? fallback
     return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), {
       status: reply.status,
     })
@@ -169,6 +171,8 @@ it('builds while every button waits, then shows the server refusal', async () =>
     vi.fn((url: string, init: RequestInit = {}) => {
       if ((init.method ?? 'GET') === 'GET' && url === '/api/cv')
         return Promise.resolve(new Response(JSON.stringify({ ...NONE, sources }), { status: 200 }))
+      if ((init.method ?? 'GET') === 'GET' && url === '/api/applications')
+        return Promise.resolve(new Response('[]', { status: 200 }))
       return new Promise<Response>((resolve) => {
         refuse = resolve
       })
@@ -224,7 +228,9 @@ it('explains an instance with no CV', async () => {
 
 it('offers a retry when the CV fails to load', async () => {
   let calls = 0
-  stub(() => (calls++ === 0 ? { status: 500 } : { status: 200, body: NONE }))
+  stub((_method, path) =>
+    path === '/api/cv' ? (calls++ === 0 ? { status: 500 } : { status: 200, body: NONE }) : undefined,
+  )
   open()
 
   await userEvent.click(await screen.findByRole('button', { name: 'Try again' }))

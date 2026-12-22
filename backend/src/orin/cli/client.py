@@ -217,6 +217,24 @@ class OrinClient:
     def save_cv(self, markdown: str) -> dict[str, Any]:
         return self._request("PUT", "/api/cv", json={"markdown": markdown})
 
+    def applications(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/applications")
+
+    def application(self, application_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/applications/{application_id}")
+
+    def mark_application(self, application_id: str, status: str) -> dict[str, Any]:
+        return self._request(
+            "PATCH", f"/api/applications/{application_id}", json={"status": status}
+        )
+
+    def delete_application(self, application_id: str) -> None:
+        try:
+            response = self.http.delete(f"/api/applications/{application_id}")
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        self._check(response)
+
     def check_access(self) -> None:
         """Raise unless this URL and token can read the owner's data."""
         self._request("GET", "/api/history", params={"limit": 1})

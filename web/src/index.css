@@ -1142,6 +1142,20 @@ details[open] > summary .summary-chevron {
   background: #fff;
 }
 
+.application-details {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+}
+
+.application-details .cv-document {
+  margin: 0;
+}
+
+.fact[data-status='dismissed'] .fact-text {
+  color: var(--slip-dim);
+}
+
 .cv-sources {
   display: flex;
   flex-wrap: wrap;
@@ -1168,6 +1182,23 @@ details[open] > summary .summary-chevron {
 .cv-upload:has(input:disabled) {
   cursor: not-allowed;
   opacity: 0.5;
+}
+
+.kind-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.kind-choices legend {
+  padding: 0;
+}
+
+.kind-choices .kind-choice {
+  margin-right: 0;
 }
 
 .kind-choice {

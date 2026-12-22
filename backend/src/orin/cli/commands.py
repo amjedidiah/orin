@@ -621,6 +621,93 @@ def cv_edit() -> None:
     err.print("Saved your CV.")
 
 
+applications_app = typer.Typer(help="The job search's openings and the drafts it made.")
+app.add_typer(applications_app, name="applications")
+
+
+@applications_app.callback(invoke_without_command=True)
+def applications_list(context: typer.Context) -> None:
+    """List openings the job search found, best match first."""
+    if context.invoked_subcommand is not None:
+        return
+    with client_for(config_file.load()) as client:
+        try:
+            items = client.applications()
+        except OrinError as error:
+            raise fail(str(error)) from error
+    if not items:
+        out.print("No openings yet. Add a job search in Jobs on the board, and your job_boards.")
+        return
+    table = Table(title="Applications", title_justify="left")
+    for column in ("id", "score", "role", "company", "status", "why"):
+        table.add_column(column)
+    for item in items:
+        score = "" if item["score"] is None else str(item["score"])
+        cells = (item["id"], score, item["title"], item["company"], item["status"], item["reason"])
+        # Text cells print what boards and models wrote literally, never as Rich markup.
+        table.add_row(*(Text(cell) for cell in cells))
+    out.print(table)
+
+
+@applications_app.command("show")
+def applications_show(
+    application_id: Annotated[str, typer.Argument(help="id from `orin applications`")],
+) -> None:
+    """Print an opening with its tailored CV and cover letter, as Markdown."""
+    with client_for(config_file.load()) as client:
+        try:
+            item = client.application(application_id)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    lines = [f"# {item['title']} at {item['company']}", "", item["url"], ""]
+    if item["score"] is not None:
+        lines += [f"Score {item['score']}: {item['reason']}", ""]
+    draft = item["draft"]
+    if draft:
+        lines += ["## Cover letter", "", draft["cover_letter"], "", "## CV", "", draft["cv"]]
+    else:
+        lines.append("No draft yet.")
+    out.print("\n".join(lines), markup=False)
+
+
+def _mark(application_id: str, status: str, done: str) -> None:
+    with client_for(config_file.load()) as client:
+        try:
+            client.mark_application(application_id, status)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"{done} {application_id}.", markup=False)
+
+
+@applications_app.command("applied")
+def applications_applied(
+    application_id: Annotated[str, typer.Argument(help="id from `orin applications`")],
+) -> None:
+    """Mark an application as sent; Orin never sends it for you."""
+    _mark(application_id, "applied", "Marked as applied:")
+
+
+@applications_app.command("dismiss")
+def applications_dismiss(
+    application_id: Annotated[str, typer.Argument(help="id from `orin applications`")],
+) -> None:
+    """Dismiss an opening you don't want."""
+    _mark(application_id, "dismissed", "Dismissed")
+
+
+@applications_app.command("delete")
+def applications_delete(
+    application_id: Annotated[str, typer.Argument(help="id from `orin applications`")],
+) -> None:
+    """Delete an application and its draft."""
+    with client_for(config_file.load()) as client:
+        try:
+            client.delete_application(application_id)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Deleted {application_id}.", markup=False)
+
+
 from orin.cli.agents import agents_app, scan_agents  # noqa: E402 - agents imports these helpers
 
 app.add_typer(agents_app, name="agents")

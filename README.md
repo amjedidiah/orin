@@ -41,6 +41,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Find local agents and models, and run handoffs with them              | 4     | Done    |
 | Read Gmail and Google Docs, read only, for the job search             | 5     | Done    |
 | Master CV from an upload, Google Docs or Gmail, reviewed before use   | 5     | Done    |
+| Job preferences, and openings from official job board APIs            | 5     | Done    |
 
 ## Run it locally
 
@@ -256,6 +257,22 @@ The job search works from one master CV, which you accept before anything uses i
 Anything Orin found or built waits as a proposal: accept it, edit it first, or discard it. Building again proposes changes against your accepted CV and keeps its lines and your edits; your accepted CV stays until you accept the new one. Secrets are redacted from the CV, and lines that read as health are left out of proposals (the proposal says how many). The CV is stored encrypted with your other private data.
 
 From the terminal, `orin cv show` prints the accepted CV and `orin cv edit` opens it in `$EDITOR` (nothing is kept on disk). The owner API is `/api/cv`.
+
+## Job preferences and boards
+
+The job search reads your preferences from your profile (**Memory** on the board, or `orin profile edit`), one line each:
+
+```text
+job_roles: backend engineer, fullstack engineer
+job_seniority: senior, staff
+job_locations: remote, Lagos
+job_type: contract, full-time
+job_rate_floor: $90/hour
+job_skip_companies: Acme
+job_boards: greenhouse:acme, lever:globex, ashby:initech
+```
+
+Openings come only from the official, public job board APIs of Greenhouse, Lever and Ashby, which need no key; Orin never scrapes a site. Each of those lists one company's openings, so `job_boards` names the boards to watch, by the name in the company's job board address (for example `acme` in `boards.greenhouse.io/acme`). Orin watches up to 10 boards, offers each opening once, and names a board it couldn't read instead of stopping. Your profile goes to the answering model with each request, so keep these lines to what you'd share with it.
 
 ## Talk to Orin on Telegram
 

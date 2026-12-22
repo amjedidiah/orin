@@ -1297,6 +1297,7 @@ MAX_CV_UPLOAD = MAX_DOCUMENT_BYTES
 
 
 class CVVersionOut(BaseModel):
+    id: str
     markdown: str
     source: str
     detail: str
@@ -1321,6 +1322,8 @@ class CVSave(BaseModel):
 
 
 class CVAccept(BaseModel):
+    # The proposal the owner reviewed, so a newer one is never accepted unseen.
+    id: Annotated[str, StringConstraints(min_length=1, max_length=64)]
     # The proposal as the owner edited it; leave it out to accept it as proposed.
     markdown: CVText | None = None
 
@@ -1397,15 +1400,22 @@ async def build_cv(orchestrator: OrchestratorDep) -> CVOut:
 @owner_only.post("/cv/accept")
 async def accept_cv(body: CVAccept, orchestrator: OrchestratorDep) -> CVOut:
     try:
-        await cv.accept(orchestrator.store, orchestrator.settings, body.markdown)
+        await cv.accept(orchestrator.store, orchestrator.settings, body.id, body.markdown)
     except cv.CVError as error:
         raise cv_refused(error) from error
     return await cv_out(orchestrator)
 
 
 @owner_only.delete("/cv/proposal")
-async def discard_cv_proposal(orchestrator: OrchestratorDep) -> CVOut:
-    if not await cv.discard(orchestrator.store):
+async def discard_cv_proposal(
+    orchestrator: OrchestratorDep, proposal_id: Annotated[str, Query(alias="id", max_length=64)]
+) -> CVOut:
+    """Discard the proposal the owner reviewed, named by its `id`."""
+    try:
+        discarded = await cv.discard(orchestrator.store, proposal_id)
+    except cv.CVError as error:
+        raise cv_refused(error) from error
+    if not discarded:
         raise HTTPException(status_code=404, detail="there's no proposed CV")
     return await cv_out(orchestrator)
 

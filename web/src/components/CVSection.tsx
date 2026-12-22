@@ -27,8 +27,11 @@ type Load =
 
 type Busy = 'build' | 'upload' | 'save' | 'accept' | 'discard'
 
-/** What the editor is changing: the accepted CV, the proposal before accepting it, or a new one. */
-type Editing = { target: 'accepted' | 'proposal' | 'new'; text: string }
+/** What the editor is changing: the accepted CV, a proposal (by id) before accepting it, or a
+ * new one. */
+type Editing =
+  | { target: 'accepted' | 'new'; text: string }
+  | { target: 'proposal'; text: string; id: string }
 
 const FAILED = "That didn't work. Check your connection and try again."
 const ACCEPTS = '.pdf,.docx,.txt,.md,application/pdf,text/plain,text/markdown'
@@ -94,8 +97,14 @@ export function CVSection({ onLocked }: Props) {
         onLocked()
         return false
       }
-      if (failure instanceof Refused) setError(failure.message)
-      else if (failure instanceof NotFound) {
+      if (failure instanceof Refused) {
+        setError(failure.message)
+        // A newer proposal arrived meanwhile: show it, so the owner reviews what they accept.
+        if (kind === 'accept' || kind === 'discard') {
+          setEditing(null)
+          void refresh()
+        }
+      } else if (failure instanceof NotFound) {
         setError('That changed meanwhile. Showing the latest.')
         void refresh()
       } else setError(FAILED)
@@ -117,9 +126,10 @@ export function CVSection({ onLocked }: Props) {
     event.preventDefault()
     if (!editing || !editing.text.trim()) return
     const text = editing.text.trim()
+    const target = editing
     const saved =
-      editing.target === 'proposal'
-        ? await change('accept', () => acceptCV(text), 'Accepted your edited CV.')
+      target.target === 'proposal'
+        ? await change('accept', () => acceptCV(target.id, text), 'Accepted your edited CV.')
         : await change('save', () => saveCV(text), 'Saved your CV.')
     if (saved) setEditing(null)
   }
@@ -201,7 +211,9 @@ export function CVSection({ onLocked }: Props) {
                   type="button"
                   className="text-button primary"
                   disabled={locked}
-                  onClick={() => void change('accept', () => acceptCV(), 'Accepted the proposed CV.')}
+                  onClick={() =>
+                    void change('accept', () => acceptCV(proposal.id), 'Accepted the proposed CV.')
+                  }
                 >
                   Accept
                 </button>
@@ -209,7 +221,9 @@ export function CVSection({ onLocked }: Props) {
                   type="button"
                   className="text-button"
                   disabled={locked}
-                  onClick={() => setEditing({ target: 'proposal', text: proposal.markdown })}
+                  onClick={() =>
+                    setEditing({ target: 'proposal', text: proposal.markdown, id: proposal.id })
+                  }
                 >
                   Edit before accepting
                 </button>
@@ -218,7 +232,11 @@ export function CVSection({ onLocked }: Props) {
                   className="text-button danger"
                   disabled={locked}
                   onClick={() =>
-                    void change('discard', discardCVProposal, 'Discarded the proposed CV.')
+                    void change(
+                      'discard',
+                      () => discardCVProposal(proposal.id),
+                      'Discarded the proposed CV.',
+                    )
                   }
                 >
                   Discard

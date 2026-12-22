@@ -280,12 +280,14 @@ export async function buildCV(): Promise<CV> {
   return (await request('/cv/build', { method: 'POST' }, true)).json()
 }
 
-/** Accept the proposed CV, as edited when `markdown` is given. */
-export async function acceptCV(markdown?: string): Promise<CV> {
-  const init = { method: 'POST', body: JSON.stringify({ markdown }), headers: JSON_HEADERS }
+/** Accept the proposal the owner reviewed (`id`), as edited when `markdown` is given. */
+export async function acceptCV(id: string, markdown?: string): Promise<CV> {
+  const init = { method: 'POST', body: JSON.stringify({ id, markdown }), headers: JSON_HEADERS }
   return (await request('/cv/accept', init, true)).json()
 }
 
-export async function discardCVProposal(): Promise<CV> {
-  return (await request('/cv/proposal', { method: 'DELETE' })).json()
+/** Discard the proposal the owner reviewed. */
+export async function discardCVProposal(id: string): Promise<CV> {
+  const init = { method: 'DELETE' }
+  return (await request(`/cv/proposal?id=${encodeURIComponent(id)}`, init, true)).json()
 }

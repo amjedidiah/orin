@@ -64,7 +64,7 @@ async def test_an_upload_is_proposed_and_used_only_once_accepted(client: AsyncCl
     assert "Synthetic Person, staff engineer" in proposal["markdown"]
     assert await cv.accepted_markdown(app.state.orchestrator.store) is None
 
-    accepted = await client.post("/api/cv/accept", json={})
+    accepted = await client.post("/api/cv/accept", json={"id": proposal["id"]})
 
     assert accepted.json()["proposal"] is None
     assert "staff engineer" in accepted.json()["accepted"]["markdown"]
@@ -114,10 +114,14 @@ async def test_proposals_leave_out_health_and_say_so(orchestrator: Orchestrator)
 async def test_an_edited_proposal_is_accepted_as_edited(
     client: AsyncClient, orchestrator: Orchestrator
 ):
-    await cv.propose(orchestrator.store, orchestrator.settings, "- First draft", "upload", "cv.txt")
+    proposal = await cv.propose(
+        orchestrator.store, orchestrator.settings, "- First draft", "upload", "cv.txt"
+    )
 
-    accepted = await client.post("/api/cv/accept", json={"markdown": "- Owner's version"})
-    again = await client.post("/api/cv/accept", json={})
+    accepted = await client.post(
+        "/api/cv/accept", json={"id": proposal.id, "markdown": "- Owner's version"}
+    )
+    again = await client.post("/api/cv/accept", json={"id": proposal.id})
 
     assert accepted.json()["accepted"]["markdown"] == "- Owner's version"
     assert again.status_code == 409 and "no proposed CV" in again.json()["detail"]
@@ -125,18 +129,37 @@ async def test_an_edited_proposal_is_accepted_as_edited(
 
 async def test_a_proposal_can_be_discarded(client: AsyncClient, orchestrator: Orchestrator):
     await cv.save(orchestrator.store, orchestrator.settings, "- Accepted line")
-    await cv.propose(orchestrator.store, orchestrator.settings, "- Proposed line", "upload", "x")
+    proposal = await cv.propose(
+        orchestrator.store, orchestrator.settings, "- Proposed line", "upload", "x"
+    )
 
-    discarded = await client.delete("/api/cv/proposal")
+    discarded = await client.delete(f"/api/cv/proposal?id={proposal.id}")
 
     assert discarded.json()["proposal"] is None
     assert discarded.json()["accepted"]["markdown"] == "- Accepted line"
-    assert (await client.delete("/api/cv/proposal")).status_code == 404
+    assert (await client.delete(f"/api/cv/proposal?id={proposal.id}")).status_code == 404
+
+
+async def test_a_newer_proposal_is_never_accepted_or_discarded_unseen(
+    client: AsyncClient, orchestrator: Orchestrator
+):
+    store, settings = orchestrator.store, orchestrator.settings
+    reviewed = await cv.propose(store, settings, "- What the owner read", "upload", "a.txt")
+    newer = await cv.propose(store, settings, "- Built in another tab", "gmail", "mail")
+
+    accepted = await client.post("/api/cv/accept", json={"id": reviewed.id, "markdown": "- Edit"})
+    discarded = await client.delete(f"/api/cv/proposal?id={reviewed.id}")
+
+    assert accepted.status_code == discarded.status_code == 409
+    assert "changed since you opened it" in accepted.json()["detail"]
+    found = await cv.load(store)
+    assert found.accepted is None
+    assert found.proposal is not None and found.proposal.id == newer.id
 
 
 async def test_accepting_never_drops_a_newer_proposal(orchestrator: Orchestrator):
     store, settings = orchestrator.store, orchestrator.settings
-    await cv.propose(store, settings, "- Old proposal", "upload", "x")
+    old = await cv.propose(store, settings, "- Old proposal", "upload", "x")
     original = store.kv_swap
 
     async def newer_arrives(key: str, expected: str | None, value: str) -> bool:
@@ -144,8 +167,8 @@ async def test_accepting_never_drops_a_newer_proposal(orchestrator: Orchestrator
         return await original(key, expected, value)
 
     store.kv_swap = newer_arrives  # type: ignore[method-assign]
-    with pytest.raises(cv.CVError, match="newer proposal"):
-        await cv.accept(store, settings)
+    with pytest.raises(cv.CVError, match="changed since you opened it"):
+        await cv.accept(store, settings, old.id)
     store.kv_swap = original  # type: ignore[method-assign]
 
     found = await cv.load(store)

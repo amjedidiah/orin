@@ -176,6 +176,8 @@ export type NewJob = {
 
 /** One version of the master CV: accepted, or proposed and waiting for the owner's review. */
 export type CVVersion = {
+  /** Names this version, so an accept or discard acts on the proposal the owner reviewed. */
+  id: string
   markdown: string
   source: 'upload' | 'edit' | 'google_docs' | 'gmail'
   /** Where it came from: a file name, a doc's name, or how much mail. */

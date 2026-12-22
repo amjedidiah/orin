@@ -7,6 +7,7 @@ import { ApplicationsPanel } from './ApplicationsPanel'
 
 const NONE: CV = { accepted: null, proposal: null, sources: { google_docs: false, gmail: false } }
 const PROPOSAL: CVVersion = {
+  id: 'p1',
   markdown: '## Experience\n\n- Engineer at Synthetic Labs [^1]\n\n[^1]: Mail "My CV"',
   source: 'gmail',
   detail: '2 sent messages and 1 attachment',
@@ -14,6 +15,7 @@ const PROPOSAL: CVVersion = {
   note: 'Left out 1 line that read as health.',
 }
 const ACCEPTED: CVVersion = {
+  id: 'v1',
   markdown: '# Synthetic Person\n\n- Staff engineer',
   source: 'edit',
   detail: 'your edit',
@@ -123,14 +125,14 @@ it('edits a proposal before accepting it', async () => {
 
   expect(await screen.findByText('My own words')).toBeInTheDocument()
   const accept = server.mock.calls.find(([url]) => url === '/api/cv/accept')
-  expect(JSON.parse(String(accept?.[1]?.body))).toEqual({ markdown: '- My own words' })
+  expect(JSON.parse(String(accept?.[1]?.body))).toEqual({ id: 'p1', markdown: '- My own words' })
 })
 
 it('discards a proposal and keeps the accepted CV', async () => {
   stub((method, path) => {
     if (method === 'GET' && path === '/api/cv')
       return { status: 200, body: { ...NONE, accepted: ACCEPTED, proposal: PROPOSAL } }
-    if (method === 'DELETE' && path === '/api/cv/proposal')
+    if (method === 'DELETE' && path === '/api/cv/proposal?id=p1')
       return { status: 200, body: { ...NONE, accepted: ACCEPTED } }
   })
   open()
@@ -139,6 +141,24 @@ it('discards a proposal and keeps the accepted CV', async () => {
 
   await waitFor(() => expect(screen.queryByRole('region', { name: /Proposed CV/ })).not.toBeInTheDocument())
   expect(screen.getByRole('region', { name: 'Your accepted CV' })).toBeInTheDocument()
+})
+
+it('shows the newer proposal when the reviewed one changed meanwhile', async () => {
+  const newer = { ...PROPOSAL, id: 'p2', markdown: '- Built in another tab' }
+  let reads = 0
+  stub((method, path) => {
+    if (method === 'GET' && path === '/api/cv')
+      return { status: 200, body: { ...NONE, proposal: reads++ === 0 ? PROPOSAL : newer } }
+    if (method === 'POST' && path === '/api/cv/accept')
+      return { status: 409, body: { detail: 'the proposed CV changed since you opened it; review the newest one' } }
+  })
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+
+  expect(await screen.findByText('Built in another tab')).toBeInTheDocument()
+  expect(screen.getByRole('alert')).toHaveTextContent('changed since you opened it')
+  expect(screen.queryByRole('region', { name: 'Your accepted CV' })).not.toBeInTheDocument()
 })
 
 it('builds while every button waits, then shows the server refusal', async () => {

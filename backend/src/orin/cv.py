@@ -11,7 +11,8 @@ from every version, and lines that read as health are left out of every proposal
 
 import json
 import re
-from dataclasses import asdict, dataclass
+import uuid
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -63,6 +64,8 @@ class Version:
     created_at: str
     # Anything the owner should know before accepting it, such as lines left out.
     note: str = ""
+    # Names this version, so accepting or discarding acts on the proposal the owner reviewed.
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
 
 
 @dataclass(frozen=True)
@@ -145,28 +148,40 @@ async def save(store: Store, settings: Settings, markdown: str) -> Version:
     return version
 
 
-async def accept(store: Store, settings: Settings, markdown: str | None = None) -> Version:
-    """Make the proposal the accepted CV, with the owner's edits to it if they made some."""
+STALE = "the proposed CV changed since you opened it; review the newest one"
+
+
+async def accept(
+    store: Store, settings: Settings, proposal_id: str, markdown: str | None = None
+) -> Version:
+    """Make the proposal the owner reviewed (`proposal_id`) the accepted CV, with their edits
+    to it if they made some. A newer proposal is never accepted, or cleared, unseen."""
     raw = await store.kv_get(PROPOSAL_KEY)
     proposal = _version(raw)
     if proposal is None:
         raise CVError("there's no proposed CV to accept")
+    if proposal.id != proposal_id:
+        raise CVError(STALE)
     text = proposal.markdown if markdown is None else redacted(settings, markdown)
     if not text:
         raise CVError("a CV needs some text")
     version = Version(text, proposal.source, proposal.detail, utcnow().isoformat())
     # Clear the proposal only if it is still the one read, so a newer build stays waiting.
     if not await store.kv_swap(PROPOSAL_KEY, raw, ""):
-        raise CVError("a newer proposal arrived meanwhile; review that one")
+        raise CVError(STALE)
     await store.kv_set(CV_KEY, json.dumps(asdict(version)))
     return version
 
 
-async def discard(store: Store) -> bool:
+async def discard(store: Store, proposal_id: str) -> bool:
+    """Drop the proposal the owner reviewed; False if there is none, CVError if it changed."""
     raw = await store.kv_get(PROPOSAL_KEY)
-    if not raw:
+    proposal = _version(raw)
+    if proposal is None:
         return False
-    return await store.kv_swap(PROPOSAL_KEY, raw, "")
+    if proposal.id != proposal_id or not await store.kv_swap(PROPOSAL_KEY, raw, ""):
+        raise CVError(STALE)
+    return True
 
 
 async def from_upload(

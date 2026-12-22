@@ -211,6 +211,12 @@ class OrinClient:
     def replace_profile(self, profile: dict[str, str]) -> dict[str, Any]:
         return self._request("PUT", "/api/memory/profile", json={"profile": profile})
 
+    def cv(self) -> dict[str, Any]:
+        return self._request("GET", "/api/cv")
+
+    def save_cv(self, markdown: str) -> dict[str, Any]:
+        return self._request("PUT", "/api/cv", json={"markdown": markdown})
+
     def check_access(self) -> None:
         """Raise unless this URL and token can read the owner's data."""
         self._request("GET", "/api/history", params={"limit": 1})

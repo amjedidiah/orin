@@ -100,6 +100,7 @@ async def fill(store: Store) -> None:
 SECRET_JOBS = '[{"id": "j1", "prompt": "Summarise the synthetic oncology letter"}]'
 SECRET_REPLY = '{"reply": "The synthetic scan was clear."}'
 SECRET_REMINDERS = '[{"id": "r1", "text": "Synthetic gate code 4471"}]'
+SECRET_CV = '{"markdown": "- Synthetic staff engineer at Plum Street Labs"}'
 
 
 async def fill_work(store: Store) -> None:
@@ -116,6 +117,8 @@ async def fill_work(store: Store) -> None:
     await store.kv_set("jobs", SECRET_JOBS)
     await store.kv_set("job:j1:last", SECRET_REPLY)
     await store.kv_set("reminders", SECRET_REMINDERS)
+    await store.kv_set("cv", SECRET_CV)
+    await store.kv_set("cv:proposal", SECRET_CV)
     await store.kv_set("telegram:voice:1", "on")
 
 
@@ -238,6 +241,7 @@ async def test_handoffs_jobs_and_reminders_read_back_through_the_seal(open_store
     assert await store.kv_get("jobs") == "[]"
     assert await store.kv_get("job:j1:last") == SECRET_REPLY
     assert await store.kv_get("reminders") == SECRET_REMINDERS
+    assert await store.kv_get("cv") == await store.kv_get("cv:proposal") == SECRET_CV
     # A marker isn't private: it stays as it is, so it can still be compared in SQL.
     assert await raw_rows(store, "SELECT value FROM kv WHERE key = 'telegram:voice:1'") == [("on",)]
 

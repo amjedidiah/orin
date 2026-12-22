@@ -178,6 +178,29 @@ describe('owner session', () => {
     expect(screen.queryByRole('heading', { name: 'What Orin remembers' })).toBeNull()
   })
 
+  it('opens the applications panel and keeps it closed after the board locks and unlocks', async () => {
+    const routes: Routes = {
+      ...OPEN_DATA,
+      'GET /api/session': { status: 200, body: { required: true } },
+      'GET /api/cv': {
+        status: 200,
+        body: { accepted: null, proposal: null, sources: { google_docs: false, gmail: false } },
+      },
+      'POST /api/chat': { status: 401 },
+      'POST /api/session': { status: 204 },
+    }
+    stubServer(routes)
+    render(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Applications' }))
+    await screen.findByText(/No CV yet/)
+
+    await userEvent.type(screen.getByLabelText('Ask Orin'), 'hello{Enter}')
+    await submitKey()
+
+    expect(await screen.findByRole('button', { name: 'Applications' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Applications' })).toBeNull()
+  })
+
   it('locks the board', async () => {
     const routes: Routes = {
       ...OPEN_DATA,

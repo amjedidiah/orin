@@ -79,6 +79,16 @@ ADDED_COLUMNS = (
     ("conversations", "held", "INTEGER NOT NULL DEFAULT 0"),
     # What each progress step cost, so spending adds up per agent, not per handoff.
     ("handoff_progress", "cost_usd", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
+    # When the owner last set the credential an A2A agent's card asks for (the credential
+    # itself is sealed in `kv`); None while there is none.
+    ("agents", "credential_at", "TEXT"),
+    # A handoff sent to an A2A agent: the remote task and context ids, what Orin knows of the
+    # remote task (JSON: agent, assignment, state, question, push token hash, ...), and 1 while
+    # that task may still be running, so a moved or finished handoff's task gets cancelled.
+    ("handoffs", "remote_task_id", "TEXT"),
+    ("handoffs", "remote_context_id", "TEXT"),
+    ("handoffs", "remote", "TEXT"),
+    ("handoffs", "remote_open", "INTEGER NOT NULL DEFAULT 0"),
     # Which of the row's text columns are sealed (a bit per column in SEALED_COLUMNS order).
     *(
         (table, "sealed", "INTEGER NOT NULL DEFAULT 0")
@@ -434,6 +444,7 @@ class Agent:
     sharing: list[str] = field(default_factory=list)
     rate_per_minute: int | None = None
     monthly_cap_usd: float | None = None
+    credential_at: str | None = None
 
     @property
     def outside(self) -> bool:
@@ -495,6 +506,7 @@ AGENT_FIELDS = frozenset(
         "sharing",
         "rate_per_minute",
         "monthly_cap_usd",
+        "credential_at",
     }
 )
 
@@ -525,6 +537,10 @@ class Handoff:
     outcome: dict[str, Any] | None = None
     # state (pending, approved, rejected), summary, files, commands, breaches, note.
     approval: dict[str, Any] | None = None
+    # Sent to an A2A agent: the remote task, and what Orin knows of it (see `orin.remote`).
+    remote_task_id: str | None = None
+    remote_context_id: str | None = None
+    remote: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -573,10 +589,15 @@ ACTIVE_HANDOFF = ("open", "picked_up")
 WAITING = "waiting"
 # The agent sent its plan and waits for the owner to approve or reject it.
 AWAITING_APPROVAL = "awaiting_approval"
-UNFINISHED_HANDOFF = (*ACTIVE_HANDOFF, WAITING, AWAITING_APPROVAL)
+# An outside agent asked a question over A2A and waits for the owner's answer.
+AWAITING_INPUT = "awaiting_input"
+UNFINISHED_HANDOFF = (*ACTIVE_HANDOFF, WAITING, AWAITING_APPROVAL, AWAITING_INPUT)
 # Taken back from an agent: it ran past its timeout twice, or past its step or cost limit.
 TIMED_OUT = "timed_out"
 OVER_BUDGET = "over_budget"
+# An outside agent reported it failed or refused the task; or it cancelled it.
+FAILED = "failed"
+CANCELLED = "cancelled"
 
 
 def deadline_for(limits: dict[str, Any], start: datetime | None = None) -> str | None:
@@ -619,6 +640,7 @@ def _agent(row: Any) -> Agent:
         sharing=json.loads(row["sharing"]) if row["sharing"] else [],
         rate_per_minute=row["rate_per_minute"],
         monthly_cap_usd=row["monthly_cap_usd"],
+        credential_at=row["credential_at"],
     )
 
 
@@ -661,6 +683,7 @@ def _owner_token(row: Any) -> OwnerToken:
 def _handoff(row: Any, cipher: Cipher = PLAIN) -> Handoff:
     outcome = _open(cipher, row, "handoffs", "outcome")
     approval = _open(cipher, row, "handoffs", "approval")
+    remote = _open(cipher, row, "handoffs", "remote")
     return Handoff(
         id=row["id"],
         agent_id=row["agent_id"],
@@ -681,6 +704,9 @@ def _handoff(row: Any, cipher: Cipher = PLAIN) -> Handoff:
         timeouts=int(row["timeouts"]),
         outcome=json.loads(outcome) if outcome else None,
         approval=json.loads(approval) if approval else None,
+        remote_task_id=row["remote_task_id"],
+        remote_context_id=row["remote_context_id"],
+        remote=json.loads(remote) if remote else None,
     )
 
 
@@ -824,7 +850,7 @@ SEALED_COLUMNS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
     ("profile", "key", ("value",), ""),
     ("events", "cursor", ("payload",), ""),
     ("vault_chunks", "id", ("text",), ""),
-    ("handoffs", "id", ("task", "reason", "outcome", "approval"), ""),
+    ("handoffs", "id", ("task", "reason", "outcome", "approval", "remote"), ""),
     ("handoff_progress", "event_cursor", ("note",), ""),
     ("kv", "key", ("value",), PRIVATE_KV_WHERE),
 )
@@ -1183,10 +1209,52 @@ class Store(Protocol):
         ...
 
     async def take_back_handoff(
-        self, handoff_id: str, status: str, reason: str, expect_assignment: int
+        self,
+        handoff_id: str,
+        status: str,
+        reason: str,
+        expect_assignment: int,
+        statuses: Sequence[str] = ACTIVE_HANDOFF,
     ) -> Handoff | None:
-        """End an active handoff as `status` (timed out or over budget) and invalidate its
-        assignment, so the agent's late calls are refused; None if it moved meanwhile."""
+        """End a handoff in `statuses` as `status` (timed out, over budget, failed, cancelled)
+        and invalidate its assignment, so the agent's late calls are refused; None if it moved
+        meanwhile."""
+        ...
+
+    async def start_remote(
+        self,
+        handoff_id: str,
+        agent_id: str,
+        assignment: int,
+        task_id: str,
+        context_id: str | None,
+        remote: dict[str, Any],
+    ) -> Handoff | None:
+        """Record that the open handoff (with `agent_id`, in `assignment`) was sent to its A2A
+        agent as `task_id`, and mark it picked up. None if it changed meanwhile."""
+        ...
+
+    async def save_remote(self, handoff_id: str, remote: dict[str, Any], still_open: bool) -> None:
+        """Keep what Orin knows of the handoff's remote task; `still_open` false once that task
+        has ended or been cancelled."""
+        ...
+
+    async def open_remote_handoffs(self, limit: int) -> list[Handoff]:
+        """Handoffs whose remote task may still be running, oldest first."""
+        ...
+
+    async def hold_for_input(
+        self, handoff_id: str, assignment: int, remote: dict[str, Any]
+    ) -> Handoff | None:
+        """Hold the picked-up handoff (in `assignment`) until the owner answers its agent's
+        question (in `remote`); its deadline stops. None if it isn't picked up there."""
+        ...
+
+    async def resume_remote(
+        self, handoff_id: str, assignment: int, remote: dict[str, Any]
+    ) -> Handoff | None:
+        """Give a handoff held for input back to its agent, picked up with a fresh deadline.
+        None unless it is still held in `assignment`."""
         ...
 
     async def overdue_handoffs(self, at: str, limit: int) -> list[Handoff]:
@@ -1256,9 +1324,10 @@ class Store(Protocol):
         assignment: int | None = None,
         outcome: dict[str, Any] | None = None,
         held: bool = False,
+        statuses: Sequence[str] = ACTIVE_HANDOFF,
     ) -> Handoff | None:
-        """Finish an active handoff of this agent (in `assignment`, if given); the result joins
-        the prompt history (held for review, if `held`) and `outcome` is kept on the handoff."""
+        """Finish a handoff of this agent in `statuses` (in `assignment`, if given); the result
+        joins the prompt history (held for review, if `held`) and `outcome` is kept on it."""
         ...
 
 
@@ -2164,15 +2233,87 @@ class SQLiteStore:
         )
 
     async def take_back_handoff(
-        self, handoff_id: str, status: str, reason: str, expect_assignment: int
+        self,
+        handoff_id: str,
+        status: str,
+        reason: str,
+        expect_assignment: int,
+        statuses: Sequence[str] = ACTIVE_HANDOFF,
     ) -> Handoff | None:
         return await self._change_unfinished(
             handoff_id,
             "status = ?, done_at = ?, deadline = NULL, assignment = assignment + 1",
             (status, now()),
             {"type": "handoff_taken_back", "status": status, "reason": reason},
-            ACTIVE_HANDOFF,
+            statuses,
             expect_assignment=expect_assignment,
+        )
+
+    async def start_remote(
+        self,
+        handoff_id: str,
+        agent_id: str,
+        assignment: int,
+        task_id: str,
+        context_id: str | None,
+        remote: dict[str, Any],
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = 'picked_up', picked_up_at = ?, remote_task_id = ?, remote_context_id = ?,"
+            f" remote = ?, remote_open = 1, {_set_bits(self.cipher, 'handoffs', 'remote')}",
+            (now(), task_id, context_id, self.cipher.seal(json.dumps(remote))),
+            {"type": "handoff_sent", "to": agent_id},
+            ("open",),
+            expect_agent=agent_id,
+            expect_assignment=assignment,
+        )
+
+    async def save_remote(self, handoff_id: str, remote: dict[str, Any], still_open: bool) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE handoffs SET remote = ?, remote_open = ?,"
+                f" {_set_bits(self.cipher, 'handoffs', 'remote')} WHERE id = ?",
+                (self.cipher.seal(json.dumps(remote)), int(still_open), handoff_id),
+            )
+            await db.commit()
+
+    async def open_remote_handoffs(self, limit: int) -> list[Handoff]:
+        rows = await self._fetch(
+            "SELECT * FROM handoffs WHERE remote_open = 1 ORDER BY created_at LIMIT ?", (limit,)
+        )
+        return [_handoff(row, self.cipher) for row in rows]
+
+    async def hold_for_input(
+        self, handoff_id: str, assignment: int, remote: dict[str, Any]
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = ?, remote = ?, deadline = NULL,"
+            f" {_set_bits(self.cipher, 'handoffs', 'remote')}",
+            (AWAITING_INPUT, self.cipher.seal(json.dumps(remote))),
+            {"type": "handoff_held", "reason": "waiting for the owner's answer"},
+            ("picked_up",),
+            expect_assignment=assignment,
+        )
+
+    async def resume_remote(
+        self, handoff_id: str, assignment: int, remote: dict[str, Any]
+    ) -> Handoff | None:
+        def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
+            return (
+                "status = 'picked_up', remote = ?, deadline = ?,"
+                f" {_set_bits(self.cipher, 'handoffs', 'remote')}",
+                (self.cipher.seal(json.dumps(remote)), deadline_for(before.limits)),
+            )
+
+        return await self._change_unfinished(
+            handoff_id,
+            change,
+            (),
+            {"type": "handoff_resumed"},
+            (AWAITING_INPUT,),
+            expect_assignment=assignment,
         )
 
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
@@ -2334,6 +2475,7 @@ class SQLiteStore:
         assignment: int | None = None,
         outcome: dict[str, Any] | None = None,
         held: bool = False,
+        statuses: Sequence[str] = ACTIVE_HANDOFF,
     ) -> Handoff | None:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
@@ -2341,9 +2483,9 @@ class SQLiteStore:
             # completion waits, then finds the handoff already done and changes nothing.
             claimed = await db.execute(
                 "UPDATE handoffs SET status = 'done', done_at = ?"
-                " WHERE id = ? AND agent_id = ? AND status IN (?, ?)"
+                f" WHERE id = ? AND agent_id = ? AND status IN ({placeholders(len(statuses))})"
                 " AND (? IS NULL OR assignment = ?)",
-                (now(), handoff_id, agent_id, *ACTIVE_HANDOFF, assignment, assignment),
+                (now(), handoff_id, agent_id, *statuses, assignment, assignment),
             )
             if claimed.rowcount != 1:
                 await db.rollback()
@@ -3601,15 +3743,90 @@ class PostgresStore:
         )
 
     async def take_back_handoff(
-        self, handoff_id: str, status: str, reason: str, expect_assignment: int
+        self,
+        handoff_id: str,
+        status: str,
+        reason: str,
+        expect_assignment: int,
+        statuses: Sequence[str] = ACTIVE_HANDOFF,
     ) -> Handoff | None:
         return await self._change_unfinished(
             handoff_id,
             "status = $1, done_at = $2, deadline = NULL, assignment = assignment + 1",
             (status, now()),
             {"type": "handoff_taken_back", "status": status, "reason": reason},
-            ACTIVE_HANDOFF,
+            statuses,
             expect_assignment=expect_assignment,
+        )
+
+    async def start_remote(
+        self,
+        handoff_id: str,
+        agent_id: str,
+        assignment: int,
+        task_id: str,
+        context_id: str | None,
+        remote: dict[str, Any],
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = 'picked_up', picked_up_at = $1, remote_task_id = $2,"
+            " remote_context_id = $3, remote = $4, remote_open = 1,"
+            f" {_set_bits(self.cipher, 'handoffs', 'remote')}",
+            (now(), task_id, context_id, self.cipher.seal(json.dumps(remote))),
+            {"type": "handoff_sent", "to": agent_id},
+            ("open",),
+            expect_agent=agent_id,
+            expect_assignment=assignment,
+        )
+
+    async def save_remote(self, handoff_id: str, remote: dict[str, Any], still_open: bool) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "UPDATE handoffs SET remote = $1, remote_open = $2,"
+            f" {_set_bits(self.cipher, 'handoffs', 'remote')} WHERE id = $3",
+            self.cipher.seal(json.dumps(remote)),
+            int(still_open),
+            handoff_id,
+        )
+
+    async def open_remote_handoffs(self, limit: int) -> list[Handoff]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM handoffs WHERE remote_open = 1 ORDER BY created_at LIMIT $1", limit
+        )
+        return [_handoff(row, self.cipher) for row in rows]
+
+    async def hold_for_input(
+        self, handoff_id: str, assignment: int, remote: dict[str, Any]
+    ) -> Handoff | None:
+        return await self._change_unfinished(
+            handoff_id,
+            "status = $1, remote = $2, deadline = NULL,"
+            f" {_set_bits(self.cipher, 'handoffs', 'remote')}",
+            (AWAITING_INPUT, self.cipher.seal(json.dumps(remote))),
+            {"type": "handoff_held", "reason": "waiting for the owner's answer"},
+            ("picked_up",),
+            expect_assignment=assignment,
+        )
+
+    async def resume_remote(
+        self, handoff_id: str, assignment: int, remote: dict[str, Any]
+    ) -> Handoff | None:
+        def change(before: Handoff) -> tuple[str, tuple[Any, ...]]:
+            return (
+                "status = 'picked_up', remote = $1, deadline = $2,"
+                f" {_set_bits(self.cipher, 'handoffs', 'remote')}",
+                (self.cipher.seal(json.dumps(remote)), deadline_for(before.limits)),
+            )
+
+        return await self._change_unfinished(
+            handoff_id,
+            change,
+            (),
+            {"type": "handoff_resumed"},
+            (AWAITING_INPUT,),
+            expect_assignment=assignment,
         )
 
     async def cancel_handoff(self, handoff_id: str) -> Handoff | None:
@@ -3785,6 +4002,7 @@ class PostgresStore:
         assignment: int | None = None,
         outcome: dict[str, Any] | None = None,
         held: bool = False,
+        statuses: Sequence[str] = ACTIVE_HANDOFF,
     ) -> Handoff | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
@@ -3793,7 +4011,7 @@ class PostgresStore:
                 " AND status = ANY($3::text[]) AND ($4::int IS NULL OR assignment = $4) FOR UPDATE",
                 handoff_id,
                 agent_id,
-                list(ACTIVE_HANDOFF),
+                list(statuses),
                 assignment,
             )
             if row is None:

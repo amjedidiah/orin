@@ -15,20 +15,29 @@ import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    SecretStr,
+    StringConstraints,
+    model_validator,
+)
 from starlette.datastructures import State
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from orin import agent_cards, applications, calendar, cv, gmail, google, google_docs
+from orin import agent_cards, applications, calendar, cv, gmail, google, google_docs, remote
 from orin.availability import Availability
 from orin.calendar import CalendarError
+from orin.card_text import UnsupportedSignIn, credential_scheme
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
 from orin.crypto import Cipher, Unreadable
 from orin.db import (
     A2A_AGENT,
+    AWAITING_INPUT,
     MCP_AGENT,
     OUTSIDE_TRUST,
     OWN_TRUST,
@@ -104,7 +113,14 @@ from orin.security import (
     uses_https,
 )
 from orin.semantic import chunk_text, embedder_from_settings
-from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished, notify
+from orin.telegram import (
+    bot_for,
+    expire_and_tell,
+    handle_update,
+    handoff_finished,
+    notify,
+    tell_owner,
+)
 from orin.trust import MAX_TOKEN_DAYS, expiry, month_window, outside_defaults
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
@@ -531,6 +547,22 @@ class AgentOut(BaseModel):
     monthly_cap_usd: float | None = None
     # What the agent reported spending on its steps this calendar month (UTC).
     spent_this_month: float = 0.0
+    # The credential an A2A agent's card asks for ("Bearer token", "API key in the X-Key
+    # header"), and when the owner last set it. The credential itself is never returned.
+    credential: str | None = None
+    credential_at: str | None = None
+
+
+def credential_needed(agent: Agent) -> str | None:
+    if agent.kind != A2A_AGENT:
+        return None
+    try:
+        scheme = credential_scheme(json.loads(agent.card or "{}"))
+    except UnsupportedSignIn:
+        return None
+    if scheme is None:
+        return None
+    return "Bearer token" if scheme.kind == "bearer" else f"API key in the {scheme.header} header"
 
 
 def card_out(preview: agent_cards.CardPreview) -> CardOut:
@@ -587,6 +619,8 @@ async def agent_out(store: Store, agent: Agent) -> AgentOut:
         rate_per_minute=agent.rate_per_minute,
         monthly_cap_usd=agent.monthly_cap_usd,
         spent_this_month=await store.agent_spend(agent.id, month_window(at)[0].isoformat()),
+        credential=credential_needed(agent),
+        credential_at=agent.credential_at,
     )
 
 
@@ -594,6 +628,18 @@ class ProgressOut(BaseModel):
     source: str
     note: str
     created_at: str
+
+
+class RemoteOut(BaseModel):
+    """A handoff sent to an outside agent over A2A, as the board shows it. The question is the
+    agent's own words, shown as plain text."""
+
+    task_id: str
+    state: str
+    question: str | None = None
+    # Whether the agent pushes updates; otherwise Orin checks the task itself.
+    push: bool = False
+    updated_at: str | None = None
 
 
 class HandoffOut(BaseModel):
@@ -617,10 +663,31 @@ class HandoffOut(BaseModel):
     approval: dict[str, Any] | None
     progress: list[ProgressOut] | None = None
     result: str | None = None
+    remote: RemoteOut | None = None
+
+
+HANDOFF_HIDDEN = {"result_event_cursor", "remote", "remote_task_id", "remote_context_id"}
 
 
 def handoff_out(handoff: Handoff) -> HandoffOut:
-    return HandoffOut(**{k: v for k, v in handoff.__dict__.items() if k != "result_event_cursor"})
+    out = HandoffOut(**{k: v for k, v in handoff.__dict__.items() if k not in HANDOFF_HIDDEN})
+    known = handoff.remote or {}
+    if handoff.remote_task_id and known.get("assignment") == handoff.assignment:
+        out.remote = RemoteOut(
+            task_id=handoff.remote_task_id,
+            state=str(known.get("state") or "submitted"),
+            question=known.get("question") if handoff.status == AWAITING_INPUT else None,
+            push=bool(known.get("push")),
+            updated_at=known.get("updated_at"),
+        )
+    return out
+
+
+async def deliver(orchestrator: Orchestrator) -> None:
+    """Send handoffs now assigned to outside agents, and cancel remote tasks that no longer
+    stand for theirs (see `orin.remote`)."""
+    store, settings = orchestrator.store, orchestrator.settings
+    await remote.sync(store, settings, tell_owner(store, settings))
 
 
 async def agent_or_404(store: Store, agent_id: str) -> Agent:
@@ -901,10 +968,48 @@ async def revoke_agent(agent_id: str, orchestrator: OrchestratorDep) -> RevokedA
     await store.revoke_agent(agent_id)
     await store.kv_delete(card_change_key(agent_id))
     moved = await release_agent(store, agent_id)  # also on a retry: whatever is left moves
+    await deliver(orchestrator)  # its remote tasks are cancelled while it can still sign in
+    await remote.forget_credential(store, agent_id)
+    moved = [await store.handoff(h.id) or h for h in moved]
     return RevokedAgent(
         agent=await agent_out(store, await agent_or_404(store, agent_id)),
         moved=[handoff_out(h) for h in moved],
     )
+
+
+class CredentialRequest(BaseModel):
+    value: Annotated[SecretStr, Field(min_length=1, max_length=4000)]
+
+
+@owner_only.put("/agents/{agent_id}/credential")
+async def set_agent_credential(
+    agent_id: str, body: CredentialRequest, orchestrator: OrchestratorDep
+) -> AgentOut:
+    """Keep the API key or token an outside agent's card asks for, sealed. It is never
+    returned or logged; revoking the agent deletes it."""
+    store = orchestrator.store
+    agent = await agent_or_404(store, agent_id)
+    if agent.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="the agent is revoked")
+    value = body.value.get_secret_value().strip()
+    if not value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise HTTPException(status_code=422, detail="the credential must be one line of text")
+    try:
+        await remote.set_credential(store, orchestrator.settings, agent, value)
+    except remote.RemoteError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    await dispatch_waiting(store)  # work waiting for an agent may go to this one now
+    await deliver(orchestrator)
+    return await agent_out(store, await agent_or_404(store, agent_id))
+
+
+@owner_only.delete("/agents/{agent_id}/credential")
+async def delete_agent_credential(agent_id: str, orchestrator: OrchestratorDep) -> AgentOut:
+    """Forget an outside agent's credential; it takes no more work until one is set again."""
+    store = orchestrator.store
+    await agent_or_404(store, agent_id)
+    await remote.forget_credential(store, agent_id)
+    return await agent_out(store, await agent_or_404(store, agent_id))
 
 
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
@@ -932,6 +1037,8 @@ async def limit_agent(
     moved = await mark_limited(store, agent_id, body.until, body.reason, at)
     if moved is None:
         raise HTTPException(status_code=404, detail="no such agent")
+    await deliver(orchestrator)
+    moved = [await store.handoff(h.id) or h for h in moved]
     return LimitResult(
         agent=await agent_out(store, await agent_or_404(store, agent_id)),
         moved=[handoff_out(h) for h in moved],
@@ -944,11 +1051,21 @@ async def unlimit_agent(agent_id: str, orchestrator: OrchestratorDep) -> AgentOu
     store = orchestrator.store
     if not await clear_limit(store, agent_id):
         raise HTTPException(status_code=404, detail="no such agent")
+    await deliver(orchestrator)
     return await agent_out(store, await agent_or_404(store, agent_id))
 
 
 HandoffStatus = Literal[
-    "open", "picked_up", "waiting", "done", "cancelled", "timed_out", "over_budget"
+    "open",
+    "picked_up",
+    "waiting",
+    "awaiting_approval",
+    "awaiting_input",
+    "done",
+    "cancelled",
+    "failed",
+    "timed_out",
+    "over_budget",
 ]
 
 
@@ -979,13 +1096,17 @@ async def create_handoff(body: HandoffRequest, orchestrator: OrchestratorDep) ->
         )
     except NoAgent as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    return handoff_out(handoff)
+    await deliver(orchestrator)
+    return handoff_out(await orchestrator.store.handoff(handoff.id) or handoff)
 
 
 @owner_only.post("/handoffs/dispatch")
 async def dispatch_handoffs(orchestrator: OrchestratorDep) -> list[HandoffOut]:
     """Give waiting handoffs to agents that are available now (e.g. a limit ran out)."""
-    return [handoff_out(h) for h in await dispatch_waiting(orchestrator.store)]
+    store = orchestrator.store
+    assigned = await dispatch_waiting(store)
+    await deliver(orchestrator)
+    return [handoff_out(await store.handoff(h.id) or h) for h in assigned]
 
 
 @owner_only.get("/handoffs/{handoff_id}")
@@ -1005,10 +1126,15 @@ async def handoff(handoff_id: str, orchestrator: OrchestratorDep) -> HandoffOut:
 
 
 class HandoffChange(BaseModel):
-    action: Literal["cancel", "reassign", "approve", "reject"]
+    action: Literal["cancel", "reassign", "approve", "reject", "answer"]
     agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
     # With approve or reject: what the agent should know, such as what to change in its plan.
     note: Reason | None = None
+    # With answer: the owner's reply to an outside agent's question.
+    answer: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+        | None
+    ) = None
 
 
 @owner_only.patch("/handoffs/{handoff_id}")
@@ -1027,13 +1153,54 @@ async def change_handoff(
             changed = await decide_approval(store, handoff_id, body.action == "approve", body.note)
             if changed is None:
                 raise HTTPException(status_code=409, detail="the handoff isn't waiting on a plan")
+        elif body.action == "answer":
+            if body.answer is None:
+                raise HTTPException(status_code=422, detail="send the answer")
+            settings = orchestrator.settings
+            tell = tell_owner(store, settings)
+            changed = await remote.answer(store, settings, handoff_id, body.answer, tell)
         else:
             changed = await reassign(store, handoff_id, body.agent_id, "reassigned by the owner")
     except NoAgent as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except remote.RemoteError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     if changed is None:
         raise HTTPException(status_code=409, detail="the handoff is already finished")
-    return handoff_out(changed)
+    await deliver(orchestrator)  # a cancelled or moved handoff's remote task is cancelled
+    return handoff_out(await store.handoff(handoff_id) or changed)
+
+
+@public.post("/a2a/push/{handoff_id}")
+async def a2a_push(
+    handoff_id: str, request: Request, orchestrator: OrchestratorDep
+) -> dict[str, str]:
+    """Where an outside agent pushes updates on a handoff Orin sent it (A2A push
+    notifications). Each handoff's sending has its own random token, checked in constant time;
+    a wrong token or handoff changes nothing, and a finished handoff answers 410."""
+    settings = orchestrator.settings
+    if settings.orin_public_demo:
+        raise HTTPException(status_code=404, detail="Not Found")
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > remote.MAX_PUSH_BYTES:
+        raise HTTPException(status_code=413, detail="the update is too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > remote.MAX_PUSH_BYTES:
+            raise HTTPException(status_code=413, detail="the update is too large")
+    store = orchestrator.store
+    result = await remote.receive_push(
+        store,
+        settings,
+        handoff_id,
+        request.headers.get(remote.PUSH_HEADER),
+        bytes(body),
+        tell_owner(store, settings),
+    )
+    if result.status != 200:
+        raise HTTPException(status_code=result.status, detail=result.detail)
+    return {"status": result.detail}
 
 
 MEMORY_LIMIT = 500
@@ -1496,6 +1663,7 @@ async def cron_jobs(request: Request, orchestrator: OrchestratorDep) -> dict[str
         raise HTTPException(status_code=401, detail="bad cron secret")
     await expire_and_tell(orchestrator.store, settings)  # handoffs past their deadline, too
     ran = await run_due_jobs(orchestrator)
+    await deliver(orchestrator)  # a job may have handed work to an outside agent
 
     async def send(text: str) -> bool:
         return await notify(settings, settings.redactor.text(text))

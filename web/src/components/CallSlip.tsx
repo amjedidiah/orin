@@ -13,10 +13,13 @@ type Props = {
   registerPlug?: (node: HTMLElement | null) => void
   onCancelHandoff?: (id: string) => void
   onDecideHandoff?: DecideHandoff
+  onAnswerHandoff?: AnswerHandoff
 }
 
 // Resolves once the decision has been sent, so the buttons stay disabled until then.
 type DecideHandoff = (id: string, approve: boolean, note: string) => void | Promise<void>
+// Resolves true once the answer reached the agent, so the box clears only then.
+type AnswerHandoff = (id: string, answer: string) => Promise<boolean>
 
 function nameOf(names: Map<string, Target>, id: string) {
   const known = names.get(id)?.name
@@ -34,7 +37,9 @@ function handoffLine(handoff: HandoffView, name: string): string {
     case 'open':
       return `Handed to ${name}. It picks this up the next time it checks Orin.`
     case 'picked_up':
-      return `${name} is working on it.`
+      return handoff.remote
+        ? `Sent to ${name}, an outside agent. Its task is ${handoff.remote.state.replace('_', ' ')}.`
+        : `${name} is working on it.`
     case 'done':
       return `${name} finished.`
     case 'cancelled':
@@ -45,7 +50,63 @@ function handoffLine(handoff: HandoffView, name: string): string {
       return `Stopped: ${name} went past this task's step or cost limit, so Orin took it back.`
     case 'awaiting_approval':
       return `${name} is waiting for your yes to its plan before it changes anything.`
+    case 'awaiting_input':
+      return `${name} needs an answer from you to go on.`
+    case 'failed':
+      return `Not done: ${name} reported the task failed or turned it down.`
   }
+}
+
+function Question({ handoff, onAnswer }: { handoff: HandoffView; onAnswer?: AnswerHandoff }) {
+  const [answer, setAnswer] = useState('')
+  const [sending, setSending] = useState(false)
+  const answerId = useId()
+  const question = handoff.remote?.question
+  if (handoff.status !== 'awaiting_input' || !question) return null
+
+  async function send() {
+    if (!onAnswer || !answer.trim()) return
+    setSending(true)
+    try {
+      if (await onAnswer(handoff.id, answer.trim())) setAnswer('')
+    } finally {
+      setSending(false)
+    }
+  }
+
+  return (
+    <div className="handoff-plan">
+      <p className="handoff-plan-list">
+        <strong>It asks (its words, not Orin's):</strong>
+      </p>
+      {/* Plain text on purpose: an outside agent's words never render as markup or links. */}
+      <p className="handoff-question">{question}</p>
+      {onAnswer && (
+        <form
+          className="handoff-decide"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void send()
+          }}
+        >
+          <label className="visually-hidden" htmlFor={answerId}>
+            Your answer
+          </label>
+          <input
+            id={answerId}
+            className="handoff-note"
+            placeholder="Your answer"
+            maxLength={4000}
+            value={answer}
+            onChange={(event) => setAnswer(event.target.value)}
+          />
+          <button type="submit" className="handoff-cancel" disabled={sending || !answer.trim()}>
+            Send answer
+          </button>
+        </form>
+      )}
+    </div>
+  )
 }
 
 function Breaches({ items, label }: { items: string[]; label: string }) {
@@ -155,11 +216,13 @@ function HandoffNote({
   name,
   onCancel,
   onDecide,
+  onAnswer,
 }: {
   handoff: HandoffView
   name: string
   onCancel?: (id: string) => void
   onDecide?: DecideHandoff
+  onAnswer?: AnswerHandoff
 }) {
   const unfinished = UNFINISHED.includes(handoff.status)
   return (
@@ -174,6 +237,7 @@ function HandoffNote({
         )}
       </p>
       <Plan handoff={handoff} onDecide={onDecide} />
+      <Question handoff={handoff} onAnswer={onAnswer} />
       {/* A finished result already lists its breaches, so the block only shows before then. */}
       {!handoff.result && (
         <Breaches items={handoff.breaches ?? []} label="Outside the role's guardrails" />
@@ -190,7 +254,14 @@ function HandoffNote({
   )
 }
 
-export function CallSlip({ turn, names, registerPlug, onCancelHandoff, onDecideHandoff }: Props) {
+export function CallSlip({
+  turn,
+  names,
+  registerPlug,
+  onCancelHandoff,
+  onDecideHandoff,
+  onAnswerHandoff,
+}: Props) {
   const headingId = useId()
   const route = turn.route
   const activeIndex = activeStepIndex(turn)
@@ -308,6 +379,7 @@ export function CallSlip({ turn, names, registerPlug, onCancelHandoff, onDecideH
                   name={names.get(step.target)?.name ?? step.handoff.name}
                   onCancel={onCancelHandoff}
                   onDecide={onDecideHandoff}
+                  onAnswer={onAnswerHandoff}
                 />
               )}
               {step.imageUrl && (

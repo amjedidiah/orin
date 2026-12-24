@@ -28,6 +28,18 @@ export type HandoffStatus =
   | 'timed_out'
   | 'over_budget'
   | 'awaiting_approval'
+  | 'awaiting_input'
+  | 'failed'
+
+/** A handoff sent to an outside agent over A2A: its remote task's state, and the question it
+ * asked when it waits for the owner's answer (the agent's own words, shown as plain text). */
+export type HandoffRemote = {
+  task_id: string
+  state: string
+  question: string | null
+  push: boolean
+  updated_at: string | null
+}
 
 /** The plan an agent sent for the owner's yes, and the decision once made. */
 export type HandoffApproval = {
@@ -50,6 +62,7 @@ export type HandoffView = {
   approval?: HandoffApproval | null
   /** What the finished work did outside the role's allowlists or the approved plan. */
   breaches?: string[]
+  remote?: HandoffRemote | null
 }
 
 /** GET /api/handoffs/{id}, the fields the board uses. */
@@ -60,6 +73,7 @@ export type HandoffDetail = {
   result: string | null
   approval?: HandoffApproval | null
   outcome?: { breaches?: string[] } | null
+  remote?: HandoffRemote | null
 }
 
 export type StepView = {
@@ -303,6 +317,10 @@ export type Agent = {
   rate_per_minute: number | null
   monthly_cap_usd: number | null
   spent_this_month: number
+  /** The credential an outside agent's card asks for ("Bearer token"), and when it was set;
+   * the credential itself is never sent back. */
+  credential: string | null
+  credential_at: string | null
 }
 
 export type ShareKey = 'memory' | 'profile' | 'conversations' | 'vault'

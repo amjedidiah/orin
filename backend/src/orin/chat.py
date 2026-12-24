@@ -9,7 +9,7 @@ from typing import Any
 
 from orin.availability import Availability, reason_for
 from orin.config import Settings
-from orin.db import Conversation, Store
+from orin.db import A2A_AGENT, Conversation, Store
 from orin.gateway import Gateway, ProviderError
 from orin.handoffs import NoAgent, agent_status, hand_off, utcnow
 from orin.memory import memory_block, memory_context
@@ -204,8 +204,13 @@ class Orchestrator:
         result.target = f"agent:{handoff.agent_id}"
         result.served_by = name
         result.handoff_id = handoff.id
+        opened = (
+            f"Handed to {name}, an outside agent. Orin sends it the task now."
+            if agent is not None and agent.kind == A2A_AGENT
+            else f"Handed to {name}. It picks this up the next time it checks Orin."
+        )
         result.output = {
-            "open": f"Handed to {name}. It picks this up the next time it checks Orin.",
+            "open": opened,
             "picked_up": f"Handed to {name}, which has already picked it up.",
             "waiting": "No agent is free right now; the first one to free up gets this.",
             "done": f"Handed to {name}, which has already finished it.",

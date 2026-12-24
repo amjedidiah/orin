@@ -258,7 +258,9 @@ async def test_an_outside_agent_is_added_with_the_strengths_the_owner_picked(
     assert agent["card_signed"] == "unsigned"
     assert agent["style"] == "Brief and formal."
     assert [s["name"] for s in agent["skills"]] == ["Literature search", "Summaries"]
-    assert agent["available"] is False  # Orin can't send it work yet
+    assert agent["available"] is False  # until the owner sets the token its card asks for
+    assert agent["credential"] == "Bearer token"
+    assert agent["credential_at"] is None
     stored = await orchestrator.store.agent(agent["id"])
     assert stored is not None
     assert stored.kind == A2A_AGENT

@@ -3,6 +3,7 @@ import {
   NotConfigured,
   RateLimited,
   Unauthorized,
+  answerHandoff,
   cancelHandoff,
   decideHandoff,
   createSession,
@@ -203,6 +204,22 @@ function App() {
       }
       // Usually the agent finished or another change won; the next poll shows which.
       setAnnouncement("Couldn't cancel: the agent may already have finished it.")
+    }
+  }
+
+  async function answer(id: string, text: string): Promise<boolean> {
+    try {
+      const detail = await answerHandoff(id, text)
+      setTurns((all) => applyHandoff(all, detail))
+      setAnnouncement('Answer sent.')
+      return true
+    } catch (error) {
+      if (error instanceof Unauthorized) {
+        setLock('locked')
+        return false
+      }
+      setAnnouncement("Couldn't send the answer: the agent may have moved on. The next check shows it.")
+      return false
     }
   }
 
@@ -445,6 +462,7 @@ function App() {
               onDecideHandoff={
                 replay ? undefined : (id, approve, note) => decide(id, approve, note)
               }
+              onAnswerHandoff={replay ? undefined : answer}
             />
           ))}
         </div>

@@ -626,3 +626,53 @@ async def test_agent_trust_limits_and_spend(store: PostgresStore):
     assert changed.shares("vault") and not changed.shares("profile")
     assert round(await store.agent_spend("atlas-1", "2000-01-01"), 2) == 0.75
     assert await store.agent_spend("atlas-1", "2999-01-01") == 0
+
+
+async def test_a_handoff_sent_over_a2a_keeps_its_remote_task(store: PostgresStore):
+    await store.create_agent("atlas-1", "Atlas", "h1", ["read", "write"], [])
+    await store.create_agent("codex", "Codex", "h2", ["read", "write"], [])
+    await store.update_agent("atlas-1", {"credential_at": "2026-12-24T10:00:00+00:00"})
+    await store.create_handoff("h1", "atlas-1", "task", "fits", [], limits={"timeout_minutes": 30})
+    remote = {"agent_id": "atlas-1", "assignment": 1, "state": "submitted", "question": None}
+
+    wrong = await store.start_remote("h1", "codex", 1, "t1", "c1", remote)
+    started = await store.start_remote("h1", "atlas-1", 1, "t1", "c1", remote)
+    again = await store.start_remote("h1", "atlas-1", 1, "t2", "c2", remote)
+    asked = {**remote, "state": "input_required", "question": "Which floor?"}
+    held = await store.hold_for_input("h1", 1, asked)
+    resumed = await store.resume_remote("h1", 1, {**asked, "question": None})
+    await store.save_remote("h1", {**remote, "state": "working"}, True)
+    open_ones = await store.open_remote_handoffs(10)
+    done = await store.complete_handoff(
+        "atlas-1", "h1", "result", 1, {"summary": "ok"}, held=True, statuses=("picked_up",)
+    )
+    await store.save_remote("h1", {**remote, "state": "completed"}, False)
+
+    assert wrong is None and again is None
+    assert started is not None and started.status == "picked_up"
+    assert (started.remote_task_id, started.remote_context_id) == ("t1", "c1")
+    assert held is not None and (held.status, held.deadline) == ("awaiting_input", None)
+    assert held.remote is not None and held.remote["question"] == "Which floor?"
+    assert resumed is not None and resumed.status == "picked_up" and resumed.deadline
+    assert [h.id for h in open_ones] == ["h1"]
+    assert open_ones[0].remote is not None and open_ones[0].remote["state"] == "working"
+    assert done is not None and done.status == "done"
+    assert await store.open_remote_handoffs(10) == []
+    agent = await store.agent("atlas-1")
+    assert agent is not None and agent.credential_at == "2026-12-24T10:00:00+00:00"
+
+
+async def test_a_remote_handoff_can_end_as_failed_from_a_hold(store: PostgresStore):
+    await store.create_agent("atlas-1", "Atlas", "h1", ["read", "write"], [])
+    await store.create_handoff("h1", "atlas-1", "task", "fits", [])
+    remote = {"agent_id": "atlas-1", "assignment": 1, "state": "submitted"}
+    await store.start_remote("h1", "atlas-1", 1, "t1", None, remote)
+    await store.hold_for_input("h1", 1, {**remote, "question": "?"})
+
+    refused = await store.take_back_handoff("h1", "failed", "it failed", 1)
+    failed = await store.take_back_handoff(
+        "h1", "failed", "it failed", 1, statuses=("picked_up", "awaiting_input")
+    )
+
+    assert refused is None  # by default only active handoffs are taken back
+    assert failed is not None and failed.status == "failed" and failed.assignment == 2

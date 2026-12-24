@@ -140,6 +140,11 @@ class Stub:
         if path == "/api/memory/profile" and method == "PUT":
             self.profile = json.loads(request.content)["profile"]
             return httpx.Response(200, json={"profile": self.profile, "facts": self.facts})
+        if path.endswith("/credential") and method in ("PUT", "DELETE"):
+            at = "2026-12-24T10:00:00+00:00" if method == "PUT" else None
+            return httpx.Response(200, json={"id": "atlas-1", "name": "Atlas", "credential_at": at})
+        if path == "/api/handoffs/h3" and method == "PATCH":
+            return httpx.Response(200, json={"id": "h3", "status": "picked_up"})
         if path.startswith("/api/agents/") and method == "PATCH":
             body = json.loads(request.content)
             agent = {
@@ -336,7 +341,7 @@ def test_status_lists_agents_and_open_handoffs(stub: Stub):
     assert "Codex" in result.stdout
     assert "fix the build" in result.stdout
     statuses = stub.requests[-1].url.params.get_list("status")
-    assert statuses == ["open", "picked_up", "waiting"]
+    assert statuses == ["open", "picked_up", "waiting", "awaiting_approval", "awaiting_input"]
 
 
 def test_login_checks_access_and_saves_a_private_config(
@@ -855,3 +860,28 @@ def test_held_notes_are_listed_accepted_and_rejected(stub: Stub):
     posts = [r.url.path for r in stub.requests if r.method == "POST"]
     assert posts == ["/api/memory/facts/f9/accept", "/api/memory/conversations/c9/reject"]
     assert unknown.exit_code == 1
+
+
+def test_answer_sends_the_owners_reply_to_an_outside_agent(stub: Stub):
+    result = runner.invoke(cli.app, ["answer", "h3", "The", "third", "floor"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(stub.requests[-1].content) == {
+        "action": "answer",
+        "answer": "The third floor",
+    }
+    assert "h3 is picked_up" in result.stderr
+
+
+def test_credential_is_typed_hidden_and_never_echoed(stub: Stub):
+    result = runner.invoke(cli.app, ["agents", "credential", "atlas-1"], input="sk-secret-1\n")
+    cleared = runner.invoke(cli.app, ["agents", "credential", "atlas-1", "--clear"])
+
+    assert result.exit_code == 0, result.output
+    assert stub.requests[0].method == "PUT"
+    assert json.loads(stub.requests[0].content) == {"value": "sk-secret-1"}
+    assert "sk-secret-1" not in result.output
+    assert "Saved Atlas's credential." in result.stderr
+    assert cleared.exit_code == 0, cleared.output
+    assert stub.requests[1].method == "DELETE"
+    assert "Forgot Atlas's credential." in cleared.stderr

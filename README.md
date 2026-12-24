@@ -46,6 +46,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Muse and dots read the CV over MCP (designed for, not yet tested)     | 5     | Planned |
 | Outside agents added from their A2A Agent Card, with an Agents panel  | 6     | Done    |
 | Trust levels: held writes, sharing rules, expiring tokens, agent limits | 6   | Done    |
+| Hand work to outside agents over A2A, with push updates and polling   | 6     | Done    |
 
 ## Run it locally
 
@@ -100,7 +101,7 @@ Orin reads the card over HTTPS, only from a host on a public address, at most 64
 
 A card is written by its publisher, so Orin never follows it and never passes it to the router. You pick the agent's strengths from the card's skill names and tags, or write your own, and only those reach the router, as with your own agents. A style note you write shows on the board and is never sent anywhere. **Check card again** reads the card once more; when it changed, the board shows what changed, and the card, endpoint and strengths you accepted stay until you accept the new one. Remove an outside agent with **Revoke**.
 
-Orin can't hand work to an outside agent yet, so it shows as unavailable on the board until handing work out over A2A lands. The API routes are `POST /api/agents/cards/preview`, `POST /api/agents` with `card_url`, `PATCH /api/agents/{id}`, `POST /api/agents/{id}/card/refresh` and `/card/accept`, and `DELETE /api/agents/{id}/card/pending`.
+The API routes are `POST /api/agents/cards/preview`, `POST /api/agents` with `card_url`, `PATCH /api/agents/{id}`, `POST /api/agents/{id}/card/refresh` and `/card/accept`, and `DELETE /api/agents/{id}/card/pending`.
 
 ### Trust levels and limits
 
@@ -114,6 +115,18 @@ An outside agent works behind a boundary both ways:
 - **It has limits.** 30 calls a minute and a $10 monthly spending cap to start, changed with `orin agents limits ID --per-minute N --monthly-cap N`. Going over the rate gets a clear tool error. Going over the cap marks the agent limited until the month ends, so its unfinished work moves on, and the board and Telegram say why. Spending is what agents report with each step (`cost_usd`), not a vendor's bill.
 
 Models now see who wrote each remembered fact (you, or the agent's name), so an agent's note never passes for yours.
+
+### Hand work to outside agents
+
+An agent added from its card takes handoffs like your own: the router can pick it (by the strengths you accepted), and `orin run --agent ID`, `/run` on Telegram, scheduled jobs and `POST /api/handoffs` can name it. The difference is delivery. Your own agents pull their work from Orin; Orin sends an outside agent its work over A2A.
+
+- **Its credential.** When the card asks for an API key or bearer token, set it in the Agents panel or with `orin agents credential ID` (typed without being shown). Orin needs `ORIN_ENCRYPTION_KEY` to keep it, stores it sealed, never logs it or sends it back, reseals it in `scripts/rotate_key.py`, and deletes it when you revoke the agent. Until it is set, the agent takes no work. An agent whose card only accepts sign-ins Orin can't do yet (OAuth, OpenID Connect, mutual TLS) stays unavailable.
+- **What it is sent.** The task, the role's setup, actions and limits as plain text, and remembered facts (and your profile) only when you shared them, marked as data. Secrets are redacted first. Orin calls only the endpoint you accepted, at an address it checks is public each time, with a short timeout. An agent that can't be reached sits out for 15 minutes, and the work Orin couldn't send it moves on.
+- **How Orin learns how it went.** Each send is non-blocking. When the card supports push and `ORIN_PUBLIC_URL` is an HTTPS address, the agent pushes updates to `POST /api/a2a/push/{handoff_id}` with a random token made for that handoff. A wrong token, or a token for another handoff, changes nothing, and a finished handoff answers 410 so the agent stops. Otherwise Orin checks the task whenever handoffs are read and on the cron route. (`a2a-sdk` 1.4 has no client-side receiver for pushes, so Orin reads them itself.)
+- **The board.** A sent handoff shows its remote task's state. Status messages become progress notes. When the agent asks a question, the handoff waits for you (its timer stops): the board shows the question as the agent's own words, in plain text, with an answer box (`orin answer HANDOFF_ID ...` from the terminal), and Telegram tells you. Completed finishes it, with text artifacts as the result and other artifacts listed by name and type, never fetched; failed, rejected and cancelled end it. Cancelling, moving, a timeout or going over a step limit cancels the remote task too.
+- **Its result is untrusted.** It joins history as the agent's, redacted and marked as data, and you see it at once, but models and other agents read it only after you accept it, like any outside agent's writes.
+
+Outside agents don't take work whose role needs a plan approved, since they can't send Orin one first. Streaming answers, fetching file artifacts and OAuth sign-in to agents aren't supported.
 
 ### Give agents roles
 
@@ -407,7 +420,7 @@ Every model Orin calls and every connected agent is a third party, so:
   then run the same script. After it succeeds, remove the old key and restart Orin with the new
   key. A process left running keeps the key it started with, so it could write with the old key
   or undo a Google connect or disconnect made meanwhile. The script also rotates the stored
-  Google Calendar, Gmail and Google Docs tokens. Old keys only read: with no `ORIN_ENCRYPTION_KEY`, nothing new is
+  Google Calendar, Gmail and Google Docs tokens, and outside agents' credentials. Old keys only read: with no `ORIN_ENCRYPTION_KEY`, nothing new is
   sealed and the health check says encryption is off. Keep the key safe: without it Orin can't read
   what it sealed. With meaning search on, the first seal and each rotation send facts,
   conversations and vault text to the embeddings provider again (Orin tracks each vector by its

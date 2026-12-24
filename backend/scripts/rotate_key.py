@@ -15,8 +15,9 @@ ORIN_OLD_ENCRYPTION_KEYS and restart Orin with the new key.
 Text written before a key was set is sealed too, and text the current key already sealed is left
 as it is, so running it twice is safe. The stored access of each connected Google product
 (Calendar, Gmail, Google Docs) moves to the new key too, so it keeps working once the old key is
-gone. Last, the database's storage is rewritten (SQLite: VACUUM; PostgreSQL: VACUUM FULL), so the
-text the rows held before sealing is gone from its active files. Copies made before then
+gone, and so does each outside agent's credential. Last, the database's storage is rewritten
+(SQLite: VACUUM; PostgreSQL: VACUUM FULL), so the text the rows held before sealing is gone from
+its active files. Copies made before then
 (backups, replicas, archived write-ahead logs, an old SQLite journal) still hold it: see "What
 stays private" in the README.
 """
@@ -24,7 +25,7 @@ stays private" in the README.
 import asyncio
 import sys
 
-from orin import calendar, gmail, google, google_docs
+from orin import calendar, gmail, google, google_docs, remote
 from orin.config import get_settings
 from orin.crypto import Cipher, Unreadable
 from orin.db import make_store
@@ -42,6 +43,7 @@ async def main() -> int:
         changed = await store.reseal()
         products = (calendar.PRODUCT, gmail.PRODUCT, google_docs.PRODUCT)
         resealed = [p.name for p in products if await google.reseal_token(p, store, settings)]
+        credentials = await remote.reseal_credentials(store, settings)
         await store.compact()
     except Unreadable as error:
         print(f"Stopped: {error}. Add the key that sealed it to ORIN_OLD_ENCRYPTION_KEYS.")
@@ -53,6 +55,8 @@ async def main() -> int:
     print(f"Sealed {changed} rows with the current key, and rewrote the database's storage.")
     for name in resealed:
         print(f"Sealed the {name} access with the current key.")
+    if credentials:
+        print(f"Sealed {credentials} outside agents' credentials with the current key.")
     return 0
 
 

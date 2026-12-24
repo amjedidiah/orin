@@ -256,6 +256,29 @@ def limits(
     _change(agent_id, changes, "Changed {name}'s limits.")
 
 
+@agents_app.command("credential")
+def credential(
+    agent_id: Annotated[str, typer.Argument(help="The outside agent's id")],
+    clear: Annotated[bool, typer.Option(help="Forget the credential instead")] = False,
+) -> None:
+    """Set the API key or token an outside agent's card asks for. It is typed without being
+    shown, stored sealed, and never shown again."""
+    ui = _ui()
+    with ui.client_for(config_file.load()) as client:
+        try:
+            if clear:
+                agent = client.clear_credential(agent_id)
+                ui.err.print(f"Forgot {agent['name']}'s credential.", markup=False)
+                return
+            value = typer.prompt("API key or token", hide_input=True).strip()
+            if not value:
+                raise ui.fail("Give the credential.")
+            agent = client.set_credential(agent_id, value)
+        except OrinError as error:
+            raise ui.fail(str(error)) from error
+    ui.err.print(f"Saved {agent['name']}'s credential.", markup=False)
+
+
 @agents_app.command("list")
 def list_connected() -> None:
     """The agents this machine connected, and the Orin each one works for."""

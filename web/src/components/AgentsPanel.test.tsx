@@ -55,6 +55,8 @@ const OWN: Agent = {
   rate_per_minute: null,
   monthly_cap_usd: null,
   spent_this_month: 0,
+  credential: null,
+  credential_at: null,
 }
 
 const OUTSIDE: Agent = {
@@ -64,7 +66,7 @@ const OUTSIDE: Agent = {
   role: null,
   kind: 'a2a',
   available: false,
-  reason: "an outside agent reached over A2A; Orin can't hand it work yet",
+  reason: 'waiting for the API key or token its card asks for',
   strengths: ['literature search'],
   style: 'Brief and formal.',
   card_url: CARD.url,
@@ -79,6 +81,8 @@ const OUTSIDE: Agent = {
   rate_per_minute: 30,
   monthly_cap_usd: 10,
   spent_this_month: 2.5,
+  credential: 'Bearer token',
+  credential_at: null,
 }
 
 type Reply = { status: number; body?: unknown }
@@ -118,7 +122,7 @@ it('lists own and outside agents with availability, role and card details', asyn
   expect(within(own).getByText(/Available · last seen/)).toBeInTheDocument()
   const outside = screen.getByRole('region', { name: 'Outside agents' })
   expect(within(outside).getByText(/outside, over A2A/)).toBeInTheDocument()
-  expect(within(outside).getByText(/Unavailable: an outside agent/)).toBeInTheDocument()
+  expect(within(outside).getByText(/Unavailable: waiting for the API key/)).toBeInTheDocument()
   expect(within(outside).getByText(/Signed, and the signature checks out/)).toBeInTheDocument()
   expect(within(outside).getByText('Style: Brief and formal.')).toBeInTheDocument()
   // Card text is shown as plain text, never as markup.
@@ -400,4 +404,43 @@ it('blocks a second action on an agent while one runs', async () => {
   expect(screen.getByRole('button', { name: 'Edit Atlas' })).toBeDisabled()
   release(new Response(JSON.stringify(OUTSIDE), { status: 200 }))
   await waitFor(() => expect(screen.getByRole('button', { name: 'Revoke Atlas' })).toBeEnabled())
+})
+
+it('takes the credential an outside agent asks for without ever showing it', async () => {
+  const saved: Agent = { ...OUTSIDE, available: true, reason: null, credential_at: '2026-12-24T11:00:00+00:00' }
+  const server = stub((method, path, body) => {
+    if (method === 'GET' && path === '/api/agents') return { status: 200, body: [OUTSIDE] }
+    if (method === 'PUT' && path === `/api/agents/${OUTSIDE.id}/credential`) {
+      expect(body).toEqual({ value: 'sk-test-1' })
+      return { status: 200, body: saved }
+    }
+  })
+  open()
+
+  expect(await screen.findByText(/Its card asks for a Bearer token: not set yet/)).toBeInTheDocument()
+  const field = screen.getByLabelText('Bearer token')
+  expect(field).toHaveAttribute('type', 'password')
+  await userEvent.type(field, 'sk-test-1')
+  await userEvent.click(screen.getByRole('button', { name: 'Save credential' }))
+
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent("Saved Atlas's credential."))
+  expect(screen.getByLabelText('Replace the Bearer token')).toHaveValue('')
+  expect(screen.queryByText('sk-test-1')).toBeNull()
+  expect(server).toHaveBeenCalledTimes(2)
+})
+
+it('forgets a credential and shows none for agents that need none', async () => {
+  const set: Agent = { ...OUTSIDE, credential_at: '2026-12-24T11:00:00+00:00' }
+  stub((method, path) => {
+    if (method === 'GET' && path === '/api/agents') return { status: 200, body: [set, OWN] }
+    if (method === 'DELETE' && path === `/api/agents/${OUTSIDE.id}/credential`) {
+      return { status: 200, body: { ...set, credential_at: null } }
+    }
+  })
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Forget it' }))
+
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent("Forgot Atlas's credential."))
+  expect(screen.getAllByRole('form', { name: /credential/ })).toHaveLength(1) // only Atlas asks
 })

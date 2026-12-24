@@ -37,8 +37,8 @@ err = Console(stderr=True, highlight=False)
 transport: httpx.BaseTransport | None = None
 POLL_SECONDS = 2.0
 
-FINISHED = ("done", "cancelled", "timed_out", "over_budget")
-OPEN = ("open", "picked_up", "waiting")
+FINISHED = ("done", "cancelled", "failed", "timed_out", "over_budget")
+OPEN = ("open", "picked_up", "waiting", "awaiting_approval", "awaiting_input")
 
 
 def fail(message: str) -> typer.Exit:
@@ -247,6 +247,11 @@ def _follow(client: OrinClient, handoff_id: str) -> dict[str, Any]:
         if handoff["status"] != status:
             status = handoff["status"]
             err.print(Text(status, style="bold"))
+            question = (handoff.get("remote") or {}).get("question")
+            if status == "awaiting_input" and question:
+                # The agent's own words: shown as plain text, never as markup.
+                err.print(Text(f"{handoff['agent_id']} asks: {question}"))
+                err.print(f"Answer with `orin answer {handoff_id} ...`, or cancel it on the board.")
         if status in FINISHED:
             return handoff
         time.sleep(POLL_SECONDS)
@@ -283,6 +288,23 @@ def run(
         out.print(finished["result"], markup=False)
     if finished["status"] != "done":
         raise typer.Exit(1)
+
+
+@app.command()
+def answer(
+    handoff_id: Annotated[str, typer.Argument(help="the handoff waiting for your answer")],
+    text: Annotated[list[str], typer.Argument(help="your answer to the agent's question")],
+) -> None:
+    """Answer an outside agent's question so it can go on with a handoff."""
+    reply = " ".join(text).strip()
+    if not reply:
+        raise fail("Give the answer.")
+    with client_for(config_file.load()) as client:
+        try:
+            handoff = client.answer_handoff(handoff_id, reply)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(Text(f"Sent. {handoff_id} is {handoff['status']}."))
 
 
 @app.command()

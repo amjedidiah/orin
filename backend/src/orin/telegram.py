@@ -12,6 +12,7 @@ from orin.chat import Orchestrator, Reply, gather_reply
 from orin.config import Settings
 from orin.db import UNFINISHED_HANDOFF, Handoff, Store
 from orin.handoffs import NoAgent, expire_overdue, hand_off, release_expired
+from orin.remote import Tell, sync
 from orin.voice import NotConfigured, VoiceError, speak, speech_configured, transcribe
 
 logger = logging.getLogger(__name__)
@@ -175,12 +176,42 @@ async def approval_needed(
     await notify(settings, settings.redactor.text(text), bot)
 
 
+async def question_asked(
+    store: Store, settings: Settings, handoff: Handoff, question: str, bot: Telegram | None = None
+) -> None:
+    """Tell the owner an outside agent asked something it needs answered to go on. The
+    question is the agent's own words, shown as written and never followed."""
+    agent = await store.agent(handoff.agent_id)
+    name = agent.name if agent else handoff.agent_id
+    task = handoff.task if len(handoff.task) <= 200 else handoff.task[:199] + "…"
+    shown = question if len(question) <= 1000 else question[:999] + "…"
+    text = (
+        f"{name} needs an answer to go on with: {task}\n\nIt asks (its words, not Orin's):\n"
+        f"{shown}\n\nAnswer it or cancel the task on the board."
+    )
+    await notify(settings, text, bot)
+
+
+def tell_owner(store: Store, settings: Settings) -> Tell:
+    """How outside agents' news reaches the owner: Telegram, when it's set up."""
+
+    async def finished(handoff: Handoff) -> None:
+        await handoff_finished(store, settings, handoff)
+
+    async def asked(handoff: Handoff, question: str) -> None:
+        await question_asked(store, settings, handoff, question)
+
+    return Tell(finished, asked)
+
+
 async def expire_and_tell(store: Store, settings: Settings) -> None:
     """Move on or take back handoffs past their deadline, and tell the owner of any that ended.
-    Work held by an agent whose token expired moves on too."""
+    Work held by an agent whose token expired moves on too. Then outside agents reached over
+    A2A get the handoffs assigned to them, and Orin checks on the tasks they are running."""
     await release_expired(store)
     for handoff in await expire_overdue(store):
         await handoff_finished(store, settings, handoff)
+    await sync(store, settings, tell_owner(store, settings))
 
 
 async def answer(orchestrator: Orchestrator, message: str, chat_id: int) -> Reply:
@@ -248,6 +279,7 @@ async def _command(orchestrator: Orchestrator, bot: Telegram, chat_id: int, text
             await bot.send_message(chat_id, f"No agent can take that: {error}.")
             return True
         await store.kv_set(handoff_key(handoff.id), str(chat_id))
+        await sync(store, orchestrator.settings, tell_owner(store, orchestrator.settings))
         agent = await store.agent(handoff.agent_id)
         who = agent.name if agent else "an agent"
         await bot.send_message(chat_id, f"Handed to {who}. I'll message you when it's done.")

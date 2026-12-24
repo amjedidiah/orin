@@ -645,8 +645,15 @@ details[open] > summary .summary-chevron {
   cursor: pointer;
 }
 
-.handoff[data-status='awaiting_approval'] .handoff-line {
+.handoff[data-status='awaiting_approval'] .handoff-line,
+.handoff[data-status='awaiting_input'] .handoff-line {
   font-weight: 600;
+}
+
+/* An outside agent's question: its own words, kept as written. */
+.handoff-question {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .handoff-plan,

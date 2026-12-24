@@ -7,11 +7,13 @@ import {
   acceptCard,
   addCardAgent,
   changeAgent,
+  clearCredential,
   fetchAgents,
   keepCard,
   previewCard,
   refreshCard,
   revokeAgent,
+  setCredential,
 } from '../api'
 import { otherHost, splitList, strengthChoices, trustLine } from '../agents'
 import type { Agent, AgentCard, AgentChange, CardSignature, ShareKey } from '../types'
@@ -432,6 +434,74 @@ function AddFromCard({
   )
 }
 
+function Credential({
+  agent,
+  busy,
+  onChange,
+}: {
+  agent: Agent
+  busy: boolean
+  onChange: (work: () => Promise<Agent>, done: string) => Promise<boolean>
+}) {
+  const [value, setValue] = useState('')
+  const inputId = `agent-${agent.id}-credential`
+  if (!agent.credential || agent.revoked) return null
+  const set = agent.credential_at
+    ? `set ${new Date(agent.credential_at).toLocaleDateString()}`
+    : 'not set yet, so it takes no work'
+
+  return (
+    <form
+      className="memory-form"
+      aria-label={`${agent.name}'s credential`}
+      onSubmit={(event) => {
+        event.preventDefault()
+        const credential = value.trim()
+        if (!credential) return
+        void onChange(
+          () => setCredential(agent.id, credential),
+          `Saved ${agent.name}'s credential.`,
+        ).then((saved) => {
+          if (saved) setValue('')
+        })
+      }}
+    >
+      <p className="fact-meta">
+        Its card asks for a {agent.credential}: {set}. Orin keeps it sealed and never shows it
+        again.
+      </p>
+      <label htmlFor={inputId} className="field-label">
+        {agent.credential_at ? `Replace the ${agent.credential}` : agent.credential}
+      </label>
+      <input
+        id={inputId}
+        type="password"
+        autoComplete="off"
+        maxLength={4000}
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+      />
+      <div className="memory-actions">
+        <button type="submit" className="text-button primary" disabled={busy || !value.trim()}>
+          Save credential
+        </button>
+        {agent.credential_at && (
+          <button
+            type="button"
+            className="text-button"
+            disabled={busy}
+            onClick={() =>
+              void onChange(() => clearCredential(agent.id), `Forgot ${agent.name}'s credential.`)
+            }
+          >
+            Forget it
+          </button>
+        )}
+      </div>
+    </form>
+  )
+}
+
 function AgentRow({
   agent,
   busy,
@@ -481,6 +551,7 @@ function AgentRow({
             {agent.card_signed ? SIGNATURE[agent.card_signed] : 'signature unknown'}
           </p>
           {agent.description && <p className="card-description">{agent.description}</p>}
+          <Credential agent={agent} busy={busy} onChange={onChange} />
         </>
       )}
       {agent.style && <p className="fact-meta">Style: {agent.style}</p>}

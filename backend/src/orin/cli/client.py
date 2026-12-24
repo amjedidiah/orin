@@ -134,6 +134,11 @@ class OrinClient:
     def handoff(self, handoff_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/handoffs/{handoff_id}")
 
+    def answer_handoff(self, handoff_id: str, answer: str) -> dict[str, Any]:
+        """Send the owner's answer to an outside agent's question."""
+        body = {"action": "answer", "answer": answer}
+        return self._request("PATCH", f"/api/handoffs/{handoff_id}", json=body)
+
     def handoffs(self, statuses: list[str]) -> list[dict[str, Any]]:
         return self._request("GET", "/api/handoffs", params=[("status", s) for s in statuses])
 
@@ -159,6 +164,14 @@ class OrinClient:
             "allow_other_host": allow_other_host,
         }
         return self._request("POST", "/api/agents", json=body)
+
+    def set_credential(self, agent_id: str, value: str) -> dict[str, Any]:
+        """Keep the API key or token an outside agent's card asks for (never shown again)."""
+        path = f"/api/agents/{agent_id}/credential"
+        return self._request("PUT", path, json={"value": value})
+
+    def clear_credential(self, agent_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/api/agents/{agent_id}/credential")
 
     def change_agent(self, agent_id: str, changes: dict[str, Any]) -> dict[str, Any]:
         """Change what the owner sets on an agent; fields left out stay as they are."""

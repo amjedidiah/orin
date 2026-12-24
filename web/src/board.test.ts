@@ -127,3 +127,33 @@ it('folds a plan and breaches into the handoff, and counts a held one as unfinis
   expect(same).toBe(held)
   expect(done[0].steps[0].handoff?.breaches).toEqual(["changed .env, outside the role's allowed paths"])
 })
+
+it("folds an outside agent's question into the handoff and keeps polling it", () => {
+  const remote = {
+    task_id: 't1',
+    state: 'input_required',
+    question: 'Which floor?',
+    push: false,
+    updated_at: null,
+  }
+  const turns = [handedOff()]
+
+  const held = applyHandoff(turns, {
+    id: 'h1',
+    agent_id: 'codex',
+    status: 'awaiting_input',
+    result: null,
+    remote,
+  })
+  const same = applyHandoff(held, {
+    id: 'h1',
+    agent_id: 'codex',
+    status: 'awaiting_input',
+    result: null,
+    remote: { ...remote },
+  })
+
+  expect(held[0].steps[0].handoff?.remote?.question).toBe('Which floor?')
+  expect(same).toBe(held)
+  expect(unfinishedHandoffIds(held)).toEqual(['h1'])
+})

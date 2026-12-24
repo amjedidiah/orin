@@ -95,6 +95,16 @@ export async function cancelHandoff(id: string): Promise<HandoffDetail> {
   return response.json()
 }
 
+/** The owner's answer to the question an outside agent is waiting on. */
+export async function answerHandoff(id: string, answer: string): Promise<HandoffDetail> {
+  const response = await request(`/handoffs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ action: 'answer', answer }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
 /** The owner's yes or no to the plan an agent is waiting on. */
 export async function decideHandoff(
   id: string,
@@ -369,6 +379,23 @@ export async function acceptCard(id: string, sha256: string, allowOtherHost: boo
 export async function keepCard(id: string): Promise<Agent> {
   const path = `/agents/${encodeURIComponent(id)}/card/pending`
   return (await request(path, { method: 'DELETE' }, true)).json()
+}
+
+/** Keep the API key or token an outside agent's card asks for; it is never sent back. */
+export async function setCredential(id: string, value: string): Promise<Agent> {
+  const response = await request(`/agents/${encodeURIComponent(id)}/credential`, {
+    method: 'PUT',
+    body: JSON.stringify({ value }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
+export async function clearCredential(id: string): Promise<Agent> {
+  const response = await request(`/agents/${encodeURIComponent(id)}/credential`, {
+    method: 'DELETE',
+  })
+  return response.json()
 }
 
 export async function revokeAgent(id: string): Promise<Agent> {

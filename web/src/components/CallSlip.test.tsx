@@ -266,3 +266,66 @@ it('says when the owner rejected a plan', () => {
   expect(screen.getByText(/You rejected its plan: Smaller change, please/)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
 })
+
+const REMOTE: HandoffView = {
+  ...HANDOFF,
+  agentId: 'atlas-1',
+  name: 'Atlas',
+  status: 'picked_up',
+  remote: { task_id: 't1', state: 'working', question: null, push: true, updated_at: null },
+}
+
+it("says a task went to an outside agent, with its remote task's state", () => {
+  render(<CallSlip turn={turnWith({ handoff: REMOTE })} names={new Map()} />)
+
+  expect(screen.getByRole('status')).toHaveTextContent(
+    'Sent to Atlas, an outside agent. Its task is working.',
+  )
+})
+
+it("shows an outside agent's question as plain text and sends the owner's answer", async () => {
+  const onAnswer = vi.fn(async () => true)
+  const question = 'Which floor? [click](https://attacker.example) **now**'
+  const handoff: HandoffView = {
+    ...REMOTE,
+    status: 'awaiting_input',
+    remote: { ...REMOTE.remote!, state: 'input_required', question },
+  }
+
+  render(
+    <CallSlip turn={turnWith({ handoff })} names={new Map()} onAnswerHandoff={onAnswer} />,
+  )
+  expect(screen.getByRole('button', { name: 'Send answer' })).toBeDisabled()
+  await userEvent.type(screen.getByLabelText('Your answer'), 'The third floor')
+  await userEvent.click(screen.getByRole('button', { name: 'Send answer' }))
+
+  expect(screen.getByRole('status')).toHaveTextContent('Atlas needs an answer from you to go on.')
+  expect(screen.getByText(question)).toBeInTheDocument() // as written: no link, no bold
+  expect(screen.queryByRole('link')).toBeNull()
+  expect(onAnswer).toHaveBeenCalledWith('h1', 'The third floor')
+  expect(screen.getByLabelText('Your answer')).toHaveValue('')
+})
+
+it('keeps the answer when it could not be sent', async () => {
+  const onAnswer = vi.fn(async () => false)
+  const handoff: HandoffView = {
+    ...REMOTE,
+    status: 'awaiting_input',
+    remote: { ...REMOTE.remote!, state: 'input_required', question: 'Which floor?' },
+  }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onAnswerHandoff={onAnswer} />)
+  await userEvent.type(screen.getByLabelText('Your answer'), 'Third')
+  await userEvent.click(screen.getByRole('button', { name: 'Send answer' }))
+
+  expect(screen.getByLabelText('Your answer')).toHaveValue('Third')
+})
+
+it('says when an outside agent reported the task failed, with nothing left to cancel', () => {
+  const handoff: HandoffView = { ...REMOTE, status: 'failed' }
+
+  render(<CallSlip turn={turnWith({ handoff })} names={new Map()} onCancelHandoff={vi.fn()} />)
+
+  expect(screen.getByRole('status')).toHaveTextContent('Not done: Atlas reported the task failed')
+  expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+})

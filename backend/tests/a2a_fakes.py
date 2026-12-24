@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from google.protobuf.json_format import MessageToDict
 from jwt.algorithms import ECAlgorithm
 
-from orin import agent_cards
+from orin import agent_cards, remote
 
 CARD_URL = "https://atlas.example/.well-known/agent-card.json"
 KEYS_URL = "https://atlas.example/keys.json"
@@ -120,9 +120,91 @@ def web(monkeypatch: pytest.MonkeyPatch) -> FakeWeb:
     fake = FakeWeb()
     monkeypatch.setattr(agent_cards, "http_client", fake.client)
     monkeypatch.setattr(agent_cards, "resolve", fake.resolve)
+    monkeypatch.setattr(remote, "transport", lambda: httpx.MockTransport(fake.handle))
     fake.serve(CARD_URL, card_json())
     return fake
 
 
 def dumps(raw: dict[str, Any]) -> str:
     return json.dumps(raw)
+
+
+ENDPOINT = "https://atlas.example/a2a"
+
+
+def rpc_result(body: dict[str, Any], result: Any) -> httpx.Response:
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+
+def rpc_error(body: dict[str, Any], code: int, message: str) -> httpx.Response:
+    error = {"code": code, "message": message}
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": error})
+
+
+class FakeAgent:
+    """A made-up A2A agent answering JSON-RPC at its endpoint: it keeps the tasks it was sent,
+    and a test moves them along with `set`."""
+
+    def __init__(self, web: FakeWeb, endpoint: str = ENDPOINT) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.headers: list[httpx.Headers] = []
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.first_state = "TASK_STATE_SUBMITTED"
+        # Answer the next SendMessage with a plain message instead of a task.
+        self.reply_with_message: str | None = None
+        self.down = False
+        web.serve(endpoint, self.handle)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            return httpx.Response(503)
+        body = json.loads(request.content)
+        self.calls.append(body)
+        self.headers.append(request.headers)
+        method, params = body["method"], body.get("params", {})
+        if method == "SendMessage":
+            message = params["message"]
+            if message.get("taskId"):
+                task = self.tasks[message["taskId"]]
+                task["status"] = {"state": "TASK_STATE_WORKING"}
+                return rpc_result(body, {"task": copy.deepcopy(task)})
+            if self.reply_with_message is not None:
+                text, self.reply_with_message = self.reply_with_message, None
+                reply = {"messageId": "r1", "role": "ROLE_AGENT", "parts": [{"text": text}]}
+                return rpc_result(body, {"message": reply})
+            task_id = f"task-{len(self.tasks) + 1}"
+            task = {
+                "id": task_id,
+                "contextId": f"ctx-{task_id}",
+                "status": {"state": self.first_state},
+            }
+            self.tasks[task_id] = task
+            return rpc_result(body, {"task": copy.deepcopy(task)})
+        task = self.tasks.get(params.get("id", ""))
+        if task is None:
+            return rpc_error(body, -32001, "task not found")
+        if method == "GetTask":
+            return rpc_result(body, copy.deepcopy(task))
+        if method == "CancelTask":
+            task["status"] = {"state": "TASK_STATE_CANCELED"}
+            return rpc_result(body, copy.deepcopy(task))
+        return rpc_error(body, -32601, "method not found")
+
+    def set(
+        self,
+        task_id: str,
+        state: str,
+        text: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        task = self.tasks[task_id]
+        status: dict[str, Any] = {"state": f"TASK_STATE_{state.upper()}"}
+        if text is not None:
+            status["message"] = {"messageId": "s1", "role": "ROLE_AGENT", "parts": [{"text": text}]}
+        task["status"] = status
+        if artifacts is not None:
+            task["artifacts"] = artifacts
+        return copy.deepcopy(task)
+
+    def sent(self, method: str) -> list[dict[str, Any]]:
+        return [call["params"] for call in self.calls if call["method"] == method]

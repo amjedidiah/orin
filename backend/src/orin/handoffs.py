@@ -11,17 +11,24 @@ taken back as timed out; one past its step or cost limit is taken back as over b
 
 A role that needs approval holds each handoff once its agent sends a plan, until the owner
 approves or rejects it; either way the handoff goes back to the agent with the decision.
+
+An outside agent reached over A2A (see `orin.remote`) takes work like any other, except work
+whose role needs approval: it can't send Orin a plan first. Its card may ask for a credential,
+and it takes no work until the owner has set one.
 """
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from orin.card_text import UnsupportedSignIn, credential_scheme
 from orin.db import (
     A2A_AGENT,
     ACTIVE_HANDOFF,
     AWAITING_APPROVAL,
+    AWAITING_INPUT,
     OVER_BUDGET,
     TIMED_OUT,
     UNFINISHED_HANDOFF,
@@ -37,9 +44,9 @@ from orin.trust import expired, month_window
 
 # How long an agent stays limited when the report gives no reset time.
 DEFAULT_LIMIT = timedelta(hours=1)
-# A held handoff moves on too when its agent goes; its plan is dropped and the next agent
-# sends its own.
-MOVABLE = (*ACTIVE_HANDOFF, AWAITING_APPROVAL)
+# A held handoff moves on too when its agent goes; its plan (or its question) is dropped and
+# the next agent starts afresh.
+MOVABLE = (*ACTIVE_HANDOFF, AWAITING_APPROVAL, AWAITING_INPUT)
 # Bounds on one call's work: re-routes of a single handoff, waiting handoffs dispatched.
 MAX_MOVES = 5
 DISPATCH_BATCH = 100
@@ -59,15 +66,27 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-# Why an A2A agent can't take work yet: Orin doesn't send handoffs over A2A (see #65).
-NO_A2A_SENDING = "an outside agent reached over A2A; Orin can't hand it work yet"
+NEEDS_CREDENTIAL = "waiting for the API key or token its card asks for"
+
+
+def sign_in_blocker(agent: Agent) -> str | None:
+    """Why Orin can't sign in to an A2A agent yet; None when it can (or needn't)."""
+    if agent.kind != A2A_AGENT:
+        return None
+    try:
+        scheme = credential_scheme(json.loads(agent.card or "{}"))
+    except UnsupportedSignIn as error:
+        return str(error)
+    if scheme is not None and agent.credential_at is None:
+        return NEEDS_CREDENTIAL
+    return None
 
 
 def agent_status(agent: Agent, at: datetime) -> AgentStatus:
     if agent.revoked_at is not None:
         return AgentStatus(False, "revoked")
-    if agent.kind == A2A_AGENT:
-        return AgentStatus(False, NO_A2A_SENDING)
+    if blocker := sign_in_blocker(agent):
+        return AgentStatus(False, blocker)
     if expired(agent.expires_at, at):
         return AgentStatus(False, "its token expired")
     if not agent.subscribed:
@@ -82,6 +101,22 @@ def agent_status(agent: Agent, at: datetime) -> AgentStatus:
     return AgentStatus(True)
 
 
+def takes(agent: Agent, role: str | None, roles: dict[str, Role]) -> bool:
+    """Whether the agent may take work of `role`: it fits the role, and an A2A agent (which
+    can't send a plan) isn't given work whose role needs the owner's approval of one."""
+    if not fits(agent, role):
+        return False
+    if agent.kind != A2A_AGENT:
+        return True
+    return not limits_for(roles, role or agent.role).get("needs_approval")
+
+
+def refusal(agent: Agent, role: str | None) -> str:
+    if not fits(agent, role):
+        return f"{agent.id} takes {agent.role} work, not {role}"
+    return f"{agent.id} is reached over A2A and can't send a plan, which {role} work needs approved"
+
+
 async def pick_agent(
     store: Store,
     at: datetime,
@@ -94,7 +129,9 @@ async def pick_agent(
     candidates = [
         agent
         for agent in await store.list_agents()
-        if agent.id not in exclude and fits(agent, role) and agent_status(agent, at).available
+        if agent.id not in exclude
+        and takes(agent, role, roles)
+        and agent_status(agent, at).available
     ]
     # sorted() is stable, so each group keeps the order the agents were connected in.
     ranked = sorted(candidates, key=lambda agent: rank(agent, role, roles))
@@ -173,8 +210,8 @@ async def hand_off(
     roles = await load_roles(store)
     if agent_id is not None:
         agent = await available_agent(store, agent_id, at)
-        if not fits(agent, role):
-            raise NoAgent(f"{agent_id} takes {agent.role} work, not {role}")
+        if not takes(agent, role, roles):
+            raise NoAgent(refusal(agent, role))
         role = role or agent.role
     else:
         agent = await pick_agent(store, at, role=role, roles=roles)
@@ -187,7 +224,8 @@ async def hand_off(
         )
         return await settle(store, created, at)
     holder = next(
-        (a for a in await store.list_agents() if a.revoked_at is None and fits(a, role)), None
+        (a for a in await store.list_agents() if a.revoked_at is None and takes(a, role, roles)),
+        None,
     )
     if holder is None:
         raise NoAgent(f"no {role} agent is connected" if role else "no agents are connected")
@@ -209,8 +247,8 @@ async def reassign(
     roles = await load_roles(store)
     if agent_id is not None:
         agent = await available_agent(store, agent_id, at)
-        if not fits(agent, handoff.role):
-            raise NoAgent(f"{agent_id} takes {agent.role} work, not {handoff.role}")
+        if not takes(agent, handoff.role, roles):
+            raise NoAgent(refusal(agent, handoff.role))
     else:
         # A waiting handoff only keeps its last agent's id; that agent may be free again.
         skip = frozenset() if handoff.status == WAITING else frozenset({handoff.agent_id})

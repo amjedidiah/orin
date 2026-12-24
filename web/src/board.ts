@@ -8,7 +8,13 @@ export const TOOL_NAMES: Record<string, string> = {
   'tool:calendar': 'Google Calendar',
   'tool:job_search': 'Job search',
 }
-export const UNFINISHED: HandoffStatus[] = ['open', 'picked_up', 'waiting', 'awaiting_approval']
+export const UNFINISHED: HandoffStatus[] = [
+  'open',
+  'picked_up',
+  'waiting',
+  'awaiting_approval',
+  'awaiting_input',
+]
 
 function emptyStep(target: string): StepView {
   return {
@@ -127,7 +133,9 @@ export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
     if (!handoff) return turn
     const approval = detail.approval ?? null
     const breaches = detail.outcome?.breaches ?? []
+    const remote = detail.remote ?? null
     if (
+      JSON.stringify(handoff.remote ?? null) === JSON.stringify(remote) &&
       handoff.status === detail.status &&
       handoff.result === detail.result &&
       handoff.agentId === detail.agent_id &&
@@ -152,6 +160,7 @@ export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
         result: detail.result,
         approval,
         breaches,
+        remote,
       },
     }))
   })

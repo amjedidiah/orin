@@ -1,10 +1,17 @@
 import { Bot, ChevronRight, CircleAlert, Plug, Repeat2, ShieldAlert } from 'lucide-react'
 import { Fragment, useId, useState } from 'react'
-import { AGENT_PREFIX, ROLE_PREFIX, TOOL_NAMES, UNFINISHED, activeStepIndex } from '../board'
+import {
+  AGENT_PREFIX,
+  RATEABLE,
+  ROLE_PREFIX,
+  TOOL_NAMES,
+  UNFINISHED,
+  activeStepIndex,
+} from '../board'
 import { exchangeMarkdown, replyMarkdown } from '../copy'
 import { AnswerMarkdown } from './AnswerMarkdown'
 import { CopyButton } from './CopyButton'
-import type { HandoffView, Target, Turn } from '../types'
+import type { HandoffRating, HandoffView, Target, Turn } from '../types'
 
 
 type Props = {
@@ -14,7 +21,10 @@ type Props = {
   onCancelHandoff?: (id: string) => void
   onDecideHandoff?: DecideHandoff
   onAnswerHandoff?: AnswerHandoff
+  onRateHandoff?: RateHandoff
 }
+
+type RateHandoff = (id: string, rating: HandoffRating) => void | Promise<void>
 
 // Resolves once the decision has been sent, so the buttons stay disabled until then.
 type DecideHandoff = (id: string, approve: boolean, note: string) => void | Promise<void>
@@ -55,6 +65,48 @@ function handoffLine(handoff: HandoffView, name: string): string {
     case 'failed':
       return `Not done: ${name} reported the task failed or turned it down.`
   }
+}
+
+function Rating({
+  handoff,
+  name,
+  onRate,
+}: {
+  handoff: HandoffView
+  name: string
+  onRate?: RateHandoff
+}) {
+  const [sending, setSending] = useState(false)
+  if (!RATEABLE.includes(handoff.status) || (!onRate && !handoff.rating)) return null
+
+  async function rate(rating: HandoffRating) {
+    if (!onRate) return
+    setSending(true)
+    try {
+      await onRate(handoff.id, rating)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  return (
+    <div className="handoff-rating" role="group" aria-label={`Rate ${name}'s work`}>
+      <span>{handoff.rating ? `You rated it ${handoff.rating}.` : 'How was it?'}</span>
+      {onRate &&
+        (['good', 'poor'] as const).map((rating) => (
+          <button
+            key={rating}
+            type="button"
+            className="handoff-cancel"
+            aria-pressed={handoff.rating === rating}
+            disabled={sending}
+            onClick={() => void rate(rating)}
+          >
+            {rating === 'good' ? 'Good' : 'Poor'}
+          </button>
+        ))}
+    </div>
+  )
 }
 
 function Question({ handoff, onAnswer }: { handoff: HandoffView; onAnswer?: AnswerHandoff }) {
@@ -217,12 +269,14 @@ function HandoffNote({
   onCancel,
   onDecide,
   onAnswer,
+  onRate,
 }: {
   handoff: HandoffView
   name: string
   onCancel?: (id: string) => void
   onDecide?: DecideHandoff
   onAnswer?: AnswerHandoff
+  onRate?: RateHandoff
 }) {
   const unfinished = UNFINISHED.includes(handoff.status)
   return (
@@ -250,6 +304,7 @@ function HandoffNote({
           </div>
         </>
       )}
+      <Rating handoff={handoff} name={name} onRate={onRate} />
     </div>
   )
 }
@@ -261,6 +316,7 @@ export function CallSlip({
   onCancelHandoff,
   onDecideHandoff,
   onAnswerHandoff,
+  onRateHandoff,
 }: Props) {
   const headingId = useId()
   const route = turn.route
@@ -380,6 +436,7 @@ export function CallSlip({
                   onCancel={onCancelHandoff}
                   onDecide={onDecideHandoff}
                   onAnswer={onAnswerHandoff}
+                  onRate={onRateHandoff}
                 />
               )}
               {step.imageUrl && (

@@ -115,6 +115,9 @@ export function turnFromHistory(conversation: StoredConversation): Turn {
   }
 }
 
+/** Finished work the owner can rate: an agent ended it, or Orin took it back from one. */
+export const RATEABLE: HandoffStatus[] = ['done', 'failed', 'timed_out', 'over_budget']
+
 /** Handoffs still waiting for an agent's answer, oldest turn first. */
 export function unfinishedHandoffIds(turns: Turn[]): string[] {
   return turns.flatMap((turn) =>
@@ -134,7 +137,9 @@ export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
     const approval = detail.approval ?? null
     const breaches = detail.outcome?.breaches ?? []
     const remote = detail.remote ?? null
+    const rating = detail.rating ?? null
     if (
+      (handoff.rating ?? null) === rating &&
       JSON.stringify(handoff.remote ?? null) === JSON.stringify(remote) &&
       handoff.status === detail.status &&
       handoff.result === detail.result &&
@@ -161,6 +166,7 @@ export function applyHandoff(turns: Turn[], detail: HandoffDetail): Turn[] {
         approval,
         breaches,
         remote,
+        rating,
       },
     }))
   })

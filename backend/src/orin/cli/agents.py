@@ -256,6 +256,48 @@ def limits(
     _change(agent_id, changes, "Changed {name}'s limits.")
 
 
+@agents_app.command("show")
+def show(
+    agent_id: Annotated[str, typer.Argument(help="The agent's id")],
+    limit: Annotated[int, typer.Option(help="How much recent activity to show")] = 20,
+) -> None:
+    """Show an agent's track record over the last 90 days and its recent activity."""
+    ui = _ui()
+    with ui.client_for(config_file.load()) as client:
+        try:
+            agent = next((a for a in client.agents() if a["id"] == agent_id), None)
+            if agent is None:
+                raise ui.fail(f"No agent {agent_id}.")
+            recent = client.agent_activity(agent_id, limit)
+        except OrinError as error:
+            raise ui.fail(str(error)) from error
+    record = agent.get("record") or {}
+    state = "available" if agent["available"] else (agent["reason"] or "unavailable")
+    out = ui.out
+    out.print(f"{agent['name']} ({agent['id']}): {state}", markup=False)
+    days = record.get("window_days", 90)
+    out.print(f"Last {days} days: {record.get('summary', 'no record')}", markup=False)
+    extras = []
+    if record.get("median_minutes") is not None:
+        extras.append(f"median {record['median_minutes']} minutes to finish")
+    if record.get("total_cost_usd"):
+        extras.append(f"${record['total_cost_usd']:.2f} spent")
+    for key, words in (
+        ("cancelled", "cancelled"),
+        ("breaches", "outside its guardrails"),
+        ("plans_rejected", "plans rejected"),
+    ):
+        if record.get(key):
+            extras.append(f"{record[key]} {words}")
+    if extras:
+        out.print("; ".join(extras), markup=False)
+    if agent.get("flag"):
+        out.print(f"Flagged: {agent['flag']}", markup=False)
+    out.print("Recent activity:" if recent["items"] else "No activity yet.", markup=False)
+    for item in recent["items"]:
+        out.print(f"  {item['created_at']}  {item['text']}", markup=False)
+
+
 @agents_app.command("credential")
 def credential(
     agent_id: Annotated[str, typer.Argument(help="The outside agent's id")],

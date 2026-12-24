@@ -711,6 +711,13 @@ async def receive_push(
         update = ParseDict(json.loads(body), pb.StreamResponse(), ignore_unknown_fields=True)
     except (ValueError, ParseError):
         return PushResult(400, "the update isn't an A2A StreamResponse")
+    kind = update.WhichOneof("payload") or "unknown"
+    pushed = update.task.status.state if kind == "task" else update.status_update.status.state
+    await store.append_event(
+        "a2a_push",
+        handoff.agent_id,
+        {"handoff_id": handoff.id, "kind": kind, "state": state_name(pushed) if pushed else None},
+    )
     task: pb.Task | None = None
     if update.HasField("task"):
         task = update.task

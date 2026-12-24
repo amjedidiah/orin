@@ -28,7 +28,7 @@ from orin.jobs import (
     update_job,
 )
 from orin.main import app
-from orin.telegram import Telegram, handoff_finished, handoff_key
+from orin.telegram import Telegram, handoff_finished, handoff_key, rate_hint
 
 SECRET = "synthetic-cron-secret"
 CREATED = datetime(2026, 12, 1, tzinfo=UTC)
@@ -278,7 +278,9 @@ async def test_a_telegram_job_for_an_agent_sends_one_message_once_it_finishes(
     assert done is not None
     await handoff_finished(store, orchestrator.settings, done)
     await handoff_finished(store, orchestrator.settings, done)
-    assert sent == ["Done: Summarize my open pull requests\n\nTwo PRs need you"]
+    assert sent == [
+        "Done: Summarize my open pull requests\n\nTwo PRs need you" + rate_hint(run.handoff_id)
+    ]
 
 
 async def test_a_telegram_job_whose_agent_is_missing_says_so_at_once(

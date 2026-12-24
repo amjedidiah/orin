@@ -134,6 +134,16 @@ class OrinClient:
     def handoff(self, handoff_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/handoffs/{handoff_id}")
 
+    def rate_handoff(self, handoff_id: str, rating: str, note: str | None) -> dict[str, Any]:
+        """The owner's good or poor for an agent's finished work."""
+        body: dict[str, Any] = {"action": "rate", "rating": rating}
+        if note:
+            body["note"] = note
+        return self._request("PATCH", f"/api/handoffs/{handoff_id}", json=body)
+
+    def agent_activity(self, agent_id: str, limit: int = 20) -> dict[str, Any]:
+        return self._request("GET", f"/api/agents/{agent_id}/activity", params={"limit": limit})
+
     def answer_handoff(self, handoff_id: str, answer: str) -> dict[str, Any]:
         """Send the owner's answer to an outside agent's question."""
         body = {"action": "answer", "answer": answer}

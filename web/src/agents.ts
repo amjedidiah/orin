@@ -21,6 +21,17 @@ export function otherHost(card: AgentCard): boolean {
 }
 
 /** An agent's trust, what it may read and its limits, in one line. */
+/** The track record in a line: Orin's counts, the median time and the cost. */
+export function recordLine(agent: Agent): string {
+  const record = agent.record
+  const parts = [`Last ${record.window_days} days: ${record.summary}`]
+  if (record.median_minutes !== null) parts.push(`median ${record.median_minutes} min to finish`)
+  if (record.total_cost_usd > 0) parts.push(`$${record.total_cost_usd.toFixed(2)} spent`)
+  if (record.breaches > 0) parts.push(`${record.breaches} outside its guardrails`)
+  if (record.plans_rejected > 0) parts.push(`${record.plans_rejected} plans rejected`)
+  return parts.join(' · ')
+}
+
 export function trustLine(agent: Agent): string {
   const parts = [agent.trust === 'outside' ? 'Outside' : 'Your own, trusted like you']
   if (agent.trust === 'outside') {

@@ -143,6 +143,15 @@ class Stub:
         if path.endswith("/credential") and method in ("PUT", "DELETE"):
             at = "2026-12-24T10:00:00+00:00" if method == "PUT" else None
             return httpx.Response(200, json={"id": "atlas-1", "name": "Atlas", "credential_at": at})
+        if path == "/api/agents/codex/activity":
+            item = {
+                "cursor": 9,
+                "kind": "mcp_call",
+                "created_at": "2026-12-24T10:00",
+                "text": "Called whats_new",
+                "handoff_id": None,
+            }
+            return httpx.Response(200, json={"items": [item], "next": None})
         if path == "/api/handoffs/h3" and method == "PATCH":
             return httpx.Response(200, json={"id": "h3", "status": "picked_up"})
         if path.startswith("/api/agents/") and method == "PATCH":
@@ -193,6 +202,14 @@ class Stub:
                         "available": True,
                         "reason": None,
                         "last_seen_at": None,
+                        "record": {
+                            "summary": "4 done, 3 rated poor",
+                            "window_days": 90,
+                            "median_minutes": 12.5,
+                            "total_cost_usd": 1.25,
+                            "breaches": 1,
+                        },
+                        "flag": "3 poor outcomes in a row. Consider pausing it.",
                     }
                 ],
             )
@@ -885,3 +902,31 @@ def test_credential_is_typed_hidden_and_never_echoed(stub: Stub):
     assert cleared.exit_code == 0, cleared.output
     assert stub.requests[1].method == "DELETE"
     assert "Forgot Atlas's credential." in cleared.stderr
+
+
+def test_rate_sends_the_owners_view_of_finished_work(stub: Stub):
+    result = runner.invoke(cli.app, ["rate", "h3", "poor", "too", "slow"])
+    wrong = runner.invoke(cli.app, ["rate", "h3", "meh"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(stub.requests[-1].content) == {
+        "action": "rate",
+        "rating": "poor",
+        "note": "too slow",
+    }
+    assert wrong.exit_code == 1
+    assert "good` or `poor" in wrong.stderr
+
+
+def test_agents_show_prints_the_record_and_recent_activity(stub: Stub):
+    result = runner.invoke(cli.app, ["agents", "show", "codex"])
+    missing = runner.invoke(cli.app, ["agents", "show", "nope"])
+
+    assert result.exit_code == 0, result.output
+    assert "Codex (codex): available" in result.stdout
+    assert "Last 90 days: 4 done, 3 rated poor" in result.stdout
+    assert "median 12.5 minutes to finish; $1.25 spent; 1 outside its guardrails" in result.stdout
+    assert "Flagged: 3 poor outcomes in a row" in result.stdout
+    assert "Called whats_new" in result.stdout
+    assert missing.exit_code == 1
+    assert "No agent nope." in missing.stderr

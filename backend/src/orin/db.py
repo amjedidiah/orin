@@ -89,6 +89,10 @@ ADDED_COLUMNS = (
     ("handoffs", "remote_context_id", "TEXT"),
     ("handoffs", "remote", "TEXT"),
     ("handoffs", "remote_open", "INTEGER NOT NULL DEFAULT 0"),
+    # The owner's view of finished work: "good" or "poor", an optional note, and when.
+    ("handoffs", "rating", "TEXT"),
+    ("handoffs", "rating_note", "TEXT"),
+    ("handoffs", "rated_at", "TEXT"),
     # Which of the row's text columns are sealed (a bit per column in SEALED_COLUMNS order).
     *(
         (table, "sealed", "INTEGER NOT NULL DEFAULT 0")
@@ -541,6 +545,10 @@ class Handoff:
     remote_task_id: str | None = None
     remote_context_id: str | None = None
     remote: dict[str, Any] | None = None
+    # The owner's rating of finished work ("good" or "poor"), their note, and when.
+    rating: str | None = None
+    rating_note: str | None = None
+    rated_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -573,6 +581,17 @@ class Fact:
 
 
 @dataclass(frozen=True)
+class LoggedEvent:
+    """One row of the event log, as the owner's activity views read it."""
+
+    cursor: int
+    type: str
+    source: str
+    payload: dict[str, Any]
+    created_at: str
+
+
+@dataclass(frozen=True)
 class FeedItem:
     """One event an agent can read: a conversation (prompt + response) or a remembered note."""
 
@@ -598,6 +617,32 @@ OVER_BUDGET = "over_budget"
 # An outside agent reported it failed or refused the task; or it cancelled it.
 FAILED = "failed"
 CANCELLED = "cancelled"
+# Finished work the owner can rate: an agent ended it, or Orin took it back from one.
+RATEABLE = ("done", FAILED, TIMED_OUT, OVER_BUDGET)
+# Logged when a handoff leaves an agent that had it (moved on, or back to waiting); its
+# source is that agent, so its record and activity find it.
+HANDOFF_MOVED = "handoff_moved"
+
+
+def moved_event(
+    to: str | None, why: str, timed_out: bool
+) -> Callable[[Handoff], tuple[str, str, dict[str, Any]] | None]:
+    """The `handoff_moved` event for a handoff leaving the agent that had it; none for one
+    that was only waiting (no agent was working on it)."""
+
+    def event(before: Handoff) -> tuple[str, str, dict[str, Any]] | None:
+        if before.status == WAITING:
+            return None
+        payload = {
+            "handoff_id": before.id,
+            "from": before.agent_id,
+            "to": to,
+            "why": why,
+            "timed_out": timed_out,
+        }
+        return HANDOFF_MOVED, before.agent_id, payload
+
+    return event
 
 
 def deadline_for(limits: dict[str, Any], start: datetime | None = None) -> str | None:
@@ -707,7 +752,18 @@ def _handoff(row: Any, cipher: Cipher = PLAIN) -> Handoff:
         remote_task_id=row["remote_task_id"],
         remote_context_id=row["remote_context_id"],
         remote=json.loads(remote) if remote else None,
+        rating=row["rating"],
+        rating_note=_open(cipher, row, "handoffs", "rating_note") or None,
+        rated_at=row["rated_at"],
     )
+
+
+def _logged(row: Any, cipher: Cipher = PLAIN) -> LoggedEvent:
+    try:
+        payload = json.loads(_open(cipher, row, "events", "payload"))
+    except Unreadable:
+        payload = {}  # sealed with a key Orin doesn't have: the row still counts
+    return LoggedEvent(int(row["cursor"]), row["type"], row["source"], payload, row["created_at"])
 
 
 def _progress(row: Any, cipher: Cipher = PLAIN) -> ProgressNote:
@@ -850,7 +906,7 @@ SEALED_COLUMNS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
     ("profile", "key", ("value",), ""),
     ("events", "cursor", ("payload",), ""),
     ("vault_chunks", "id", ("text",), ""),
-    ("handoffs", "id", ("task", "reason", "outcome", "approval", "remote"), ""),
+    ("handoffs", "id", ("task", "reason", "outcome", "approval", "remote", "rating_note"), ""),
     ("handoff_progress", "event_cursor", ("note",), ""),
     ("kv", "key", ("value",), PRIVATE_KV_WHERE),
 )
@@ -1219,6 +1275,26 @@ class Store(Protocol):
         """End a handoff in `statuses` as `status` (timed out, over budget, failed, cancelled)
         and invalidate its assignment, so the agent's late calls are refused; None if it moved
         meanwhile."""
+        ...
+
+    async def rate_handoff(self, handoff_id: str, rating: str, note: str | None) -> Handoff | None:
+        """Keep the owner's rating of finished work (see RATEABLE), replacing an earlier one;
+        None if the handoff is unknown or not finished."""
+        ...
+
+    async def agent_handoffs(self, agent_id: str, since: str) -> list[Handoff]:
+        """The handoffs last held by the agent that were created since `since`, oldest first."""
+        ...
+
+    async def events_since(self, types: Sequence[str], since: str) -> list[LoggedEvent]:
+        """Logged events of `types` since `since` (ISO), oldest first (at most 10,000)."""
+        ...
+
+    async def events_page(
+        self, source: str, also_types: Sequence[str], before: int | None, limit: int
+    ) -> list[LoggedEvent]:
+        """Up to `limit` events, newest first, before cursor `before`: those from `source`,
+        and those of `also_types` from anyone (the caller filters them)."""
         ...
 
     async def start_remote(
@@ -2116,6 +2192,12 @@ class SQLiteStore:
                     deadline,
                 ),
             )
+            await self._insert_event(
+                db,
+                "handoff_created",
+                "orin",
+                {"handoff_id": handoff_id, "to": agent_id, "status": status},
+            )
             await db.commit()
         handoff = await self.handoff(handoff_id)
         assert handoff is not None
@@ -2152,9 +2234,11 @@ class SQLiteStore:
         statuses: Sequence[str] = UNFINISHED_HANDOFF,
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
+        also: Callable[[Handoff], tuple[str, str, dict[str, Any]] | None] | None = None,
     ) -> Handoff | None:
         """Apply `set_sql` to the handoff if it is in `statuses` (and with `expect_agent`, if
-        given), and log `event` with its previous agent. Returns the changed row."""
+        given), and log `event` with its previous agent, plus the (type, source, payload)
+        event `also` gives for the handoff as it was. Returns the changed row."""
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             # Take the write lock before reading, so the state checked and logged is current.
@@ -2187,6 +2271,8 @@ class SQLiteStore:
                 "orin",
                 {"handoff_id": handoff_id, "from": before.agent_id, **event},
             )
+            if also is not None and (extra := also(before)) is not None:
+                await self._insert_event(db, *extra)
             # Read the result under the same lock, so it is the state this change produced.
             rows = list(
                 await db.execute_fetchall("SELECT * FROM handoffs WHERE id = ?", (handoff_id,))
@@ -2229,7 +2315,14 @@ class SQLiteStore:
 
         event = {"type": "handoff_assigned", "to": agent_id, "reason": reason}
         return await self._change_unfinished(
-            handoff_id, change, (), event, expect_statuses, expect_agent, expect_assignment
+            handoff_id,
+            change,
+            (),
+            event,
+            expect_statuses,
+            expect_agent,
+            expect_assignment,
+            also=moved_event(agent_id, reason, timed_out),
         )
 
     async def take_back_handoff(
@@ -2248,6 +2341,63 @@ class SQLiteStore:
             statuses,
             expect_assignment=expect_assignment,
         )
+
+    async def rate_handoff(self, handoff_id: str, rating: str, note: str | None) -> Handoff | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT * FROM handoffs WHERE id = ?"
+                    f" AND status IN ({placeholders(len(RATEABLE))})",
+                    (handoff_id, *RATEABLE),
+                )
+            )
+            if not rows:
+                await db.rollback()
+                return None
+            before = _handoff(rows[0], self.cipher)
+            await db.execute(
+                "UPDATE handoffs SET rating = ?, rating_note = ?, rated_at = ?,"
+                f" {_set_bits(self.cipher, 'handoffs', 'rating_note')} WHERE id = ?",
+                (rating, self.cipher.seal(note) if note else None, now(), handoff_id),
+            )
+            await self._insert_event(
+                db,
+                "handoff_rated",
+                "owner",
+                {"handoff_id": handoff_id, "agent": before.agent_id, "rating": rating},
+            )
+            rows = list(
+                await db.execute_fetchall("SELECT * FROM handoffs WHERE id = ?", (handoff_id,))
+            )
+            await db.commit()
+        return _handoff(rows[0], self.cipher)
+
+    async def agent_handoffs(self, agent_id: str, since: str) -> list[Handoff]:
+        rows = await self._fetch(
+            "SELECT * FROM handoffs WHERE agent_id = ? AND created_at >= ? ORDER BY created_at",
+            (agent_id, since),
+        )
+        return [_handoff(row, self.cipher) for row in rows]
+
+    async def events_since(self, types: Sequence[str], since: str) -> list[LoggedEvent]:
+        rows = await self._fetch(
+            f"SELECT * FROM events WHERE type IN ({placeholders(len(types))})"
+            " AND created_at >= ? ORDER BY cursor LIMIT 10000",
+            (*types, since),
+        )
+        return [_logged(row, self.cipher) for row in rows]
+
+    async def events_page(
+        self, source: str, also_types: Sequence[str], before: int | None, limit: int
+    ) -> list[LoggedEvent]:
+        rows = await self._fetch(
+            f"SELECT * FROM events WHERE (source = ? OR type IN ({placeholders(len(also_types))}))"
+            " AND (? IS NULL OR cursor < ?) ORDER BY cursor DESC LIMIT ?",
+            (source, *also_types, before, before, limit),
+        )
+        return [_logged(row, self.cipher) for row in rows]
 
     async def start_remote(
         self,
@@ -3621,22 +3771,29 @@ class PostgresStore:
     ) -> Handoff:
         limits = limits or {}
         pool = await self._get_pool()
-        row = await pool.fetchrow(
-            "INSERT INTO handoffs (id, agent_id, task, context_refs, reason, sealed, status,"
-            " created_at, role, limits, deadline)"
-            " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *",
-            handoff_id,
-            agent_id,
-            self.cipher.seal(task),
-            json.dumps(context_refs),
-            self.cipher.seal(reason),
-            _mask(self.cipher, "handoffs", "task", "reason"),
-            status,
-            now(),
-            role,
-            json.dumps(limits),
-            deadline_for(limits) if status == "open" else None,
-        )
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "INSERT INTO handoffs (id, agent_id, task, context_refs, reason, sealed, status,"
+                " created_at, role, limits, deadline)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *",
+                handoff_id,
+                agent_id,
+                self.cipher.seal(task),
+                json.dumps(context_refs),
+                self.cipher.seal(reason),
+                _mask(self.cipher, "handoffs", "task", "reason"),
+                status,
+                now(),
+                role,
+                json.dumps(limits),
+                deadline_for(limits) if status == "open" else None,
+            )
+            await self._insert_event(
+                connection,
+                "handoff_created",
+                "orin",
+                {"handoff_id": handoff_id, "to": agent_id, "status": status},
+            )
         return _handoff(row, self.cipher)
 
     async def handoff(self, handoff_id: str) -> Handoff | None:
@@ -3671,9 +3828,11 @@ class PostgresStore:
         statuses: Sequence[str] = UNFINISHED_HANDOFF,
         expect_agent: str | None = None,
         expect_assignment: int | None = None,
+        also: Callable[[Handoff], tuple[str, str, dict[str, Any]] | None] | None = None,
     ) -> Handoff | None:
         """Apply `set_sql` ($1… are `params`) to the handoff if it is in `statuses` (and with
-        `expect_agent`, if given), and log `event` with its previous agent."""
+        `expect_agent`, if given), and log `event` with its previous agent, plus the event
+        `also` gives for the handoff as it was."""
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
@@ -3701,6 +3860,8 @@ class PostgresStore:
                 "orin",
                 {"handoff_id": handoff_id, "from": before.agent_id, **event},
             )
+            if also is not None and (extra := also(before)) is not None:
+                await self._insert_event(connection, *extra)
         return _handoff(after, self.cipher)
 
     async def assign_handoff(
@@ -3739,7 +3900,14 @@ class PostgresStore:
 
         event = {"type": "handoff_assigned", "to": agent_id, "reason": reason}
         return await self._change_unfinished(
-            handoff_id, change, (), event, expect_statuses, expect_agent, expect_assignment
+            handoff_id,
+            change,
+            (),
+            event,
+            expect_statuses,
+            expect_agent,
+            expect_assignment,
+            also=moved_event(agent_id, reason, timed_out),
         )
 
     async def take_back_handoff(
@@ -3758,6 +3926,62 @@ class PostgresStore:
             statuses,
             expect_assignment=expect_assignment,
         )
+
+    async def rate_handoff(self, handoff_id: str, rating: str, note: str | None) -> Handoff | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "UPDATE handoffs SET rating = $1, rating_note = $2, rated_at = $3,"
+                f" {_set_bits(self.cipher, 'handoffs', 'rating_note')}"
+                " WHERE id = $4 AND status = ANY($5::text[]) RETURNING *",
+                rating,
+                self.cipher.seal(note) if note else None,
+                now(),
+                handoff_id,
+                list(RATEABLE),
+            )
+            if row is None:
+                return None
+            await self._insert_event(
+                connection,
+                "handoff_rated",
+                "owner",
+                {"handoff_id": handoff_id, "agent": row["agent_id"], "rating": rating},
+            )
+        return _handoff(row, self.cipher)
+
+    async def agent_handoffs(self, agent_id: str, since: str) -> list[Handoff]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM handoffs WHERE agent_id = $1 AND created_at >= $2 ORDER BY created_at",
+            agent_id,
+            since,
+        )
+        return [_handoff(row, self.cipher) for row in rows]
+
+    async def events_since(self, types: Sequence[str], since: str) -> list[LoggedEvent]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM events WHERE type = ANY($1::text[]) AND created_at >= $2"
+            " ORDER BY cursor LIMIT 10000",
+            list(types),
+            since,
+        )
+        return [_logged(row, self.cipher) for row in rows]
+
+    async def events_page(
+        self, source: str, also_types: Sequence[str], before: int | None, limit: int
+    ) -> list[LoggedEvent]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM events WHERE (source = $1 OR type = ANY($2::text[]))"
+            " AND ($3::bigint IS NULL OR cursor < $3) ORDER BY cursor DESC LIMIT $4",
+            source,
+            list(also_types),
+            before,
+            limit,
+        )
+        return [_logged(row, self.cipher) for row in rows]
 
     async def start_remote(
         self,

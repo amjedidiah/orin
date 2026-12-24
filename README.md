@@ -47,6 +47,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Outside agents added from their A2A Agent Card, with an Agents panel  | 6     | Done    |
 | Trust levels: held writes, sharing rules, expiring tokens, agent limits | 6   | Done    |
 | Hand work to outside agents over A2A, with push updates and polling   | 6     | Done    |
+| Agents' track record, owner ratings and activity                       | 6     | Done    |
 
 ## Run it locally
 
@@ -127,6 +128,15 @@ An agent added from its card takes handoffs like your own: the router can pick i
 - **Its result is untrusted.** It joins history as the agent's, redacted and marked as data, and you see it at once, but models and other agents read it only after you accept it, like any outside agent's writes.
 
 Outside agents don't take work whose role needs a plan approved, since they can't send Orin one first. Streaming answers, fetching file artifacts and OAuth sign-in to agents aren't supported.
+
+### Track record, ratings and activity
+
+Orin keeps a track record for each agent over the last 90 days, counted from its handoffs and the event log: work finished, failed, timed out (taken back, or moved on after a timeout), over budget, cancelled and moved on; finished work that went outside its guardrails; plans you rejected; your ratings; the median time to finish; and what it reported spending. The Agents panel shows it under each agent, and `orin agents show ID` prints it with recent activity.
+
+- **Rate finished work** good or poor, with an optional note: the buttons under a finished handoff on the board, `orin rate HANDOFF_ID good|poor [note]`, or `/rate` on Telegram (the message that says a handoff ended tells you how). A finished handoff only says the agent finished, so your view counts too.
+- **A better record goes first, among equals.** When several agents are free for the same work at the same rank, the one with the better record gets it. A role's preferred agent and its own agents still come first, and agents with equal records keep the order you connected them in. The router sees a short summary Orin counts itself (such as "12 done, 1 timed out"), never anything an agent wrote.
+- **Flags.** Three poor outcomes in a row (rated poor, failed, timed out or over budget) flag the agent on the board and on Telegram, once per run, with a suggestion to pause it with a limit or revoke it. Orin never pauses it on its own.
+- **Activity.** **Activity** under an agent in the panel (or `GET /api/agents/{id}/activity`, a page at a time) lists its calls, handoffs, moves, your ratings and decisions, and for an outside agent the handoffs Orin sent it and the updates it pushed, in Orin's own words. Notes, progress and results an agent wrote aren't shown there.
 
 ### Give agents roles
 

@@ -63,7 +63,11 @@ export type HandoffView = {
   /** What the finished work did outside the role's allowlists or the approved plan. */
   breaches?: string[]
   remote?: HandoffRemote | null
+  /** The owner's view of the finished work. */
+  rating?: HandoffRating | null
 }
+
+export type HandoffRating = 'good' | 'poor'
 
 /** GET /api/handoffs/{id}, the fields the board uses. */
 export type HandoffDetail = {
@@ -74,6 +78,7 @@ export type HandoffDetail = {
   approval?: HandoffApproval | null
   outcome?: { breaches?: string[] } | null
   remote?: HandoffRemote | null
+  rating?: HandoffRating | null
 }
 
 export type StepView = {
@@ -321,7 +326,41 @@ export type Agent = {
    * the credential itself is never sent back. */
   credential: string | null
   credential_at: string | null
+  /** Its track record over the last 90 days, counted by Orin. */
+  record: AgentRecord
+  /** Why it is flagged (several poor outcomes in a row), or null. */
+  flag: string | null
 }
+
+export type AgentRecord = {
+  finished: number
+  failed: number
+  timed_out: number
+  over_budget: number
+  cancelled: number
+  moved: number
+  breaches: number
+  plans_rejected: number
+  good: number
+  poor: number
+  median_minutes: number | null
+  total_cost_usd: number
+  average_cost_usd: number | null
+  poor_in_a_row: number
+  window_days: number
+  summary: string
+}
+
+/** One line of an agent's activity, in Orin's own words. */
+export type ActivityItem = {
+  cursor: number
+  kind: string
+  created_at: string
+  text: string
+  handoff_id: string | null
+}
+
+export type ActivityPage = { items: ActivityItem[]; next: number | null }
 
 export type ShareKey = 'memory' | 'profile' | 'conversations' | 'vault'
 

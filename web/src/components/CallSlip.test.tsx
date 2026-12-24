@@ -329,3 +329,36 @@ it('says when an outside agent reported the task failed, with nothing left to ca
   expect(screen.getByRole('status')).toHaveTextContent('Not done: Atlas reported the task failed')
   expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
 })
+
+it("lets the owner rate finished work and shows the rating", async () => {
+  const onRate = vi.fn()
+  const handoff: HandoffView = { ...HANDOFF, status: 'done', result: 'Fixed' }
+
+  const { rerender } = render(
+    <CallSlip turn={turnWith({ handoff })} names={new Map()} onRateHandoff={onRate} />,
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Poor' }))
+  rerender(
+    <CallSlip
+      turn={turnWith({ handoff: { ...handoff, rating: 'poor' } })}
+      names={new Map()}
+      onRateHandoff={onRate}
+    />,
+  )
+
+  expect(onRate).toHaveBeenCalledWith('h1', 'poor')
+  const group = screen.getByRole('group', { name: "Rate Codex's work" })
+  expect(group).toHaveTextContent('You rated it poor.')
+  expect(screen.getByRole('button', { name: 'Poor' })).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByRole('button', { name: 'Good' })).toHaveAttribute('aria-pressed', 'false')
+})
+
+it('offers no rating for unfinished or cancelled work', () => {
+  for (const status of ['picked_up', 'cancelled'] as const) {
+    const { unmount } = render(
+      <CallSlip turn={turnWith({ handoff: { ...HANDOFF, status } })} names={new Map()} onRateHandoff={vi.fn()} />,
+    )
+    expect(screen.queryByRole('group', { name: /Rate/ })).toBeNull()
+    unmount()
+  }
+})

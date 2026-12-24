@@ -14,6 +14,7 @@ from orin.gateway import Gateway, ProviderError
 from orin.handoffs import NoAgent, agent_status, hand_off, utcnow
 from orin.memory import memory_block, memory_context
 from orin.ops import run_tool, tool_options
+from orin.record import track_records
 from orin.registry import MODELS, MUSE_IMAGE, MUSE_SPARK, MUSE_SPARK_OPEN
 from orin.roles import load_roles
 from orin.router import (
@@ -163,10 +164,11 @@ class Orchestrator:
         free = [a for a in await self.store.list_agents() if agent_status(a, at).available]
         roles = await load_roles(self.store)
         generalists = tuple(agent.name for agent in free if agent.role is None)
+        loose = [agent for agent in free if agent.role is None]
+        records = await track_records(self.store, [agent.id for agent in loose], at)
         options: list[AgentOption | RoleOption] = [
-            AgentOption(agent.id, agent.name, tuple(agent.strengths))
-            for agent in free
-            if agent.role is None
+            AgentOption(agent.id, agent.name, tuple(agent.strengths), records[agent.id].summary())
+            for agent in loose
         ]
         held = [agent.role for agent in free if agent.role is not None]
         for name in dict.fromkeys([*roles, *held]):

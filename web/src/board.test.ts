@@ -157,3 +157,15 @@ it("folds an outside agent's question into the handoff and keeps polling it", ()
   expect(same).toBe(held)
   expect(unfinishedHandoffIds(held)).toEqual(['h1'])
 })
+
+it("folds the owner's rating into a finished handoff", () => {
+  const turns = [handedOff()]
+  const done = { id: 'h1', agent_id: 'codex', status: 'done' as const, result: 'Fixed' }
+
+  const unrated = applyHandoff(turns, done)
+  const rated = applyHandoff(unrated, { ...done, rating: 'good' })
+
+  expect(unrated[0].steps[0].handoff?.rating).toBeNull()
+  expect(rated[0].steps[0].handoff?.rating).toBe('good')
+  expect(applyHandoff(rated, { ...done, rating: 'good' })).toBe(rated)
+})

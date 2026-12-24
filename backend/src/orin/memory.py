@@ -39,7 +39,8 @@ def relevant_facts(facts: list[Fact], query: str, limit: int = FACT_LIMIT) -> li
 async def memory_context(store: Store, query: str) -> str:
     """The profile and the facts most relevant to `query`, as JSON within MEMORY_CHARS. The
     profile may take up to PROFILE_SHARE of it, so a long profile still leaves room for facts;
-    `profile_truncated` says entries were left out."""
+    `profile_truncated` says entries were left out. Each fact says who wrote it: the owner, or
+    the agent's name, so a model can tell an agent's note from the owner's own."""
     profile = await store.profile()
     # The newest facts, plus those sharing a word with the request however old they are, so
     # a match isn't lost behind FACT_POOL newer notes. Newest first, as relevant_facts expects.
@@ -81,8 +82,10 @@ async def memory_context(store: Store, query: str) -> str:
             data["profile_truncated"] = True
     chosen: list[dict[str, str]] = []
     data["facts"] = chosen
+    names = {agent.id: agent.name for agent in await store.list_agents()} if facts else {}
     for fact in facts:
-        chosen.append({"kind": fact.kind, "text": fact.text[:FACT_CHARS]})
+        source = names.get(fact.source, fact.source)
+        chosen.append({"kind": fact.kind, "text": fact.text[:FACT_CHARS], "source": source})
         if size() > MEMORY_CHARS:
             chosen.pop()
             break

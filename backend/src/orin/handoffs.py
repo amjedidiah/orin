@@ -33,6 +33,7 @@ from orin.db import (
 )
 from orin.guardrails import breaches
 from orin.roles import Role, fits, limits_for, load_roles, over_budget, rank
+from orin.trust import expired, month_window
 
 # How long an agent stays limited when the report gives no reset time.
 DEFAULT_LIMIT = timedelta(hours=1)
@@ -67,6 +68,8 @@ def agent_status(agent: Agent, at: datetime) -> AgentStatus:
         return AgentStatus(False, "revoked")
     if agent.kind == A2A_AGENT:
         return AgentStatus(False, NO_A2A_SENDING)
+    if expired(agent.expires_at, at):
+        return AgentStatus(False, "its token expired")
     if not agent.subscribed:
         return AgentStatus(False, "not subscribed")
     if WRITE_SCOPE not in agent.scopes:
@@ -265,8 +268,10 @@ async def mark_limited(
     return moved
 
 
-async def release_agent(store: Store, agent_id: str, at: datetime | None = None) -> list[Handoff]:
-    """Move a revoked agent's unfinished work on, so nothing waits for it forever."""
+async def release_agent(
+    store: Store, agent_id: str, at: datetime | None = None, why: str | None = None
+) -> list[Handoff]:
+    """Move a revoked (or expired) agent's unfinished work on, so nothing waits for it."""
     at = at or utcnow()
     roles = await load_roles(store)
     moved = []
@@ -278,7 +283,7 @@ async def release_agent(store: Store, agent_id: str, at: datetime | None = None)
         changed = await store.assign_handoff(
             handoff.id,
             agent.id if agent else None,
-            f"{agent_id} was revoked",
+            why or f"{agent_id} was revoked",
             expect_statuses=MOVABLE,
             expect_agent=agent_id,
             expect_assignment=handoff.assignment,
@@ -287,6 +292,37 @@ async def release_agent(store: Store, agent_id: str, at: datetime | None = None)
         if changed is not None:
             moved.append(await settle(store, changed, at))
     return moved
+
+
+async def release_expired(store: Store, at: datetime | None = None) -> list[Handoff]:
+    """Move on the unfinished work of agents whose token expired: they can't finish it."""
+    at = at or utcnow()
+    moved = []
+    for agent in await store.list_agents():
+        if agent.revoked_at is None and expired(agent.expires_at, at):
+            moved += await release_agent(store, agent.id, at, f"{agent.id}'s token expired")
+    return moved
+
+
+async def check_spending(
+    store: Store, agent_id: str, at: datetime | None = None
+) -> tuple[str, list[Handoff]] | None:
+    """When the agent has spent more than its monthly cap, mark it limited until the month
+    ends, so its unfinished work moves on. Returns why and what moved; None if it is under its
+    cap, has none, or is already limited for it."""
+    at = at or utcnow()
+    agent = await store.agent(agent_id)
+    if agent is None or agent.monthly_cap_usd is None:
+        return None
+    start, following = month_window(at)
+    spent = await store.agent_spend(agent_id, start.isoformat())
+    if spent <= agent.monthly_cap_usd:
+        return None
+    if agent.limited_until is not None and agent.limited_until >= following.isoformat():
+        return None
+    why = f"spent ${spent:.2f} this month, over its cap of ${agent.monthly_cap_usd:.2f}"
+    moved = await mark_limited(store, agent_id, following, why, at)
+    return why, moved or []
 
 
 async def clear_limit(store: Store, agent_id: str, at: datetime | None = None) -> bool:

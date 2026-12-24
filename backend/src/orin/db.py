@@ -65,6 +65,20 @@ ADDED_COLUMNS = (
     ("agents", "card_signed", "TEXT"),
     # The owner's note on how the agent works, shown on the board; the router never reads it.
     ("agents", "style", "TEXT"),
+    # "own" (the owner runs it, today's behaviour) or "outside" (someone else does). An outside
+    # agent's writes are held for review, it gets only what `sharing` names, its token expires,
+    # and it may make `rate_per_minute` calls a minute and spend `monthly_cap_usd` a month.
+    ("agents", "trust", "TEXT NOT NULL DEFAULT 'own'"),
+    ("agents", "expires_at", "TEXT"),
+    ("agents", "sharing", "TEXT"),
+    ("agents", "rate_per_minute", "INTEGER"),
+    ("agents", "monthly_cap_usd", "DOUBLE PRECISION"),
+    # Written by an outside agent and not yet accepted by the owner: kept from every model and
+    # agent. A conversation the owner kept private is 2 and stays out for good.
+    ("facts", "held", "INTEGER NOT NULL DEFAULT 0"),
+    ("conversations", "held", "INTEGER NOT NULL DEFAULT 0"),
+    # What each progress step cost, so spending adds up per agent, not per handoff.
+    ("handoff_progress", "cost_usd", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
     # Which of the row's text columns are sealed (a bit per column in SEALED_COLUMNS order).
     *(
         (table, "sealed", "INTEGER NOT NULL DEFAULT 0")
@@ -219,7 +233,8 @@ CREATE TABLE IF NOT EXISTS vault_chunks (
 CREATE INDEX IF NOT EXISTS vault_chunks_path ON vault_chunks (path);
 """
 
-POSTGRES_SCHEMA = """
+POSTGRES_SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS events (
     cursor BIGSERIAL PRIMARY KEY,
     type TEXT NOT NULL,
@@ -332,14 +347,21 @@ CREATE TABLE IF NOT EXISTS vault_chunks (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS vault_chunks_path ON vault_chunks (path);
-""" + "".join(
-    # ALTER TABLE locks the table even when the column exists, so a cold start could block
-    # (or deadlock with) live requests: alter only when the column is missing.
-    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns"
-    f" WHERE table_schema = current_schema() AND table_name = '{table}'"
-    f" AND column_name = '{column}') THEN"
-    f" ALTER TABLE {table} ADD COLUMN {column} {sql_type}; END IF; END $$;\n"
-    for table, column, sql_type in ADDED_COLUMNS
+"""
+    + "".join(
+        # ALTER TABLE locks the table even when the column exists, so a cold start could block
+        # (or deadlock with) live requests: alter only when the column is missing.
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns"
+        f" WHERE table_schema = current_schema() AND table_name = '{table}'"
+        f" AND column_name = '{column}') THEN"
+        f" ALTER TABLE {table} ADD COLUMN {column} {sql_type}; END IF; END $$;\n"
+        for table, column, sql_type in ADDED_COLUMNS
+    )
+    + (
+        # Agents reached over A2A are always someone else's. Matches no row once done, so a cold
+        # start locks nothing.
+        "UPDATE agents SET trust = 'outside' WHERE kind = 'a2a' AND trust <> 'outside';\n"
+    )
 )
 
 
@@ -353,6 +375,8 @@ class Conversation:
     route: dict[str, Any]
     steps: list[dict[str, Any]]
     created_at: str
+    # 1: an outside agent's, held for the owner's review; 2: kept private by the owner.
+    held: int = 0
 
 
 def now() -> str:
@@ -370,6 +394,7 @@ def _conversation(row: Any, cipher: Cipher = PLAIN) -> Conversation:
         route=json.loads(_open(cipher, row, "conversations", "route")),
         steps=json.loads(_open(cipher, row, "conversations", "steps")),
         created_at=row["created_at"],
+        held=int(row["held"]),
     )
 
 
@@ -403,6 +428,34 @@ class Agent:
     # "valid", "invalid" or "unsigned", as of the last check.
     card_signed: str | None = None
     style: str | None = None
+    trust: str = "own"
+    expires_at: str | None = None
+    # What an outside agent may read: any of SHARE_KEYS. Own agents read everything.
+    sharing: list[str] = field(default_factory=list)
+    rate_per_minute: int | None = None
+    monthly_cap_usd: float | None = None
+
+    @property
+    def outside(self) -> bool:
+        return self.trust == OUTSIDE_TRUST
+
+    def shares(self, what: str) -> bool:
+        """Whether the agent may read `what` (one of SHARE_KEYS)."""
+        return not self.outside or what in self.sharing
+
+
+# The owner runs the agent (today's behaviour), or someone else does.
+OWN_TRUST = "own"
+OUTSIDE_TRUST = "outside"
+# What the owner can share with an outside agent: remembered facts (when it reads memory and
+# with its handoffs), the profile, recent conversations, and synced vault text.
+SHARE_KEYS = ("memory", "profile", "conversations", "vault")
+# A held fact or conversation, and a conversation the owner kept private.
+HELD = 1
+KEPT_PRIVATE = 2
+# Event types for held writes; no feed, search or index reads them.
+HELD_NOTE = "held_note"
+HELD_CONVERSATION = "held_conversation"
 
 
 # How Orin reaches an agent: it connects to Orin's MCP hub, or Orin calls it over A2A.
@@ -437,6 +490,11 @@ AGENT_FIELDS = frozenset(
         "card_sha256",
         "card_checked_at",
         "card_signed",
+        "trust",
+        "expires_at",
+        "sharing",
+        "rate_per_minute",
+        "monthly_cap_usd",
     }
 )
 
@@ -489,6 +547,8 @@ class Fact:
     updated_at: str
     category: str | None = None
     shared: bool = False
+    # Written by an outside agent and waiting for the owner: kept from models and agents.
+    held: bool = False
 
     @property
     def withheld(self) -> bool:
@@ -554,6 +614,11 @@ def _agent(row: Any) -> Agent:
         card_checked_at=row["card_checked_at"],
         card_signed=row["card_signed"],
         style=row["style"],
+        trust=row["trust"],
+        expires_at=row["expires_at"],
+        sharing=json.loads(row["sharing"]) if row["sharing"] else [],
+        rate_per_minute=row["rate_per_minute"],
+        monthly_cap_usd=row["monthly_cap_usd"],
     )
 
 
@@ -566,7 +631,10 @@ def _agent_changes(changes: dict[str, Any]) -> dict[str, Any]:
     unknown = set(changes) - AGENT_FIELDS
     if unknown:
         raise ValueError(f"not an agent field Orin changes: {', '.join(sorted(unknown))}")
-    return dict(changes)
+    changed = dict(changes)
+    if "sharing" in changed:
+        changed["sharing"] = json.dumps(sorted(changed["sharing"]))
+    return changed
 
 
 @dataclass(frozen=True)
@@ -635,6 +703,7 @@ def _fact(row: Any, cipher: Cipher = PLAIN) -> Fact:
         row["updated_at"],
         row["category"],
         bool(row["shared"]),
+        bool(row["held"]),
     )
 
 
@@ -843,14 +912,34 @@ class Store(Protocol):
         route: dict[str, Any],
         steps: list[dict[str, Any]],
         source: str = "orin",
+        held: bool = False,
     ) -> int:
-        """Append a `conversation` event and the prompt-history row derived from it."""
+        """Append a `conversation` event and the prompt-history row derived from it. A held
+        one (an outside agent's) stays out of every feed, search and context until accepted."""
         ...
 
     async def recent_conversations(
         self, limit: int, source: str | None = None
     ) -> list[Conversation]:
-        """Most recent first, optionally only those from one source."""
+        """Most recent first, optionally only those from one source; never held ones."""
+        ...
+
+    async def held_conversations(self, limit: int) -> list[Conversation]:
+        """Conversations waiting for the owner's review, newest first."""
+        ...
+
+    async def accept_conversation(self, conversation_id: str) -> Conversation | None:
+        """Share a held conversation: it joins the feed at a new cursor, so agents that
+        already read past its old place still see it. None unless it is held."""
+        ...
+
+    async def keep_conversation_private(self, conversation_id: str) -> bool:
+        """Keep a held conversation out of every model and agent for good; it stays in the
+        owner's history. False unless it is held."""
+        ...
+
+    async def held_count(self) -> int:
+        """How many facts and conversations wait for the owner's review."""
         ...
 
     async def save_image(self, name: str, data: bytes) -> None: ...
@@ -958,9 +1047,16 @@ class Store(Protocol):
 
     async def append_event(self, type: str, source: str, payload: dict[str, Any]) -> int: ...
 
-    async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
+    async def add_note(
+        self, source: str, text: str, kind: str = "note", held: bool = False
+    ) -> tuple[int, Fact]:
         """A `note` event plus the `facts` row derived from it; returns the event cursor and
-        the fact. The note names its fact, so agents can tell later notes about it apart."""
+        the fact. The note names its fact, so agents can tell later notes about it apart. A
+        held note (an outside agent's) reaches nothing until the owner accepts it."""
+        ...
+
+    async def accept_fact(self, fact_id: str) -> Fact | None:
+        """Share a held fact: its note joins the feed at a new cursor. None unless held."""
         ...
 
     async def profile(self) -> dict[str, str]: ...
@@ -969,9 +1065,12 @@ class Store(Protocol):
         """The profile becomes exactly `profile`; keys left out are removed."""
         ...
 
-    async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
+    async def live_facts(
+        self, limit: int, after: tuple[str, str] | None = None, held: bool = False
+    ) -> list[Fact]:
         """Facts of every kind that aren't deleted, most recently updated first. `after` is the
-        (updated_at, id) of the last fact of the previous page."""
+        (updated_at, id) of the last fact of the previous page. With `held`, only the facts
+        waiting for the owner's review; otherwise none of them."""
         ...
 
     async def matching_facts(self, words: Sequence[str], limit: int) -> list[Fact]:
@@ -1124,6 +1223,10 @@ class Store(Protocol):
         counting it and its cost against the handoff's limits; None if it isn't theirs."""
         ...
 
+    async def agent_spend(self, agent_id: str, since: str) -> float:
+        """What the agent reported spending on its handoffs' steps since `since` (ISO)."""
+        ...
+
     async def handoff_result(self, handoff_id: str) -> str | None:
         """What the agent reported when it finished the handoff; None until then."""
         ...
@@ -1152,9 +1255,10 @@ class Store(Protocol):
         result: str,
         assignment: int | None = None,
         outcome: dict[str, Any] | None = None,
+        held: bool = False,
     ) -> Handoff | None:
         """Finish an active handoff of this agent (in `assignment`, if given); the result joins
-        the prompt history and `outcome` is kept on the handoff."""
+        the prompt history (held for review, if `held`) and `outcome` is kept on the handoff."""
         ...
 
 
@@ -1230,6 +1334,11 @@ class SQLiteStore:
                 if column not in {row[1] for row in existing}:
                     await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
                     added.add((table, column))
+            # Agents reached over A2A are always someone else's.
+            await db.execute(
+                "UPDATE agents SET trust = ? WHERE kind = ? AND trust <> ?",
+                (OUTSIDE_TRUST, A2A_AGENT, OUTSIDE_TRUST),
+            )
             if ("facts", "category") in added:
                 rows = await db.execute_fetchall(
                     "SELECT id, text, sealed FROM facts WHERE deleted = 0 AND category IS NULL"
@@ -1249,10 +1358,11 @@ class SQLiteStore:
         route: dict[str, Any],
         steps: list[dict[str, Any]],
         source: str = "orin",
+        held: bool = False,
     ) -> int:
         async with self._connect() as db:
             event_cursor = await self._insert_conversation(
-                db, conversation_id, prompt, response, route, steps, source
+                db, conversation_id, prompt, response, route, steps, source, held
             )
             await db.commit()
         return event_cursor
@@ -1287,14 +1397,15 @@ class SQLiteStore:
         route: dict[str, Any],
         steps: list[dict[str, Any]],
         source: str,
+        held: bool = False,
     ) -> int:
         created_at = now()
         payload = {"conversation_id": conversation_id, "route": route, "steps": steps}
-        event_cursor = await self._insert_event(db, "conversation", source, payload, created_at)
+        kind = HELD_CONVERSATION if held else "conversation"
+        event_cursor = await self._insert_event(db, kind, source, payload, created_at)
         await db.execute(
-            "INSERT INTO conversations"
-            " (id, source, prompt, response, route, steps, sealed, event_cursor, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversations (id, source, prompt, response, route, steps, sealed,"
+            " event_cursor, created_at, held) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 conversation_id,
                 source,
@@ -1305,6 +1416,7 @@ class SQLiteStore:
                 _mask(self.cipher, "conversations"),
                 event_cursor,
                 created_at,
+                HELD if held else 0,
             ),
         )
         return event_cursor
@@ -1317,12 +1429,68 @@ class SQLiteStore:
     async def recent_conversations(
         self, limit: int, source: str | None = None
     ) -> list[Conversation]:
-        where, params = ("WHERE source = ?", (source,)) if source is not None else ("", ())
         rows = await self._fetch(
-            f"SELECT * FROM conversations {where} ORDER BY event_cursor DESC LIMIT ?",
-            (*params, limit),
+            "SELECT * FROM conversations WHERE held = 0 AND (? IS NULL OR source = ?)"
+            " ORDER BY event_cursor DESC LIMIT ?",
+            (source, source, limit),
         )
         return [_conversation(row, self.cipher) for row in rows]
+
+    async def held_conversations(self, limit: int) -> list[Conversation]:
+        rows = await self._fetch(
+            "SELECT * FROM conversations WHERE held = ? ORDER BY event_cursor DESC LIMIT ?",
+            (HELD, limit),
+        )
+        return [_conversation(row, self.cipher) for row in rows]
+
+    async def accept_conversation(self, conversation_id: str) -> Conversation | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT * FROM conversations WHERE id = ? AND held = ?",
+                    (conversation_id, HELD),
+                )
+            )
+            if not rows:
+                await db.rollback()
+                return None
+            held = _conversation(rows[0], self.cipher)
+            payload = {"conversation_id": held.id, "route": held.route, "steps": held.steps}
+            cursor = await self._insert_event(db, "conversation", held.source, payload)
+            await db.execute(
+                "UPDATE conversations SET event_cursor = ?, held = 0 WHERE id = ?",
+                (cursor, conversation_id),
+            )
+            await db.execute(
+                "UPDATE handoffs SET result_event_cursor = ? WHERE result_event_cursor = ?",
+                (cursor, held.number),
+            )
+            await db.execute("DELETE FROM events WHERE cursor = ?", (held.number,))
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+                )
+            )
+            await db.commit()
+        return _conversation(rows[0], self.cipher)
+
+    async def keep_conversation_private(self, conversation_id: str) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "UPDATE conversations SET held = ? WHERE id = ? AND held = ?",
+                (KEPT_PRIVATE, conversation_id, HELD),
+            )
+            await db.commit()
+        return cursor.rowcount == 1
+
+    async def held_count(self) -> int:
+        rows = await self._fetch(
+            "SELECT (SELECT COUNT(*) FROM facts WHERE held = 1 AND deleted = 0)"
+            " + (SELECT COUNT(*) FROM conversations WHERE held = 1) AS n"
+        )
+        return int(rows[0]["n"])
 
     async def save_image(self, name: str, data: bytes) -> None:
         async with self._connect() as db:
@@ -1571,14 +1739,16 @@ class SQLiteStore:
             await db.commit()
         return cursor
 
-    async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
-        fact = Fact(uuid.uuid4().hex, kind, text, source, now(), health_category(text))
+    async def add_note(
+        self, source: str, text: str, kind: str = "note", held: bool = False
+    ) -> tuple[int, Fact]:
+        fact = Fact(uuid.uuid4().hex, kind, text, source, now(), health_category(text), held=held)
+        event = HELD_NOTE if held else "note"
         async with self._connect() as db:
-            cursor = await self._insert_event(db, "note", source, {"text": text, "fact": fact.id})
+            cursor = await self._insert_event(db, event, source, {"text": text, "fact": fact.id})
             await db.execute(
-                "INSERT INTO facts"
-                " (id, kind, text, sealed, source, source_event_cursors, updated_at, category)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO facts (id, kind, text, sealed, source, source_event_cursors,"
+                " updated_at, category, held) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     fact.id,
                     kind,
@@ -1588,10 +1758,41 @@ class SQLiteStore:
                     json.dumps([cursor]),
                     fact.updated_at,
                     fact.category,
+                    int(held),
                 ),
             )
             await db.commit()
         return cursor, fact
+
+    async def accept_fact(self, fact_id: str) -> Fact | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN IMMEDIATE")
+            rows = list(
+                await db.execute_fetchall(
+                    "SELECT * FROM facts WHERE id = ? AND deleted = 0 AND held = 1", (fact_id,)
+                )
+            )
+            if not rows:
+                await db.rollback()
+                return None
+            fact = _fact(rows[0], self.cipher)
+            await db.executemany(
+                "DELETE FROM events WHERE cursor = ? AND type = ?",
+                [(int(c), HELD_NOTE) for c in json.loads(rows[0]["source_event_cursors"])],
+            )
+            cursor = await self._insert_event(
+                db, "note", fact.source, {"text": fact.text, "fact": fact_id}
+            )
+            rows = list(
+                await db.execute_fetchall(
+                    "UPDATE facts SET held = 0, source_event_cursors = ?, updated_at = ?"
+                    " WHERE id = ? RETURNING *",
+                    (json.dumps([cursor]), now(), fact_id),
+                )
+            )
+            await db.commit()
+        return _fact(rows[0], self.cipher)
 
     async def profile(self) -> dict[str, str]:
         rows = await self._fetch("SELECT key, value, sealed FROM profile ORDER BY key")
@@ -1611,13 +1812,15 @@ class SQLiteStore:
             )
             await db.commit()
 
-    async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
+    async def live_facts(
+        self, limit: int, after: tuple[str, str] | None = None, held: bool = False
+    ) -> list[Fact]:
         stamp, last_id = after or ("", "")
         rows = await self._fetch(
-            "SELECT * FROM facts WHERE deleted = 0"
+            "SELECT * FROM facts WHERE deleted = 0 AND held = ?"
             " AND (? = '' OR updated_at < ? OR (updated_at = ? AND id > ?))"
             " ORDER BY updated_at DESC, id LIMIT ?",
-            (stamp, stamp, stamp, last_id, limit),
+            (int(held), stamp, stamp, stamp, last_id, limit),
         )
         return [_fact(row, self.cipher) for row in rows]
 
@@ -1628,7 +1831,7 @@ class SQLiteStore:
             ["orin_fold(orin_open(text, sealed & 1)) LIKE ? ESCAPE '\\'"] * len(words)
         )
         rows = await self._fetch(
-            f"SELECT * FROM facts WHERE deleted = 0 AND ({match})"
+            f"SELECT * FROM facts WHERE deleted = 0 AND held = 0 AND ({match})"
             " ORDER BY updated_at DESC, id LIMIT ?",
             (*(like_pattern(word.casefold()) for word in words), limit),
         )
@@ -1641,18 +1844,22 @@ class SQLiteStore:
     async def fact_by_cursor(self, cursor: int) -> Fact | None:
         rows = await self._fetch(
             "SELECT facts.* FROM facts, json_each(facts.source_event_cursors) AS c"
-            " WHERE c.value = ? AND facts.deleted = 0",
+            " WHERE c.value = ? AND facts.deleted = 0 AND facts.held = 0",
             (cursor,),
         )
         return _fact(rows[0], self.cipher) if rows else None
 
-    async def _fact_cursors(self, db: aiosqlite.Connection, fact_id: str) -> list[int] | None:
+    async def _fact_cursors(
+        self, db: aiosqlite.Connection, fact_id: str
+    ) -> tuple[list[int], bool] | None:
+        """The fact's note cursors, and whether it is held."""
         rows = list(
             await db.execute_fetchall(
-                "SELECT source_event_cursors FROM facts WHERE id = ? AND deleted = 0", (fact_id,)
+                "SELECT source_event_cursors, held FROM facts WHERE id = ? AND deleted = 0",
+                (fact_id,),
             )
         )
-        return [int(c) for c in json.loads(rows[0][0])] if rows else None
+        return ([int(c) for c in json.loads(rows[0][0])], bool(rows[0][1])) if rows else None
 
     async def set_fact_privacy(
         self, fact_id: str, category: str | None, shared: bool
@@ -1668,15 +1875,21 @@ class SQLiteStore:
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            cursors = await self._fact_cursors(db, fact_id)
-            if cursors is None:
+            found = await self._fact_cursors(db, fact_id)
+            if found is None:
                 await db.rollback()
                 return None
+            cursors, held = found
             await db.executemany(
-                "DELETE FROM events WHERE cursor = ? AND type = 'note'", [(c,) for c in cursors]
+                "DELETE FROM events WHERE cursor = ? AND type IN ('note', ?)",
+                [(c, HELD_NOTE) for c in cursors],
             )
+            # A held fact stays held, whoever edits it, until the owner accepts it.
             note = await self._insert_event(
-                db, "note", source, {"text": text, "fact": fact_id, "replaces": cursors}
+                db,
+                HELD_NOTE if held else "note",
+                source,
+                {"text": text, "fact": fact_id, "replaces": cursors},
             )
             db.row_factory = aiosqlite.Row
             # A fact that now reads as health becomes one; the owner's own choice otherwise stays.
@@ -1701,24 +1914,28 @@ class SQLiteStore:
     async def delete_fact(self, fact_id: str, source: str) -> bool:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            cursors = await self._fact_cursors(db, fact_id)
-            if cursors is None:
+            found = await self._fact_cursors(db, fact_id)
+            if found is None:
                 await db.rollback()
                 return False
+            cursors, held = found
             await db.execute(
                 "UPDATE facts SET deleted = 1, text = '', sealed = 0, updated_at = ? WHERE id = ?",
                 (now(), fact_id),
             )
             await db.executemany(
-                "DELETE FROM events WHERE cursor = ? AND type = 'note'", [(c,) for c in cursors]
+                "DELETE FROM events WHERE cursor = ? AND type IN ('note', ?)",
+                [(c, HELD_NOTE) for c in cursors],
             )
-            await self._insert_event(db, "note", source, {"forgets": fact_id})
+            if not held:  # no agent ever read a held fact, so none needs telling it's gone
+                await self._insert_event(db, "note", source, {"forgets": fact_id})
             await db.commit()
         return True
 
     async def facts(self, kind: str, limit: int) -> list[Fact]:
         rows = await self._fetch(
-            "SELECT * FROM facts WHERE kind = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT ?",
+            "SELECT * FROM facts WHERE kind = ? AND deleted = 0 AND held = 0"
+            " ORDER BY updated_at DESC LIMIT ?",
             (kind, limit),
         )
         return [_fact(row, self.cipher) for row in rows]
@@ -1736,7 +1953,7 @@ class SQLiteStore:
         rows = await self._fetch(
             f"{FEED_SELECT} WHERE (e.type = 'note' AND e.cursor IN ("
             "  SELECT value FROM facts, json_each(facts.source_event_cursors)"
-            "  WHERE facts.deleted = 0"
+            "  WHERE facts.deleted = 0 AND facts.held = 0"
             "  AND orin_fold(orin_open(facts.text, facts.sealed & 1)) LIKE ? ESCAPE '\\'))"
             " OR (e.type = 'conversation'"
             "  AND (orin_fold(orin_open(c.prompt, c.sealed & 1)) LIKE ? ESCAPE '\\'"
@@ -2034,8 +2251,8 @@ class SQLiteStore:
             )
             await db.execute(
                 "INSERT INTO handoff_progress"
-                " (event_cursor, handoff_id, agent_id, note, sealed, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                " (event_cursor, handoff_id, agent_id, note, sealed, created_at, cost_usd)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     cursor,
                     handoff_id,
@@ -2043,6 +2260,7 @@ class SQLiteStore:
                     self.cipher.seal(note),
                     _mask(self.cipher, "handoff_progress"),
                     created_at,
+                    cost_usd,
                 ),
             )
             await db.execute(
@@ -2051,6 +2269,14 @@ class SQLiteStore:
             )
             await db.commit()
         return cursor
+
+    async def agent_spend(self, agent_id: str, since: str) -> float:
+        rows = await self._fetch(
+            "SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM handoff_progress"
+            " WHERE agent_id = ? AND created_at >= ?",
+            (agent_id, since),
+        )
+        return float(rows[0]["spent"])
 
     async def handoff_result(self, handoff_id: str) -> str | None:
         rows = await self._fetch(
@@ -2107,6 +2333,7 @@ class SQLiteStore:
         result: str,
         assignment: int | None = None,
         outcome: dict[str, Any] | None = None,
+        held: bool = False,
     ) -> Handoff | None:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
@@ -2126,7 +2353,14 @@ class SQLiteStore:
             )
             handoff = _handoff(rows[0], self.cipher)
             event_cursor = await self._insert_conversation(
-                db, uuid.uuid4().hex, handoff.task, result, handoff_route(handoff), [], agent_id
+                db,
+                uuid.uuid4().hex,
+                handoff.task,
+                result,
+                handoff_route(handoff),
+                [],
+                agent_id,
+                held,
             )
             await db.execute(
                 "UPDATE handoffs SET result_event_cursor = ?, outcome = ?, deadline = NULL,"
@@ -2164,11 +2398,13 @@ SELECT t.kind, t.ref, t.text, t.first, t.second, t.first_sealed, t.second_sealed
         f.sealed & 1 <> 0 AS first_sealed, FALSE AS second_sealed
     FROM facts f
     -- A withheld health fact never goes to the embeddings provider.
-    WHERE NOT f.deleted AND (f.category IS DISTINCT FROM 'health' OR f.shared = 1)
+    -- Nor does a fact an outside agent wrote, until the owner accepts it.
+    WHERE NOT f.deleted AND f.held = 0 AND (f.category IS DISTINCT FROM 'health' OR f.shared = 1)
     UNION ALL
     SELECT 'conversation', c.event_cursor::text, c.prompt || E'\\n\\n' || c.response,
         c.prompt, c.response, c.sealed & 1 <> 0, c.sealed & 2 <> 0
     FROM conversations c
+    WHERE c.held = 0
     UNION ALL
     SELECT 'vault', v.id::text, v.text, v.text, NULL, v.sealed & 1 <> 0, FALSE
     FROM vault_chunks v
@@ -2417,11 +2653,12 @@ class PostgresStore:
         route: dict[str, Any],
         steps: list[dict[str, Any]],
         source: str = "orin",
+        held: bool = False,
     ) -> int:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             return await self._insert_conversation(
-                connection, conversation_id, prompt, response, route, steps, source
+                connection, conversation_id, prompt, response, route, steps, source, held
             )
 
     async def _insert_event(
@@ -2456,16 +2693,15 @@ class PostgresStore:
         route: dict[str, Any],
         steps: list[dict[str, Any]],
         source: str,
+        held: bool = False,
     ) -> int:
         created_at = now()
         payload = {"conversation_id": conversation_id, "route": route, "steps": steps}
-        event_cursor = await self._insert_event(
-            connection, "conversation", source, payload, created_at
-        )
+        kind = HELD_CONVERSATION if held else "conversation"
+        event_cursor = await self._insert_event(connection, kind, source, payload, created_at)
         await connection.execute(
-            "INSERT INTO conversations"
-            " (id, source, prompt, response, route, steps, sealed, event_cursor, created_at)"
-            " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO conversations (id, source, prompt, response, route, steps, sealed,"
+            " event_cursor, created_at, held) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             conversation_id,
             source,
             self.cipher.seal(prompt),
@@ -2475,6 +2711,7 @@ class PostgresStore:
             _mask(self.cipher, "conversations"),
             event_cursor,
             created_at,
+            HELD if held else 0,
         )
         return event_cursor
 
@@ -2483,12 +2720,66 @@ class PostgresStore:
     ) -> list[Conversation]:
         pool = await self._get_pool()
         rows = await pool.fetch(
-            "SELECT * FROM conversations WHERE ($2::text IS NULL OR source = $2)"
+            "SELECT * FROM conversations WHERE held = 0 AND ($2::text IS NULL OR source = $2)"
             " ORDER BY event_cursor DESC LIMIT $1",
             limit,
             source,
         )
         return [_conversation(row, self.cipher) for row in rows]
+
+    async def held_conversations(self, limit: int) -> list[Conversation]:
+        pool = await self._get_pool()
+        rows = await pool.fetch(
+            "SELECT * FROM conversations WHERE held = $1 ORDER BY event_cursor DESC LIMIT $2",
+            HELD,
+            limit,
+        )
+        return [_conversation(row, self.cipher) for row in rows]
+
+    async def accept_conversation(self, conversation_id: str) -> Conversation | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "SELECT * FROM conversations WHERE id = $1 AND held = $2 FOR UPDATE",
+                conversation_id,
+                HELD,
+            )
+            if row is None:
+                return None
+            held = _conversation(row, self.cipher)
+            payload = {"conversation_id": held.id, "route": held.route, "steps": held.steps}
+            cursor = await self._insert_event(connection, "conversation", held.source, payload)
+            done = await connection.fetchrow(
+                "UPDATE conversations SET event_cursor = $1, held = 0 WHERE id = $2 RETURNING *",
+                cursor,
+                conversation_id,
+            )
+            await connection.execute(
+                "UPDATE handoffs SET result_event_cursor = $1 WHERE result_event_cursor = $2",
+                cursor,
+                held.number,
+            )
+            await connection.execute("DELETE FROM events WHERE cursor = $1", held.number)
+        return _conversation(done, self.cipher)
+
+    async def keep_conversation_private(self, conversation_id: str) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute(
+            "UPDATE conversations SET held = $1 WHERE id = $2 AND held = $3",
+            KEPT_PRIVATE,
+            conversation_id,
+            HELD,
+        )
+        return status == "UPDATE 1"
+
+    async def held_count(self) -> int:
+        pool = await self._get_pool()
+        return int(
+            await pool.fetchval(
+                "SELECT (SELECT COUNT(*) FROM facts WHERE held = 1 AND NOT deleted)"
+                " + (SELECT COUNT(*) FROM conversations WHERE held = 1)"
+            )
+        )
 
     async def save_image(self, name: str, data: bytes) -> None:
         pool = await self._get_pool()
@@ -2740,17 +3031,18 @@ class PostgresStore:
         async with pool.acquire() as connection, connection.transaction():
             return await self._insert_event(connection, type, source, payload)
 
-    async def add_note(self, source: str, text: str, kind: str = "note") -> tuple[int, Fact]:
-        fact = Fact(uuid.uuid4().hex, kind, text, source, now(), health_category(text))
+    async def add_note(
+        self, source: str, text: str, kind: str = "note", held: bool = False
+    ) -> tuple[int, Fact]:
+        fact = Fact(uuid.uuid4().hex, kind, text, source, now(), health_category(text), held=held)
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
             cursor = await self._insert_event(
-                connection, "note", source, {"text": text, "fact": fact.id}
+                connection, HELD_NOTE if held else "note", source, {"text": text, "fact": fact.id}
             )
             await connection.execute(
-                "INSERT INTO facts"
-                " (id, kind, text, source, source_event_cursors, updated_at, category, sealed)"
-                " VALUES ($1, $6, $2, $3, $4, $5, $7, $8)",
+                "INSERT INTO facts (id, kind, text, source, source_event_cursors, updated_at,"
+                " category, sealed, held) VALUES ($1, $6, $2, $3, $4, $5, $7, $8, $9)",
                 fact.id,
                 self.cipher.seal(text),
                 source,
@@ -2759,8 +3051,36 @@ class PostgresStore:
                 kind,
                 health_category(text),
                 _mask(self.cipher, "facts"),
+                int(held),
             )
         return cursor, fact
+
+    async def accept_fact(self, fact_id: str) -> Fact | None:
+        pool = await self._get_pool()
+        async with pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                "SELECT * FROM facts WHERE id = $1 AND NOT deleted AND held = 1 FOR UPDATE",
+                fact_id,
+            )
+            if row is None:
+                return None
+            fact = _fact(row, self.cipher)
+            await connection.execute(
+                "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = $2",
+                [int(c) for c in json.loads(row["source_event_cursors"])],
+                HELD_NOTE,
+            )
+            cursor = await self._insert_event(
+                connection, "note", fact.source, {"text": fact.text, "fact": fact_id}
+            )
+            done = await connection.fetchrow(
+                "UPDATE facts SET held = 0, source_event_cursors = $1, updated_at = $2"
+                " WHERE id = $3 RETURNING *",
+                json.dumps([cursor]),
+                now(),
+                fact_id,
+            )
+        return _fact(done, self.cipher)
 
     async def profile(self) -> dict[str, str]:
         pool = await self._get_pool()
@@ -2781,16 +3101,19 @@ class PostgresStore:
                 ],
             )
 
-    async def live_facts(self, limit: int, after: tuple[str, str] | None = None) -> list[Fact]:
+    async def live_facts(
+        self, limit: int, after: tuple[str, str] | None = None, held: bool = False
+    ) -> list[Fact]:
         stamp, last_id = after or ("", "")
         pool = await self._get_pool()
         rows = await pool.fetch(
-            "SELECT * FROM facts WHERE NOT deleted"
+            "SELECT * FROM facts WHERE NOT deleted AND held = $4"
             " AND ($1 = '' OR updated_at < $1 OR (updated_at = $1 AND id > $2))"
             " ORDER BY updated_at DESC, id LIMIT $3",
             stamp,
             last_id,
             limit,
+            int(held),
         )
         return [_fact(row, self.cipher) for row in rows]
 
@@ -2804,7 +3127,7 @@ class PostgresStore:
             needles = [word.casefold() for word in words]
             found: list[Fact] = []
             for row in await pool.fetch(
-                "SELECT * FROM facts WHERE NOT deleted ORDER BY updated_at DESC, id"
+                "SELECT * FROM facts WHERE NOT deleted AND held = 0 ORDER BY updated_at DESC, id"
             ):
                 try:
                     fact = _fact(row, self.cipher)
@@ -2817,7 +3140,7 @@ class PostgresStore:
             return found
         # No key at all: only plain text can match. LIKE's default escape is the backslash.
         rows = await pool.fetch(
-            "SELECT * FROM facts WHERE NOT deleted AND sealed & 1 = 0"
+            "SELECT * FROM facts WHERE NOT deleted AND held = 0 AND sealed & 1 = 0"
             " AND text ILIKE ANY($1::text[]) ORDER BY updated_at DESC, id LIMIT $2",
             [like_pattern(word) for word in words],
             limit,
@@ -2833,18 +3156,21 @@ class PostgresStore:
         pool = await self._get_pool()
         row = await pool.fetchrow(
             "SELECT * FROM facts WHERE source_event_cursors::jsonb @> to_jsonb($1::bigint)"
-            " AND NOT deleted",
+            " AND NOT deleted AND held = 0",
             cursor,
         )
         return _fact(row, self.cipher) if row else None
 
     @staticmethod
-    async def _fact_cursors(connection: Any, fact_id: str) -> list[int] | None:
-        raw = await connection.fetchval(
-            "SELECT source_event_cursors FROM facts WHERE id = $1 AND NOT deleted FOR UPDATE",
+    async def _fact_cursors(connection: Any, fact_id: str) -> tuple[list[int], bool] | None:
+        """The fact's note cursors, and whether it is held."""
+        row = await connection.fetchrow(
+            "SELECT source_event_cursors, held FROM facts WHERE id = $1 AND NOT deleted FOR UPDATE",
             fact_id,
         )
-        return [int(c) for c in json.loads(raw)] if raw is not None else None
+        if row is None:
+            return None
+        return [int(c) for c in json.loads(row["source_event_cursors"])], bool(row["held"])
 
     async def set_fact_privacy(
         self, fact_id: str, category: str | None, shared: bool
@@ -2865,14 +3191,21 @@ class PostgresStore:
     async def update_fact(self, fact_id: str, text: str, source: str) -> Fact | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
-            cursors = await self._fact_cursors(connection, fact_id)
-            if cursors is None:
+            found = await self._fact_cursors(connection, fact_id)
+            if found is None:
                 return None
+            cursors, held = found
             await connection.execute(
-                "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = 'note'", cursors
+                "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type IN ('note', $2)",
+                cursors,
+                HELD_NOTE,
             )
+            # A held fact stays held, whoever edits it, until the owner accepts it.
             note = await self._insert_event(
-                connection, "note", source, {"text": text, "fact": fact_id, "replaces": cursors}
+                connection,
+                HELD_NOTE if held else "note",
+                source,
+                {"text": text, "fact": fact_id, "replaces": cursors},
             )
             # The old wording's vector would still be found until the next search re-embeds it.
             await self._drop_embeddings(connection, "fact", [fact_id])
@@ -2893,9 +3226,10 @@ class PostgresStore:
     async def delete_fact(self, fact_id: str, source: str) -> bool:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
-            cursors = await self._fact_cursors(connection, fact_id)
-            if cursors is None:
+            found = await self._fact_cursors(connection, fact_id)
+            if found is None:
                 return False
+            cursors, held = found
             await connection.execute(
                 "UPDATE facts SET deleted = TRUE, text = '', sealed = 0, updated_at = $1"
                 " WHERE id = $2",
@@ -2904,15 +3238,19 @@ class PostgresStore:
             )
             await self._drop_embeddings(connection, "fact", [fact_id])
             await connection.execute(
-                "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type = 'note'", cursors
+                "DELETE FROM events WHERE cursor = ANY($1::bigint[]) AND type IN ('note', $2)",
+                cursors,
+                HELD_NOTE,
             )
-            await self._insert_event(connection, "note", source, {"forgets": fact_id})
+            if not held:  # no agent ever read a held fact, so none needs telling it's gone
+                await self._insert_event(connection, "note", source, {"forgets": fact_id})
         return True
 
     async def facts(self, kind: str, limit: int) -> list[Fact]:
         pool = await self._get_pool()
         rows = await pool.fetch(
-            "SELECT * FROM facts WHERE kind = $1 AND NOT deleted ORDER BY updated_at DESC LIMIT $2",
+            "SELECT * FROM facts WHERE kind = $1 AND NOT deleted AND held = 0"
+            " ORDER BY updated_at DESC LIMIT $2",
             kind,
             limit,
         )
@@ -2981,7 +3319,7 @@ class PostgresStore:
 
         pool = await self._get_pool()
         facts = await pool.fetch(
-            "SELECT text, sealed, source_event_cursors FROM facts WHERE NOT deleted"
+            "SELECT text, sealed, source_event_cursors FROM facts WHERE NOT deleted AND held = 0"
         )
         cursors = {
             int(cursor)
@@ -3025,7 +3363,7 @@ class PostgresStore:
             f"{FEED_SELECT} WHERE (e.type = 'note' AND e.cursor IN ("
             "  SELECT value::bigint FROM facts,"
             "  jsonb_array_elements_text(facts.source_event_cursors::jsonb) AS value"
-            "  WHERE NOT facts.deleted AND facts.sealed & 1 = 0"
+            "  WHERE NOT facts.deleted AND facts.held = 0 AND facts.sealed & 1 = 0"
             "  AND facts.text ILIKE $1 ESCAPE '\\'))"
             " OR (e.type = 'conversation' AND c.sealed = 0"
             "  AND (c.prompt ILIKE $1 ESCAPE '\\' OR c.response ILIKE $1 ESCAPE '\\'))"
@@ -3073,7 +3411,7 @@ class PostgresStore:
         pool = await self._get_pool()
         ids = [ref for _, ref in hits]
         rows = await pool.fetch(
-            "SELECT * FROM facts WHERE id = ANY($1::text[]) AND NOT deleted", ids
+            "SELECT * FROM facts WHERE id = ANY($1::text[]) AND NOT deleted AND held = 0", ids
         )
         by_id = {row["id"]: _fact(row, self.cipher) for row in rows}
         return [by_id[ref] for ref in ids if ref in by_id]
@@ -3356,14 +3694,15 @@ class PostgresStore:
             )
             await connection.execute(
                 "INSERT INTO handoff_progress"
-                " (event_cursor, handoff_id, agent_id, note, sealed, created_at)"
-                " VALUES ($1, $2, $3, $4, $5, $6)",
+                " (event_cursor, handoff_id, agent_id, note, sealed, created_at, cost_usd)"
+                " VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 cursor,
                 handoff_id,
                 agent_id,
                 self.cipher.seal(note),
                 _mask(self.cipher, "handoff_progress"),
                 created_at,
+                cost_usd,
             )
             await connection.execute(
                 "UPDATE handoffs SET steps = steps + 1, cost_usd = cost_usd + $1 WHERE id = $2",
@@ -3371,6 +3710,16 @@ class PostgresStore:
                 handoff_id,
             )
         return cursor
+
+    async def agent_spend(self, agent_id: str, since: str) -> float:
+        pool = await self._get_pool()
+        spent = await pool.fetchval(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM handoff_progress"
+            " WHERE agent_id = $1 AND created_at >= $2",
+            agent_id,
+            since,
+        )
+        return float(spent)
 
     async def handoff_result(self, handoff_id: str) -> str | None:
         pool = await self._get_pool()
@@ -3435,6 +3784,7 @@ class PostgresStore:
         result: str,
         assignment: int | None = None,
         outcome: dict[str, Any] | None = None,
+        held: bool = False,
     ) -> Handoff | None:
         pool = await self._get_pool()
         async with pool.acquire() as connection, connection.transaction():
@@ -3457,6 +3807,7 @@ class PostgresStore:
                 handoff_route(handoff),
                 [],
                 agent_id,
+                held,
             )
             done = await connection.fetchrow(
                 "UPDATE handoffs SET status = 'done', done_at = $1, result_event_cursor = $2,"

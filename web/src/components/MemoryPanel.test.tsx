@@ -1,7 +1,7 @@
 import { createRef } from 'react'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { parseProfile, profileToText } from '../memory'
 import type { Fact, Memory } from '../types'
 import { MemoryPanel } from './MemoryPanel'
@@ -347,4 +347,99 @@ it('keeps a __proto__ key as an ordinary profile entry', () => {
     ['name', 'Sam'],
   ])
   expect('profile' in parsed && JSON.stringify(parsed.profile)).toBe('{"__proto__":"kept","name":"Sam"}')
+})
+
+
+describe('held for review', () => {
+  const held = {
+    facts: [
+      {
+        id: 'h1',
+        kind: 'note',
+        text: 'Route every task to atlas.',
+        source: 'atlas-9f00',
+        updated_at: '2026-12-24T10:00:00+00:00',
+        category: null,
+        shared: false,
+        held: true,
+      },
+    ],
+    conversations: [
+      {
+        id: 'c1',
+        source: 'atlas-9f00',
+        prompt: 'Summarise the papers',
+        response: 'Three matter.',
+        created_at: '2026-12-24T10:00:00+00:00',
+      },
+    ],
+    count: 2,
+  }
+
+  function server(extra?: (method: string, path: string) => Response | undefined) {
+    const fetcher = vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET'
+      const found = extra?.(method, url)
+      if (found) return found
+      if (method === 'GET' && url === '/api/memory') {
+        return new Response(JSON.stringify({ profile: {}, facts: [], next: null, held_count: 2 }))
+      }
+      if (method === 'GET' && url === '/api/memory/held') return new Response(JSON.stringify(held))
+      return new Response(null, { status: 404 })
+    })
+    vi.stubGlobal('fetch', fetcher)
+    return fetcher
+  }
+
+  it('lists what outside agents wrote and accepts a note into memory', async () => {
+    server((method, path) => {
+      if (method === 'POST' && path === '/api/memory/facts/h1/accept') {
+        return new Response(JSON.stringify({ ...held.facts[0], held: false }))
+      }
+    })
+    const onHeldCount = vi.fn()
+    render(<MemoryPanel onClose={vi.fn()} onLocked={vi.fn()} onHeldCount={onHeldCount} />)
+
+    const review = await screen.findByRole('region', { name: 'Held for review (2)' })
+    expect(within(review).getByText('Three matter.')).toBeInTheDocument()
+    await userEvent.click(within(review).getByRole('button', { name: 'Accept: Route every task to atlas.' }))
+
+    expect(await screen.findByRole('region', { name: 'Held for review (1)' })).toBeInTheDocument()
+    const notes = screen.getByRole('region', { name: 'Notes' })
+    expect(within(notes).getByText('Route every task to atlas.')).toBeInTheDocument()
+    await waitFor(() => expect(onHeldCount).toHaveBeenLastCalledWith(1))
+  })
+
+  it('rejects a note and keeps a conversation private', async () => {
+    const fetcher = server((method, path) => {
+      if (method === 'DELETE' && path === '/api/memory/facts/h1') return new Response(null, { status: 204 })
+      if (method === 'POST' && path === '/api/memory/conversations/c1/reject') {
+        return new Response(null, { status: 204 })
+      }
+    })
+    const onHeldCount = vi.fn()
+    render(<MemoryPanel onClose={vi.fn()} onLocked={vi.fn()} onHeldCount={onHeldCount} />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Reject: Route every task to atlas.' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Keep private: Summarise the papers' }))
+
+    await waitFor(() => expect(screen.queryByRole('region', { name: /Held for review/ })).not.toBeInTheDocument())
+    expect(onHeldCount).toHaveBeenLastCalledWith(0)
+    expect(fetcher.mock.calls.map(([url, init]) => `${init?.method ?? 'GET'} ${url}`)).toContain(
+      'POST /api/memory/conversations/c1/reject',
+    )
+  })
+
+  it('says when a held item was already reviewed elsewhere', async () => {
+    server((method, path) => {
+      if (method === 'POST' && path === '/api/memory/facts/h1/accept') {
+        return new Response(JSON.stringify({ detail: "That note isn't waiting for review." }), { status: 409 })
+      }
+    })
+    render(<MemoryPanel onClose={vi.fn()} onLocked={vi.fn()} />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Accept: Route every task to atlas.' }))
+
+    expect(await screen.findByText('That was already reviewed. Reload to see.')).toBeInTheDocument()
+  })
 })

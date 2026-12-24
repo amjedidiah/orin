@@ -12,6 +12,8 @@ type Props = {
   /** Opens the memory editor. Absent where there is no owner memory to show. */
   onMemory?: () => void
   memoryRef?: Ref<HTMLButtonElement>
+  /** Notes and conversations from outside agents waiting for the owner's review. */
+  memoryHeld?: number
   /** Opens the scheduled jobs. Absent where there are none to show. */
   onJobs?: () => void
   /** Opens the job search's CV and applications. Absent where there are none to show. */
@@ -30,6 +32,7 @@ export function JackField({
   lockDisabled,
   onMemory,
   memoryRef,
+  memoryHeld = 0,
   onJobs,
   onApplications,
   applicationsRef,
@@ -98,11 +101,16 @@ export function JackField({
           type="button"
           ref={memoryRef}
           className="lock-board memory-button"
-          aria-label="Memory"
+          aria-label={memoryHeld > 0 ? `Memory, ${memoryHeld} held for review` : 'Memory'}
           onClick={onMemory}
         >
           <BookOpen aria-hidden="true" size={15} />
           <span className="lock-board-label">Memory</span>
+          {memoryHeld > 0 && (
+            <span className="button-count" aria-hidden="true">
+              {memoryHeld}
+            </span>
+          )}
         </button>
       )}
       {onJobs && (

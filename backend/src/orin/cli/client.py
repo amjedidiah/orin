@@ -97,6 +97,14 @@ class OrinClient:
         except ValueError as error:
             raise OrinError("Orin did not return JSON. Check ORIN_URL.") from error
 
+    def _send(self, method: str, path: str, **kwargs: Any) -> None:
+        """A request whose answer has no body (204)."""
+        try:
+            response = self.http.request(method, path, **kwargs)
+        except httpx.TransportError as error:
+            raise Unreachable(f"Can't reach Orin at {self.url} ({error}).") from error
+        self._check(response)
+
     def chat(self, message: str) -> Iterator[dict[str, Any]]:
         """Orin's server-sent events for one call, as they arrive."""
         try:
@@ -151,6 +159,25 @@ class OrinClient:
             "allow_other_host": allow_other_host,
         }
         return self._request("POST", "/api/agents", json=body)
+
+    def change_agent(self, agent_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """Change what the owner sets on an agent; fields left out stay as they are."""
+        return self._request("PATCH", f"/api/agents/{agent_id}", json=changes)
+
+    def held(self) -> dict[str, Any]:
+        """Notes and conversations from outside agents waiting for the owner's review."""
+        return self._request("GET", "/api/memory/held")
+
+    def accept_held(self, kind: str, item_id: str) -> None:
+        path = "facts" if kind == "fact" else "conversations"
+        self._send("POST", f"/api/memory/{path}/{item_id}/accept")
+
+    def reject_held(self, kind: str, item_id: str) -> None:
+        """A note is deleted; a conversation stays in the owner's history, kept private."""
+        if kind == "fact":
+            self.forget(item_id)
+        else:
+            self._send("POST", f"/api/memory/conversations/{item_id}/reject")
 
     def revoke_agent(self, agent_id: str) -> dict[str, Any]:
         return self._request("DELETE", f"/api/agents/{agent_id}")

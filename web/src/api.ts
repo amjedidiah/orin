@@ -10,6 +10,7 @@ import type {
   Fact,
   FactKind,
   HandoffDetail,
+  Held,
   Job,
   JobRun,
   Memory,
@@ -112,13 +113,14 @@ type MemoryPage = Memory & { next: string | null }
 
 /** The profile and every fact: the API sends facts a page at a time. */
 export async function fetchMemory(): Promise<Memory> {
-  let page: MemoryPage = await (await request('/memory')).json()
+  const first: MemoryPage = await (await request('/memory')).json()
+  let page = first
   const facts = [...page.facts]
   while (page.next) {
     page = await (await request(`/memory?after=${encodeURIComponent(page.next)}`)).json()
     facts.push(...page.facts)
   }
-  return { profile: page.profile, facts }
+  return { profile: page.profile, facts, held_count: first.held_count }
 }
 
 export async function addFact(text: string, kind: FactKind): Promise<Fact> {
@@ -372,4 +374,24 @@ export async function keepCard(id: string): Promise<Agent> {
 export async function revokeAgent(id: string): Promise<Agent> {
   const response = await request(`/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
   return ((await response.json()) as { agent: Agent }).agent
+}
+
+/** What outside agents wrote and the owner hasn't reviewed: kept from models and agents. */
+export async function fetchHeld(): Promise<Held> {
+  return (await request('/memory/held')).json()
+}
+
+export async function fetchHeldCount(): Promise<number> {
+  return ((await (await request('/memory/held/count')).json()) as { count: number }).count
+}
+
+export async function acceptFact(id: string): Promise<Fact> {
+  const path = `/memory/facts/${encodeURIComponent(id)}/accept`
+  return (await request(path, { method: 'POST' }, true)).json()
+}
+
+/** Share a held conversation, or keep it private for good (`accept` false). */
+export async function reviewConversation(id: string, accept: boolean): Promise<void> {
+  const path = `/memory/conversations/${encodeURIComponent(id)}/${accept ? 'accept' : 'reject'}`
+  await request(path, { method: 'POST' }, true)
 }

@@ -490,6 +490,65 @@ def memory_list() -> None:
     out.print(facts if memory["facts"] else "No facts yet. Try `orin remember`.")
 
 
+HELD_ID = "id from `orin memory held`"
+
+
+def _held_kind(client: OrinClient, item_id: str) -> str:
+    """Whether the held item with this id is a note (fact) or a conversation."""
+    held = client.held()
+    if any(f["id"] == item_id for f in held["facts"]):
+        return "fact"
+    if any(c["id"] == item_id for c in held["conversations"]):
+        return "conversation"
+    raise fail(f"Nothing held has id {item_id}. `orin memory held` shows the ids.")
+
+
+@memory_app.command("held")
+def memory_held() -> None:
+    """What outside agents wrote and you haven't reviewed: kept from models and agents."""
+    with client_for(config_file.load()) as client:
+        try:
+            held = client.held()
+        except OrinError as error:
+            raise fail(str(error)) from error
+    if not held["count"]:
+        out.print("Nothing is waiting for review.")
+        return
+    table = Table(title="Held for review", title_justify="left")
+    for column in ("id", "kind", "text", "from", "when"):
+        table.add_column(column)
+    for f in held["facts"]:
+        table.add_row(Text(f["id"]), "note", Text(f["text"]), Text(f["source"]), f["updated_at"])
+    for c in held["conversations"]:
+        text = f"{c['prompt']}\n{c['response']}".strip()
+        table.add_row(Text(c["id"]), "conversation", Text(text), Text(c["source"]), c["created_at"])
+    out.print(table)
+
+
+@memory_app.command("accept")
+def memory_accept(item_id: Annotated[str, typer.Argument(help=HELD_ID)]) -> None:
+    """Share a held note or conversation with models and agents."""
+    with client_for(config_file.load()) as client:
+        try:
+            client.accept_held(_held_kind(client, item_id), item_id)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(f"Accepted {item_id}: models and agents can use it now.", markup=False)
+
+
+@memory_app.command("reject")
+def memory_reject(item_id: Annotated[str, typer.Argument(help=HELD_ID)]) -> None:
+    """Delete a held note, or keep a held conversation private for good."""
+    with client_for(config_file.load()) as client:
+        try:
+            kind = _held_kind(client, item_id)
+            client.reject_held(kind, item_id)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    done = "deleted it" if kind == "fact" else "kept in your history, away from models and agents"
+    err.print(f"Rejected {item_id}: {done}.", markup=False)
+
+
 def export_markdown(memory: dict[str, Any]) -> str:
     lines = ["# What Orin remembers", "", "## Profile", ""]
     if memory["profile"]:

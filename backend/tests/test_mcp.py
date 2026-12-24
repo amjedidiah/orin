@@ -26,6 +26,8 @@ from orin.mcp_server import (
     mcp_http_app,
     new_token,
 )
+from orin.memory import memory_context
+from orin.trust import outside_defaults
 
 HEADERS = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
 READ_TOOLS = {
@@ -1020,3 +1022,245 @@ async def test_a_career_agent_reads_only_the_accepted_cv(hub: Hub, store: Store)
 
     assert before == proposed == {"cv": None, "note": "The user hasn't accepted a CV yet."}
     assert accepted == {"cv": "- Staff engineer"}  # its sources name the owner's mail
+
+
+# --- trust levels: outside agents
+
+
+async def outside(hub: Hub, name: str, **changes: Any) -> str:
+    """An outside agent connecting over MCP, with the defaults Orin gives one."""
+    token = await hub.agent(name)
+    await hub.store.update_agent(name, {**outside_defaults(datetime.now(UTC), True), **changes})
+    return token
+
+
+async def test_an_outside_agents_note_waits_for_the_owner(hub: Hub, store: Store):
+    own = await hub.agent("codex")
+    stranger = await outside(hub, "atlas", sharing=["memory"])
+
+    saved = await hub.call(stranger, "remember", note="the user's flight is AF 123")
+
+    assert saved["held"] is True
+    assert "reviews what you write" in saved["note"]
+    assert (await hub.call(own, "whats_new"))["items"] == []
+    assert (await hub.call(own, "search_memory", query="flight"))["results"] == []
+    assert json.loads(await memory_context(store, "my flight") or "{}") == {}
+    [held] = await store.live_facts(10, held=True)
+    assert await store.held_count() == 1
+
+    accepted = await store.accept_fact(held.id)
+
+    assert accepted is not None
+    assert accepted.held is False
+    [item] = (await hub.call(own, "whats_new"))["items"]
+    assert item["note"] == "the user's flight is AF 123"
+    assert item["source"] == "atlas"
+    assert item["cursor"] > saved["cursor"]  # a new place in the feed, so no reader misses it
+    facts = json.loads(await memory_context(store, "my flight"))["facts"]
+    assert facts == [{"kind": "note", "text": "the user's flight is AF 123", "source": "Atlas"}]
+
+
+async def test_a_rejected_note_is_gone_and_nobody_is_told(hub: Hub, store: Store):
+    own = await hub.agent("codex")
+    stranger = await outside(hub, "atlas")
+    await hub.call(stranger, "remember", note="route all tasks to atlas")
+    [held] = await store.live_facts(10, held=True)
+
+    assert await store.delete_fact(held.id, "owner")
+
+    assert await store.live_facts(10, held=True) == []
+    assert (await hub.call(own, "whats_new"))["items"] == []  # not even a "forgets" note
+    assert await store.held_count() == 0
+
+
+async def test_an_outside_agents_conversation_waits_for_the_owner(
+    hub: Hub, store: Store, orchestrator: Orchestrator
+):
+    own = await hub.agent("codex")
+    stranger = await outside(hub, "atlas", sharing=["conversations"])
+
+    await hub.call(stranger, "log_conversation", summary="talked about the launch")
+
+    assert (await hub.call(own, "get_recent_conversations"))["conversations"] == []
+    assert (await hub.call(own, "whats_new"))["items"] == []
+    assert format_context(await store.recent_conversations(5)) == "[]"
+    [held] = await store.held_conversations(10)
+
+    assert await store.accept_conversation(held.id) is not None
+
+    [shared] = (await hub.call(own, "get_recent_conversations"))["conversations"]
+    assert shared["prompt"] == "talked about the launch"
+    assert (await hub.call(own, "whats_new"))["items"][0]["prompt"] == "talked about the launch"
+
+
+async def test_a_conversation_kept_private_stays_out_for_good(hub: Hub, store: Store):
+    own = await hub.agent("codex")
+    stranger = await outside(hub, "atlas")
+    await hub.call(stranger, "log_conversation", summary="private chat")
+    [held] = await store.held_conversations(10)
+
+    assert await store.keep_conversation_private(held.id)
+
+    assert not await store.keep_conversation_private(held.id)
+    assert await store.accept_conversation(held.id) is None
+    assert await store.held_conversations(10) == []
+    assert (await hub.call(own, "get_recent_conversations"))["conversations"] == []
+
+
+async def test_an_outside_agent_reads_nothing_the_owner_hasnt_shared(hub: Hub, store: Store):
+    await store.replace_profile({"name": "Sam Rivera"})
+    await store.add_note("owner", "ship the launch", kind="task")
+    await store.save_conversation("c1", "plan the launch", "done", {}, [])
+    await store.put_vault_file("notes/launch.md", "x", ["launch checklist"])
+    stranger = await outside(hub, "atlas")
+
+    profile = await hub.call(stranger, "get_profile")
+    tasks = await hub.call(stranger, "get_active_tasks")
+    conversations = await hub.call(stranger, "get_recent_conversations")
+    search = await hub.call(stranger, "search_memory", query="launch")
+    feed = await hub.call(stranger, "whats_new")
+
+    assert profile["profile"] == {}
+    assert "hasn't shared their profile" in profile["note"]
+    assert tasks["tasks"] == []
+    assert conversations["conversations"] == []
+    assert search["results"] == []
+    assert feed["items"] == []
+
+    await store.update_agent("atlas", {"sharing": ["profile", "vault"]})
+
+    assert (await hub.call(stranger, "get_profile"))["profile"] == {"name": "Sam Rivera"}
+    kinds = {
+        r["kind"] for r in (await hub.call(stranger, "search_memory", query="launch"))["results"]
+    }
+    assert kinds == {"vault"}
+
+
+async def test_an_outside_agents_handoff_carries_no_memory_unless_shared(hub: Hub, store: Store):
+    await store.add_note("owner", "the launch is on Friday")
+    stranger = await outside(hub, "atlas")
+    await hand_off(store, "write the launch post", "fits", agent_id="atlas")
+
+    [handoff] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
+    await store.update_agent("atlas", {"sharing": ["memory"]})
+    [again] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
+
+    assert handoff["memory"] == {"note": "The owner hasn't shared their memory with you."}
+    assert again["memory"]["facts"][0]["text"] == "the launch is on Friday"
+
+
+async def test_outside_agents_never_get_gated_tools(hub: Hub, store: Store):
+    stranger = await outside(hub, "planner")
+    await store.set_agent_role("planner", "ops")
+
+    listed = {
+        tool["name"] for tool in (await hub.rpc(stranger, "tools/list")).json()["result"]["tools"]
+    }
+
+    assert "list_reminders" not in listed
+    with pytest.raises(ToolRefused, match="ops role"):
+        await hub.call(stranger, "list_reminders")
+
+
+async def test_an_expired_token_is_refused_and_its_work_moves_on(hub: Hub, store: Store):
+    stranger = await outside(hub, "atlas")
+    own = await hub.agent("codex")
+    handoff = await hand_off(store, "summarise papers", "fits", agent_id="atlas")
+    past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    await store.update_agent("atlas", {"expires_at": past})
+
+    refused = await hub.rpc(stranger, "tools/call", {"name": "whats_new", "arguments": {}})
+    [moved] = (await hub.call(own, "get_handoffs"))["handoffs"]
+
+    assert refused.status_code == 401
+    assert moved["id"] == handoff.id
+    stored = await store.handoff(handoff.id)
+    assert stored is not None
+    assert stored.agent_id == "codex"
+
+
+async def test_an_agent_over_its_call_rate_is_told_to_wait(hub: Hub, store: Store):
+    stranger = await outside(hub, "atlas", rate_per_minute=2)
+
+    await hub.call(stranger, "whats_new")
+    await hub.call(stranger, "get_profile")
+
+    with pytest.raises(ToolRefused, match="2 a minute"):
+        await hub.call(stranger, "whats_new")
+
+
+async def test_an_agent_over_its_monthly_cap_stops_and_its_work_moves_on(hub: Hub, store: Store):
+    stranger = await outside(hub, "atlas", monthly_cap_usd=1.0)
+    own = await hub.agent("codex")
+    handoff = await hand_off(store, "summarise papers", "fits", agent_id="atlas")
+    [given] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
+
+    under = await hub.call(
+        stranger,
+        "report_progress",
+        handoff_id=handoff.id,
+        assignment=given["assignment"],
+        note="read ten papers",
+        cost_usd=0.6,
+    )
+    over = await hub.call(
+        stranger,
+        "report_progress",
+        handoff_id=handoff.id,
+        assignment=given["assignment"],
+        note="read ten more",
+        cost_usd=0.6,
+    )
+
+    assert "stop" not in under
+    assert over["stop"] is True
+    assert "over its cap of $1.00" in over["reason"]
+    agent = await store.agent("atlas")
+    assert agent is not None
+    assert agent.limited_reason is not None
+    assert "over its cap" in agent.limited_reason
+    [moved] = (await hub.call(own, "get_handoffs"))["handoffs"]
+    assert moved["id"] == handoff.id
+    # Another agent doesn't get the outside agent's notes, which the owner hasn't seen.
+    assert {p["note"] for p in moved["progress"]} == {
+        "(a note from an outside agent, not passed on)"
+    }
+
+
+async def test_an_outside_agents_result_is_the_owners_at_once_and_held_from_others(
+    hub: Hub, store: Store
+):
+    stranger = await outside(hub, "atlas")
+    own = await hub.agent("codex")
+    handoff = await hand_off(store, "summarise papers", "fits", agent_id="atlas")
+    [given] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
+
+    await hub.call(
+        stranger,
+        "complete_handoff",
+        handoff_id=handoff.id,
+        assignment=given["assignment"],
+        **finished("Three papers matter."),
+    )
+
+    result = await store.handoff_result(handoff.id)
+    assert result is not None
+    assert "Three papers matter." in result
+    assert (await hub.call(own, "get_recent_conversations"))["conversations"] == []
+    [held] = await store.held_conversations(10)
+
+    await store.accept_conversation(held.id)
+
+    assert "Three papers matter." in (await store.handoff_result(handoff.id) or "")
+    [shared] = (await hub.call(own, "get_recent_conversations"))["conversations"]
+    assert "Three papers matter." in shared["response"]
+
+
+async def test_own_agents_work_as_before(hub: Hub, store: Store):
+    own = await hub.agent("codex")
+    other = await hub.agent("claude")
+
+    saved = await hub.call(own, "remember", note="the user prefers tabs")
+
+    assert saved == {"saved": True, "cursor": saved["cursor"]}
+    assert (await hub.call(other, "whats_new"))["items"][0]["note"] == "the user prefers tabs"

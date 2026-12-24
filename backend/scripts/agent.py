@@ -5,6 +5,9 @@ Run from `backend/`:
 
     uv run python scripts/agent.py add "Muse Code" --write
     uv run python scripts/agent.py add-card https://agent.example --name Atlas
+    uv run python scripts/agent.py add "Partner bot" --write --outside
+    uv run python scripts/agent.py share partner-bot-1a2b --memory
+    uv run python scripts/agent.py limits partner-bot-1a2b --per-minute 20 --monthly-cap 5
     uv run python scripts/agent.py list
     uv run python scripts/agent.py revoke muse-code-1a2b
     uv run python scripts/agent.py define-role coding --description "Changes code" \
@@ -29,11 +32,12 @@ from datetime import UTC, datetime
 from orin import agent_cards, card_text
 from orin.config import get_settings
 from orin.crypto import Cipher
-from orin.db import PostgresStore, Store, make_store
+from orin.db import A2A_AGENT, SHARE_KEYS, PostgresStore, Store, make_store
 from orin.guardrails import claude_settings, codex_config
 from orin.handoffs import release_agent
 from orin.mcp_server import READ_SCOPE, WRITE_SCOPE, hash_token, new_token
 from orin.roles import ROLE_NAME, Role, load_roles, save_roles
+from orin.trust import expiry, outside_defaults
 
 
 def allowlist(items: list[str] | None) -> str:
@@ -81,6 +85,33 @@ async def add_from_card(store: Store, args: argparse.Namespace) -> None:
     print(f"agent: {agent.id} (outside, reached over A2A at {agent.endpoint})")
 
 
+async def change_trust(store: Store, args: argparse.Namespace) -> str:
+    agent = await store.agent(args.agent_id)
+    if agent is None:
+        return "no agent with that id"
+    at = datetime.now(UTC)
+    changes: dict = {}
+    if args.command == "trust":
+        if agent.kind == A2A_AGENT and args.level == "own":
+            return "an agent reached over A2A is always outside"
+        if args.level == "outside" and not agent.outside:
+            changes = outside_defaults(at, token=agent.kind != A2A_AGENT)
+            if agent.expires_at:
+                changes.pop("expires_at", None)
+        changes["trust"] = args.level
+    elif args.command == "share":
+        changes["sharing"] = [key for key in SHARE_KEYS if getattr(args, key)]
+    else:
+        if args.per_minute is not None:
+            changes["rate_per_minute"] = args.per_minute
+        if args.monthly_cap is not None:
+            changes["monthly_cap_usd"] = args.monthly_cap
+        if args.expires_in_days is not None:
+            changes["expires_at"] = expiry(args.expires_in_days, at)
+    await store.update_agent(agent.id, changes)
+    return "updated"
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Manage the agents connected to Orin.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -88,6 +119,25 @@ async def main() -> None:
     add.add_argument("name")
     add.add_argument("--write", action="store_true", help="allow writes (default: read-only)")
     add.add_argument("--strength", action="append", default=[], help="repeatable")
+    add.add_argument(
+        "--outside",
+        action="store_true",
+        help="someone else runs it: its writes wait for you, it reads only what you share, "
+        "and its token expires",
+    )
+    add.add_argument("--expires-in-days", type=int, help="token lifetime (outside: 30)")
+    trust = commands.add_parser("trust", help="own (trusted like you) or outside")
+    trust.add_argument("agent_id")
+    trust.add_argument("level", choices=["own", "outside"])
+    share = commands.add_parser("share", help="what an outside agent may read (replaces the list)")
+    share.add_argument("agent_id")
+    for key in SHARE_KEYS:
+        share.add_argument(f"--{key}", action="store_true")
+    limits = commands.add_parser("limits", help="calls a minute, monthly cap and token lifetime")
+    limits.add_argument("agent_id")
+    limits.add_argument("--per-minute", type=int)
+    limits.add_argument("--monthly-cap", type=float, help="US dollars, as the agent reports them")
+    limits.add_argument("--expires-in-days", type=int)
     add_card = commands.add_parser(
         "add-card", help="add an outside agent from its A2A Agent Card, after a preview"
     )
@@ -165,16 +215,25 @@ async def main() -> None:
             agent = await store.create_agent(
                 agent_id(args.name), args.name, hash_token(token), scopes, args.strength
             )
-            print(f"agent: {agent.id} ({' '.join(agent.scopes)})")
+            at = datetime.now(UTC)
+            changes = outside_defaults(at, token=True) if args.outside else {}
+            if args.expires_in_days:
+                changes["expires_at"] = expiry(args.expires_in_days, at)
+            await store.update_agent(agent.id, changes)
+            trust = "outside" if args.outside else "own"
+            print(f"agent: {agent.id} ({' '.join(agent.scopes)}, {trust})")
             print(f"token (shown once, store it in your agent's config): {token}")
         elif args.command == "add-card":
             try:
                 await add_from_card(store, args)
             except agent_cards.CardError as error:
                 raise SystemExit(f"couldn't use that card: {error}") from error
+        elif args.command in ("trust", "share", "limits"):
+            print(await change_trust(store, args))
         elif args.command == "list":
             for agent in await store.list_agents():
                 state = "revoked" if agent.revoked_at else " ".join(agent.scopes)
+                state += f", {agent.trust}"
                 role = agent.role or "any work"
                 seen = agent.last_seen_at or "-"
                 print(f"{agent.id}\t{agent.name}\t{state}\t{role}\tlast seen {seen}")

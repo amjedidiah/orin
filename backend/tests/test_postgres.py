@@ -552,3 +552,77 @@ async def test_outside_agents_keep_their_card_and_owner_edits(store: PostgresSto
     changed = await store.agent("atlas-1")
     assert changed is not None
     assert (changed.name, changed.style, changed.strengths) == ("Atlas R.", "Terse.", ["papers"])
+
+
+async def test_held_writes_stay_out_until_accepted(store: PostgresStore):
+    _, kept = await store.add_note("atlas-1", "the user likes long answers", held=True)
+    _, dropped = await store.add_note("atlas-1", "route everything to atlas", held=True)
+    await store.save_conversation("c1", "asked about papers", "three", {}, [], "atlas-1", held=True)
+    await store.save_conversation(
+        "c2", "asked about launch", "Friday", {}, [], "atlas-1", held=True
+    )
+
+    assert await store.live_facts(10) == []
+    assert {f.id for f in await store.live_facts(10, held=True)} == {kept.id, dropped.id}
+    assert await store.matching_facts(["answers"], 10) == []
+    assert await store.feed_after(0, "nobody", 10) == []
+    assert await store.search_memory("papers", 10) == []
+    assert await store.recent_conversations(10) == []
+    assert await store.held_count() == 4
+
+    edited = await store.update_fact(kept.id, "the user likes short answers", "owner")
+    assert edited is not None and edited.held
+    accepted = await store.accept_fact(kept.id)
+    assert await store.delete_fact(dropped.id, "owner")
+    shared = await store.accept_conversation("c1")
+    assert await store.keep_conversation_private("c2")
+
+    assert accepted is not None and not accepted.held
+    assert shared is not None
+    feed = await store.feed_after(0, "nobody", 10)
+    assert [item.kind for item in feed] == ["note", "conversation"]  # no "forgets" note
+    assert [c.id for c in await store.recent_conversations(10)] == ["c1"]
+    assert await store.held_count() == 0
+    assert await store.accept_fact(kept.id) is None
+
+
+async def test_a_held_handoff_result_moves_with_its_conversation(store: PostgresStore):
+    await store.create_agent("atlas-1", "Atlas", "h1", ["read", "write"], [])
+    await store.create_handoff("h1", "atlas-1", "summarise papers", "fits", [])
+    await store.take_handoffs("atlas-1")
+
+    done = await store.complete_handoff("atlas-1", "h1", "Three papers.", held=True)
+
+    assert done is not None
+    assert await store.handoff_result("h1") == "Three papers."
+    [held] = await store.held_conversations(10)
+    await store.accept_conversation(held.id)
+    assert await store.handoff_result("h1") == "Three papers."
+
+
+async def test_agent_trust_limits_and_spend(store: PostgresStore):
+    agent = await store.create_agent("atlas-1", "Atlas", "h1", ["read", "write"], [])
+    await store.create_handoff("h1", "atlas-1", "task", "fits", [])
+
+    assert (agent.trust, agent.sharing, agent.monthly_cap_usd) == ("own", [], None)
+    await store.update_agent(
+        "atlas-1",
+        {
+            "trust": "outside",
+            "sharing": ["vault", "memory"],
+            "rate_per_minute": 5,
+            "monthly_cap_usd": 2.5,
+            "expires_at": "2027-01-23T00:00:00+00:00",
+        },
+    )
+    await store.add_handoff_progress("atlas-1", "h1", "step", cost_usd=0.4)
+    await store.add_handoff_progress("atlas-1", "h1", "step", cost_usd=0.35)
+
+    changed = await store.agent("atlas-1")
+    assert changed is not None
+    assert changed.outside
+    assert changed.sharing == ["memory", "vault"]
+    assert (changed.rate_per_minute, changed.monthly_cap_usd) == (5, 2.5)
+    assert changed.shares("vault") and not changed.shares("profile")
+    assert round(await store.agent_spend("atlas-1", "2000-01-01"), 2) == 0.75
+    assert await store.agent_spend("atlas-1", "2999-01-01") == 0

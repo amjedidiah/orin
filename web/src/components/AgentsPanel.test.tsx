@@ -49,6 +49,12 @@ const OWN: Agent = {
   card_checked_at: null,
   skills: [],
   card_change: null,
+  trust: 'own',
+  sharing: [],
+  expires_at: null,
+  rate_per_minute: null,
+  monthly_cap_usd: null,
+  spent_this_month: 0,
 }
 
 const OUTSIDE: Agent = {
@@ -68,6 +74,11 @@ const OUTSIDE: Agent = {
   card_signed: 'valid',
   card_checked_at: '2026-12-24T10:00:00+00:00',
   skills: CARD.skills,
+  trust: 'outside',
+  sharing: ['memory'],
+  rate_per_minute: 30,
+  monthly_cap_usd: 10,
+  spent_this_month: 2.5,
 }
 
 type Reply = { status: number; body?: unknown }
@@ -255,7 +266,60 @@ it('edits an agent', async () => {
     strengths: ['papers', 'reviews'],
     style: 'Brief and formal.',
     role: 'research',
+    trust: 'outside',
+    sharing: ['memory'],
+    rate_per_minute: 30,
+    monthly_cap_usd: 10,
   })
+})
+
+it('shows each agent\'s trust, what it reads and its limits', async () => {
+  stub(listing([OWN, { ...OUTSIDE, expires_at: null }]))
+  open()
+
+  expect(await screen.findByText('Your own, trusted like you')).toBeInTheDocument()
+  expect(
+    screen.getByText('Outside · reads your memory · 30 calls a minute · $2.50 of $10.00 spent this month'),
+  ).toBeInTheDocument()
+})
+
+it('makes an own agent outside, shares with it and renews its token', async () => {
+  const server = stub((method, path, body) => {
+    if (method === 'GET' && path === '/api/agents') return { status: 200, body: [OWN] }
+    if (method === 'PATCH' && path === `/api/agents/${OWN.id}`) {
+      return { status: 200, body: { ...OWN, ...(body as object), trust: 'outside' } }
+    }
+  })
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit Codex' }))
+  await userEvent.selectOptions(screen.getByLabelText('Trust'), 'outside')
+  await userEvent.click(screen.getByRole('checkbox', { name: 'Your profile' }))
+  await userEvent.type(screen.getByLabelText(/Calls a minute/), '20')
+  await userEvent.type(screen.getByLabelText(/Monthly spending cap/), '5')
+  await userEvent.type(screen.getByLabelText(/Renew its token/), '14')
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+  await waitFor(() => expect(server.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(true))
+  const sent = server.mock.calls.find(([, init]) => init?.method === 'PATCH')
+  expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({
+    trust: 'outside',
+    sharing: ['profile'],
+    rate_per_minute: 20,
+    monthly_cap_usd: 5,
+    expires_in_days: 14,
+  })
+})
+
+it('keeps a card agent outside', async () => {
+  stub(listing([OUTSIDE]))
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: 'Edit Atlas' }))
+
+  expect(screen.getByLabelText('Trust')).toBeDisabled()
+  expect(screen.getByText('An agent reached over A2A is always outside.')).toBeInTheDocument()
+  expect(screen.queryByLabelText(/Renew its token/)).not.toBeInTheDocument()
 })
 
 it('shows what a re-read card changed and changes nothing until accepted', async () => {

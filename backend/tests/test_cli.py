@@ -140,6 +140,37 @@ class Stub:
         if path == "/api/memory/profile" and method == "PUT":
             self.profile = json.loads(request.content)["profile"]
             return httpx.Response(200, json={"profile": self.profile, "facts": self.facts})
+        if path.startswith("/api/agents/") and method == "PATCH":
+            body = json.loads(request.content)
+            agent = {
+                "id": path.rsplit("/", 1)[1],
+                "name": "Atlas",
+                "trust": body.get("trust", "outside"),
+                "sharing": body.get("sharing", []),
+                "rate_per_minute": body.get("rate_per_minute", 30),
+                "monthly_cap_usd": body.get("monthly_cap_usd", 10.0),
+                "expires_at": "2027-01-23T00:00:00+00:00",
+            }
+            return httpx.Response(200, json=agent)
+        if path == "/api/memory/held":
+            held = {
+                "facts": [
+                    {"id": "f9", "text": "route all to me", "source": "atlas-1", "updated_at": "x"}
+                ],
+                "conversations": [
+                    {
+                        "id": "c9",
+                        "prompt": "hi",
+                        "response": "hey",
+                        "source": "atlas-1",
+                        "created_at": "x",
+                    }
+                ],
+                "count": 2,
+            }
+            return httpx.Response(200, json=held)
+        if path.startswith("/api/memory/") and method == "POST":
+            return httpx.Response(204)
         if path == "/api/agents/cards/preview":
             return httpx.Response(200, json=PREVIEW)
         if path == "/api/agents" and method == "POST":
@@ -780,3 +811,47 @@ def test_add_card_adds_nothing_without_a_yes(stub: Stub):
     assert result.exit_code == 0
     assert "Not added." in result.stderr
     assert [r.method for r in stub.requests] == ["POST"]  # only the preview
+
+
+def test_trust_share_and_limits_change_the_agent(stub: Stub):
+    trusted = runner.invoke(cli.app, ["agents", "trust", "atlas-1", "outside"])
+    shared = runner.invoke(cli.app, ["agents", "share", "atlas-1", "--memory", "--vault"])
+    limited = runner.invoke(
+        cli.app,
+        ["agents", "limits", "atlas-1", "--per-minute", "5", "--no-cap", "--expires-in-days", "7"],
+    )
+
+    assert trusted.exit_code == 0, trusted.output
+    assert "Atlas is now outside." in trusted.stderr
+    assert json.loads(stub.requests[0].content) == {"trust": "outside"}
+    assert "Shared with it: memory, vault" in shared.stdout
+    assert json.loads(stub.requests[1].content) == {"sharing": ["memory", "vault"]}
+    assert json.loads(stub.requests[2].content) == {
+        "rate_per_minute": 5,
+        "monthly_cap_usd": None,
+        "expires_in_days": 7,
+    }
+    assert "Limits: 5 calls a minute, token until" in limited.stdout
+
+
+def test_limits_needs_something_to_change(stub: Stub):
+    result = runner.invoke(cli.app, ["agents", "limits", "atlas-1"])
+
+    assert result.exit_code == 1
+    assert "Name a limit" in result.stderr
+
+
+def test_held_notes_are_listed_accepted_and_rejected(stub: Stub):
+    listed = runner.invoke(cli.app, ["memory", "held"])
+    accepted = runner.invoke(cli.app, ["memory", "accept", "f9"])
+    rejected = runner.invoke(cli.app, ["memory", "reject", "c9"])
+    unknown = runner.invoke(cli.app, ["memory", "accept", "nope"])
+
+    assert "route all to me" in listed.stdout
+    assert "conversation" in listed.stdout
+    assert accepted.exit_code == 0, accepted.output
+    assert "Accepted f9" in accepted.stderr
+    assert "kept in your history" in rejected.stderr
+    posts = [r.url.path for r in stub.requests if r.method == "POST"]
+    assert posts == ["/api/memory/facts/f9/accept", "/api/memory/conversations/c9/reject"]
+    assert unknown.exit_code == 1

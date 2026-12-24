@@ -11,6 +11,7 @@ import {
   setFactPrivacy,
 } from '../api'
 import { parseProfile, profileToText } from '../memory'
+import { HeldReview } from './HeldReview'
 import type { Fact, FactKind, Memory } from '../types'
 
 type Props = {
@@ -19,6 +20,8 @@ type Props = {
   onLocked: () => void
   /** Where focus goes back to once the panel closes: the button that opened it. */
   returnFocus?: RefObject<HTMLElement | null>
+  /** How many notes and conversations from outside agents wait for review. */
+  onHeldCount?: (count: number) => void
 }
 
 type Load =
@@ -35,7 +38,7 @@ const GROUPS: { kind: FactKind; title: string; empty: string }[] = [
 const FAILED = "That didn't save. Check your connection and try again."
 const GONE = 'That fact was already deleted.'
 
-export function MemoryPanel({ onClose, onLocked, returnFocus }: Props) {
+export function MemoryPanel({ onClose, onLocked, returnFocus, onHeldCount }: Props) {
   const [load, setLoad] = useState<Load>({ state: 'loading' })
   // `count` gives each announcement its own node, so a repeated message is read again.
   const [status, setStatus] = useState({ text: '', count: 0 })
@@ -150,6 +153,14 @@ export function MemoryPanel({ onClose, onLocked, returnFocus }: Props) {
 
       {load.state === 'ready' && (
         <>
+          {Boolean(load.memory.held_count) && (
+            <HeldReview
+            onLocked={onLocked}
+            onCount={onHeldCount}
+            announce={(text) => setStatus((current) => ({ text, count: current.count + 1 }))}
+            onAccepted={(fact) => apply((memory) => ({ ...memory, facts: [fact, ...memory.facts] }))}
+            />
+          )}
           <ProfileEditor
             profile={load.memory.profile}
             onSave={(profile) =>

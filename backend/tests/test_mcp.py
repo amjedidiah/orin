@@ -1137,6 +1137,7 @@ async def test_an_outside_agent_reads_nothing_the_owner_hasnt_shared(hub: Hub, s
 
 
 async def test_an_outside_agents_handoff_carries_no_memory_unless_shared(hub: Hub, store: Store):
+    await store.replace_profile({"name": "Sam Rivera"})
     await store.add_note("owner", "the launch is on Friday")
     stranger = await outside(hub, "atlas")
     await hand_off(store, "write the launch post", "fits", agent_id="atlas")
@@ -1144,9 +1145,13 @@ async def test_an_outside_agents_handoff_carries_no_memory_unless_shared(hub: Hu
     [handoff] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
     await store.update_agent("atlas", {"sharing": ["memory"]})
     [again] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
+    await store.update_agent("atlas", {"sharing": ["memory", "profile"]})
+    [third] = (await hub.call(stranger, "get_handoffs"))["handoffs"]
 
     assert handoff["memory"] == {"note": "The owner hasn't shared their memory with you."}
     assert again["memory"]["facts"][0]["text"] == "the launch is on Friday"
+    assert again["memory"]["profile"] == {}  # memory without the profile, as shared
+    assert third["memory"]["profile"] == {"name": "Sam Rivera"}
 
 
 async def test_outside_agents_never_get_gated_tools(hub: Hub, store: Store):

@@ -605,7 +605,9 @@ def build_mcp_server(store: StoreProvider, settings: Settings) -> MCPServer:
                             for n in await db.handoff_progress(h.id)
                         ],
                         "memory": (
-                            json.loads(await memory_context(db, h.task) or "{}")
+                            json.loads(
+                                await memory_context(db, h.task, agent.shares("profile")) or "{}"
+                            )
                             if agent.shares("memory")
                             else {"note": not_shared("memory")}
                         ),

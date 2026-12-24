@@ -168,7 +168,7 @@ async def test_a_role_is_offered_when_only_a_generalist_is_free(store: Store):
 
     options = await orchestrator._agent_options()  # pyright: ignore[reportPrivateUsage]
 
-    assert AgentOption("grok", "Grok", ()) in options
+    assert AgentOption("grok", "Grok", (), "no finished work yet") in options
     assert RoleOption("coding", CODING.description, ("Grok",)) in options
     assert RoleOption("writing", WRITING.description, ("Claude",)) in options
 

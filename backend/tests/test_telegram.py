@@ -18,7 +18,14 @@ from orin import telegram
 from orin.chat import Orchestrator
 from orin.main import app
 from orin.registry import MUSE_IMAGE, MUSE_SPARK
-from orin.telegram import Telegram, approval_needed, handle_update, handoff_finished, notify
+from orin.telegram import (
+    Telegram,
+    approval_needed,
+    handle_update,
+    handoff_finished,
+    notify,
+    rate_hint,
+)
 from orin.voice import VoiceError, to_wav, transcribe
 
 OWNER = 4242
@@ -235,7 +242,7 @@ async def test_run_hands_off_and_reports_back_once(
 
     assert fake.texts() == [
         "Handed to Coder. I'll message you when it's done.",
-        "Done: fix the login bug\n\nfixed and tested",
+        "Done: fix the login bug\n\nfixed and tested" + rate_hint(handoff.id),
     ]
 
 
@@ -257,7 +264,7 @@ async def test_a_result_that_couldnt_be_sent_goes_when_the_owner_writes_again(
 
     assert fake.texts() == [
         "Handed to Coder. I'll message you when it's done.",
-        "Done: fix the login bug\n\nfixed and tested",
+        "Done: fix the login bug\n\nfixed and tested" + rate_hint(handoff.id),
         "Hello from Spark",
         "Hello from Spark",
     ]
@@ -295,7 +302,7 @@ async def test_a_run_taken_back_for_its_limits_is_reported(
     assert taken is not None
     await handoff_finished(store, owner.settings, taken, bot)
 
-    assert fake.texts()[-1] == "Not done (timed out): fix the login bug"
+    assert fake.texts()[-1] == "Not done (timed out): fix the login bug" + rate_hint(handoff.id)
 
 
 async def test_run_without_agents_says_so(owner: Orchestrator, bot: Telegram, fake: FakeTelegram):

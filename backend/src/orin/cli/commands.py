@@ -291,6 +291,24 @@ def run(
 
 
 @app.command()
+def rate(
+    handoff_id: Annotated[str, typer.Argument(help="a finished handoff")],
+    rating: Annotated[str, typer.Argument(help="good or poor")],
+    note: Annotated[list[str] | None, typer.Argument(help="what was good or poor")] = None,
+) -> None:
+    """Rate an agent's finished work; ratings feed its track record."""
+    if rating not in ("good", "poor"):
+        raise fail("Rate it `good` or `poor`.")
+    text = " ".join(note or []).strip() or None
+    with client_for(config_file.load()) as client:
+        try:
+            client.rate_handoff(handoff_id, rating, text)
+        except OrinError as error:
+            raise fail(str(error)) from error
+    err.print(Text(f"Rated {handoff_id} {rating}."))
+
+
+@app.command()
 def answer(
     handoff_id: Annotated[str, typer.Argument(help="the handoff waiting for your answer")],
     text: Annotated[list[str], typer.Argument(help="your answer to the agent's question")],

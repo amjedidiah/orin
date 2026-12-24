@@ -20,7 +20,7 @@ from orin.db import AWAITING_INPUT, Store
 from orin.handoffs import agent_status, expire_overdue, hand_off
 from orin.main import app
 from orin.roles import Role, save_roles
-from orin.telegram import handoff_key
+from orin.telegram import handoff_key, rate_hint
 from orin.trust import outside_defaults
 
 SECRET = "atlas-secret-token-123"
@@ -146,7 +146,7 @@ async def test_a_handoff_is_sent_and_finished_by_push(
     assert await store.recent_conversations(5) == []
     [held] = await store.held_conversations(5)
     assert held.source == "atlas"
-    assert told.texts == [f"Done: {handoff.task}\n\n{result}"]
+    assert told.texts == [f"Done: {handoff.task}\n\n{result}{rate_hint(handoff.id)}"]
     shown = (await client.get(f"/api/handoffs/{handoff.id}")).json()
     assert shown["remote"]["state"] == "completed"
     assert "push_hash" not in json.dumps(shown)
@@ -225,7 +225,8 @@ async def test_a_task_that_ends_badly_ends_the_handoff(
     assert stored is not None
     assert stored.status == status
     assert stored.result_event_cursor is None
-    assert told.texts == [f"Not done ({status}): find papers"]
+    hint = rate_hint(handoff.id) if status == "failed" else ""  # cancelled can't be rated
+    assert told.texts == [f"Not done ({status}): find papers{hint}"]
     board = (await client.get("/api/handoffs", params={"status": status})).json()
     assert [h["id"] for h in board] == [handoff.id]
     assert agent.sent("CancelTask") == []  # it ended on its own: nothing to cancel

@@ -39,6 +39,7 @@ from orin.db import (
     Store,
 )
 from orin.guardrails import breaches
+from orin.record import track_records
 from orin.roles import Role, fits, limits_for, load_roles, over_budget, rank
 from orin.trust import expired, month_window
 
@@ -124,7 +125,8 @@ async def pick_agent(
     role: str | None = None,
     roles: dict[str, Role] | None = None,
 ) -> Agent | None:
-    """The best available agent for `role` (see the module notes), skipping `exclude`."""
+    """The best available agent for `role` (see the module notes), skipping `exclude`.
+    Among those of equal rank, the one with the better track record (see `orin.record`)."""
     roles = await load_roles(store) if roles is None else roles
     candidates = [
         agent
@@ -135,7 +137,16 @@ async def pick_agent(
     ]
     # sorted() is stable, so each group keeps the order the agents were connected in.
     ranked = sorted(candidates, key=lambda agent: rank(agent, role, roles))
-    return ranked[0] if ranked else None
+    if not ranked:
+        return None
+    best = rank(ranked[0], role, roles)
+    tied = [agent for agent in ranked if rank(agent, role, roles) == best]
+    if len(tied) == 1:
+        return tied[0]
+    # Among agents of equal standing, a better track record goes first (ties keep the order
+    # they were connected in); the role's preferred agent and its own agents still come first.
+    records = await track_records(store, [agent.id for agent in tied], at)
+    return sorted(tied, key=lambda agent: -records[agent.id].score())[0]
 
 
 def adoption(

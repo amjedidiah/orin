@@ -151,8 +151,17 @@ async def test_moves_and_cancels_are_logged(store: Store):
         "SELECT type, payload FROM events WHERE type LIKE 'handoff_%' ORDER BY cursor"
     )
 
-    assert [row["type"] for row in rows] == ["handoff_assigned", "handoff_cancelled"]
-    assert '"from": "codex", "to": "claude"' in rows[0]["payload"]
+    assert [row["type"] for row in rows] == [
+        "handoff_created",
+        "handoff_assigned",
+        "handoff_moved",
+        "handoff_cancelled",
+    ]
+    assert '"to": "codex"' in rows[0]["payload"]
+    assert '"from": "codex", "to": "claude"' in rows[1]["payload"]
+    # The move counts against the agent that had it (see orin.record).
+    assert '"from": "codex", "to": "claude"' in rows[2]["payload"]
+    assert '"timed_out": false' in rows[2]["payload"]
 
 
 async def test_list_handoffs_filters_by_status_newest_first(store: Store):

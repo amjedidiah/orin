@@ -676,3 +676,37 @@ async def test_a_remote_handoff_can_end_as_failed_from_a_hold(store: PostgresSto
 
     assert refused is None  # by default only active handoffs are taken back
     assert failed is not None and failed.status == "failed" and failed.assignment == 2
+
+
+async def test_ratings_moves_and_activity_events(store: PostgresStore):
+    await store.create_agent("codex", "Codex", "h1", ["read", "write"], [])
+    await store.create_agent("claude", "Claude", "h2", ["read", "write"], [])
+    await store.create_handoff("h1", "codex", "task", "fits", [])
+    await store.create_handoff("h2", "codex", "task", "fits", [])
+    await store.assign_handoff("h2", "claude", "codex ran past its timeout", timed_out=True)
+    await store.take_handoffs("codex")
+    open_rating = await store.rate_handoff("h1", "good", None)
+    await store.complete_handoff("codex", "h1", "done")
+    rated = await store.rate_handoff("h1", "poor", "too slow")
+    await store.append_event("mcp_call", "codex", {"tool": "whats_new"})
+
+    moves = await store.events_since(["handoff_moved"], "2000-01-01")
+    page = await store.events_page("codex", ["handoff_created"], None, 3)
+    older = await store.events_page("codex", ["handoff_created"], page[-1].cursor, 10)
+    mine = await store.agent_handoffs("codex", "2000-01-01")
+
+    assert open_rating is None
+    assert rated is not None and (rated.rating, rated.rating_note) == ("poor", "too slow")
+    assert rated.rated_at is not None
+    [move] = moves
+    assert move.source == "codex"
+    assert move.payload == {
+        "handoff_id": "h2",
+        "from": "codex",
+        "to": "claude",
+        "why": "codex ran past its timeout",
+        "timed_out": True,
+    }
+    assert [e.type for e in page] == ["mcp_call", "conversation", "handoff_moved"]
+    assert [e.type for e in older] == ["handoff_created", "handoff_created"]
+    assert [h.id for h in mine] == ["h1"]

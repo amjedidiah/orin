@@ -57,6 +57,25 @@ const OWN: Agent = {
   spent_this_month: 0,
   credential: null,
   credential_at: null,
+  record: {
+    finished: 0,
+    failed: 0,
+    timed_out: 0,
+    over_budget: 0,
+    cancelled: 0,
+    moved: 0,
+    breaches: 0,
+    plans_rejected: 0,
+    good: 0,
+    poor: 0,
+    median_minutes: null,
+    total_cost_usd: 0,
+    average_cost_usd: null,
+    poor_in_a_row: 0,
+    window_days: 90,
+    summary: 'no finished work yet',
+  },
+  flag: null,
 }
 
 const OUTSIDE: Agent = {
@@ -443,4 +462,47 @@ it('forgets a credential and shows none for agents that need none', async () => 
 
   await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent("Forgot Atlas's credential."))
   expect(screen.getAllByRole('form', { name: /credential/ })).toHaveLength(1) // only Atlas asks
+})
+
+it("shows an agent's record and flag, and its activity a page at a time", async () => {
+  const flagged: Agent = {
+    ...OWN,
+    record: { ...OWN.record, finished: 4, poor: 3, median_minutes: 12.5, total_cost_usd: 1.25, summary: '4 done, 3 rated poor' },
+    flag: '3 poor outcomes in a row. Consider pausing it (set a limit) or revoking it.',
+  }
+  const first = { cursor: 9, kind: 'mcp_call', created_at: '2026-12-24T10:00:00Z', text: 'Called whats_new', handoff_id: null }
+  const older = { ...first, cursor: 3, text: 'Was given a handoff' }
+  stub((method, path) => {
+    if (method === 'GET' && path === '/api/agents') return { status: 200, body: [flagged] }
+    if (path === `/api/agents/${OWN.id}/activity?limit=20`) return { status: 200, body: { items: [first], next: 9 } }
+    if (path === `/api/agents/${OWN.id}/activity?before=9&limit=20`) return { status: 200, body: { items: [older], next: null } }
+  })
+  open()
+
+  expect(await screen.findByText(/Last 90 days: 4 done, 3 rated poor · median 12.5 min to finish · \$1.25 spent/)).toBeInTheDocument()
+  expect(screen.getByRole('note')).toHaveTextContent('Flagged: 3 poor outcomes in a row')
+  await userEvent.click(screen.getByRole('button', { name: "Show Codex's activity" }))
+  expect(await screen.findByText(/Called whats_new/)).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('button', { name: 'Show older activity' }))
+
+  expect(await screen.findByText(/Was given a handoff/)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Show older activity' })).toBeNull()
+})
+
+it('says when an agent has no activity, and offers a retry when it fails to load', async () => {
+  let fail = true
+  stub((method, path) => {
+    if (method === 'GET' && path === '/api/agents') return { status: 200, body: [OWN] }
+    if (path.startsWith(`/api/agents/${OWN.id}/activity`)) {
+      return fail ? { status: 500 } : { status: 200, body: { items: [], next: null } }
+    }
+  })
+  open()
+
+  await userEvent.click(await screen.findByRole('button', { name: "Show Codex's activity" }))
+  expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't load its activity.")
+  fail = false
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+  expect(await screen.findByText('No activity in its history yet.')).toBeInTheDocument()
 })

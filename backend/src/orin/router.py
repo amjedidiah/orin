@@ -62,16 +62,20 @@ class AgentOption:
     id: str
     name: str
     strengths: tuple[str, ...]
+    # Orin's own summary of its track record ("12 done, 1 timed out"), from counts only.
+    record: str = ""
 
     @property
     def target(self) -> str:
         return f"{AGENT_PREFIX}{self.id}"
 
     def line(self) -> str:
-        # Names and strengths are written by the owner (scripts/agent.py), not by agents.
-        return f"- {self.target} ({self.name}): " + (
+        # Names and strengths are written by the owner (scripts/agent.py), not by agents, and
+        # the record is counted by Orin, so no agent's own words reach the router here.
+        line = f"- {self.target} ({self.name}): " + (
             ", ".join(self.strengths) or "general agent work"
         )
+        return f"{line} [last 90 days: {self.record}]" if self.record else line
 
 
 @dataclass(frozen=True)

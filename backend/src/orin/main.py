@@ -87,6 +87,7 @@ from orin.mcp_server import (
 )
 from orin.owner_tokens import bearer, new_owner_token, owner_token_for, owner_token_id
 from orin.privacy import NOT_SENSITIVE
+from orin.record import ACTIVITY_LIMIT, activity, track_record
 from orin.registry import MODELS
 from orin.reminders import (
     Reminder,
@@ -119,6 +120,7 @@ from orin.telegram import (
     handle_update,
     handoff_finished,
     notify,
+    tell_if_flagged,
     tell_owner,
 )
 from orin.trust import MAX_TOKEN_DAYS, expiry, month_window, outside_defaults
@@ -551,6 +553,9 @@ class AgentOut(BaseModel):
     # header"), and when the owner last set it. The credential itself is never returned.
     credential: str | None = None
     credential_at: str | None = None
+    # Its track record over the last 90 days (see orin.record), and why it is flagged, if it is.
+    record: dict[str, Any] = {}
+    flag: str | None = None
 
 
 def credential_needed(agent: Agent) -> str | None:
@@ -621,6 +626,8 @@ async def agent_out(store: Store, agent: Agent) -> AgentOut:
         spent_this_month=await store.agent_spend(agent.id, month_window(at)[0].isoformat()),
         credential=credential_needed(agent),
         credential_at=agent.credential_at,
+        record=(record := await track_record(store, agent.id, at)).out(),
+        flag=record.flag() if agent.revoked_at is None else None,
     )
 
 
@@ -664,6 +671,10 @@ class HandoffOut(BaseModel):
     progress: list[ProgressOut] | None = None
     result: str | None = None
     remote: RemoteOut | None = None
+    # The owner's rating of the finished work ("good" or "poor"), with their note.
+    rating: str | None = None
+    rating_note: str | None = None
+    rated_at: str | None = None
 
 
 HANDOFF_HIDDEN = {"result_event_cursor", "remote", "remote_task_id", "remote_context_id"}
@@ -1012,6 +1023,36 @@ async def delete_agent_credential(agent_id: str, orchestrator: OrchestratorDep) 
     return await agent_out(store, await agent_or_404(store, agent_id))
 
 
+class ActivityItemOut(BaseModel):
+    cursor: int
+    kind: str
+    created_at: str
+    # In Orin's own words: what an agent wrote is never shown here.
+    text: str
+    handoff_id: str | None = None
+
+
+class ActivityOut(BaseModel):
+    items: list[ActivityItemOut]
+    # Pass as `before` for the next page; None at the end.
+    next: int | None = None
+
+
+@owner_only.get("/agents/{agent_id}/activity")
+async def agent_activity(
+    agent_id: str,
+    orchestrator: OrchestratorDep,
+    before: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=ACTIVITY_LIMIT)] = 50,
+) -> ActivityOut:
+    """The agent's calls, handoffs, moves, ratings and (for A2A agents) sends and pushes,
+    newest first, a page at a time."""
+    store = orchestrator.store
+    await agent_or_404(store, agent_id)
+    items, after = await activity(store, agent_id, before, limit)
+    return ActivityOut(items=[ActivityItemOut(**asdict(item)) for item in items], next=after)
+
+
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
@@ -1126,7 +1167,9 @@ async def handoff(handoff_id: str, orchestrator: OrchestratorDep) -> HandoffOut:
 
 
 class HandoffChange(BaseModel):
-    action: Literal["cancel", "reassign", "approve", "reject", "answer"]
+    action: Literal["cancel", "reassign", "approve", "reject", "answer", "rate"]
+    # With rate: the owner's view of the finished work, and an optional note (`note`).
+    rating: Literal["good", "poor"] | None = None
     agent_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
     # With approve or reject: what the agent should know, such as what to change in its plan.
     note: Reason | None = None
@@ -1153,6 +1196,13 @@ async def change_handoff(
             changed = await decide_approval(store, handoff_id, body.action == "approve", body.note)
             if changed is None:
                 raise HTTPException(status_code=409, detail="the handoff isn't waiting on a plan")
+        elif body.action == "rate":
+            if body.rating is None:
+                raise HTTPException(status_code=422, detail="send good or poor")
+            changed = await store.rate_handoff(handoff_id, body.rating, body.note)
+            if changed is None:
+                raise HTTPException(status_code=409, detail="only finished work can be rated")
+            await tell_if_flagged(store, orchestrator.settings, changed.agent_id)
         elif body.action == "answer":
             if body.answer is None:
                 raise HTTPException(status_code=422, detail="send the answer")

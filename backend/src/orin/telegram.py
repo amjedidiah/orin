@@ -10,8 +10,9 @@ import httpx
 
 from orin.chat import Orchestrator, Reply, gather_reply
 from orin.config import Settings
-from orin.db import UNFINISHED_HANDOFF, Handoff, Store
-from orin.handoffs import NoAgent, expire_overdue, hand_off, release_expired
+from orin.db import RATEABLE, UNFINISHED_HANDOFF, Handoff, Store
+from orin.handoffs import NoAgent, expire_overdue, hand_off, release_expired, utcnow
+from orin.record import flag_notice
 from orin.remote import Tell, sync
 from orin.voice import NotConfigured, VoiceError, speak, speech_configured, transcribe
 
@@ -27,6 +28,7 @@ TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 HELP = (
     "Ask me anything, or send a voice note, photo, file or location.\n"
     "/run <task> hands a task to one of your agents; I'll message you when it's done.\n"
+    "/rate <handoff id> good|poor [note] rates an agent's finished work.\n"
     "/voice on or /voice off turns spoken replies on or off for this chat."
 )
 
@@ -104,6 +106,11 @@ async def notify(settings: Settings, text: str, bot: Telegram | None = None) -> 
     return True
 
 
+def rate_hint(handoff_id: str) -> str:
+    """How to rate finished work, added to the message that says it ended."""
+    return f"\n\nRate it: /rate {handoff_id} good, or /rate {handoff_id} poor"
+
+
 def handoff_key(handoff_id: str) -> str:
     return f"telegram:handoff:{handoff_id}"
 
@@ -121,9 +128,11 @@ async def _unsent(store: Store) -> list[str]:
 async def handoff_finished(
     store: Store, settings: Settings, handoff: Handoff, bot: Telegram | None = None
 ) -> None:
-    """Tell the owner how a handoff that started on Telegram ended, once."""
+    """Tell the owner how a handoff that started on Telegram ended, once. Whichever way it
+    started, an agent with several poor outcomes in a row is flagged to the owner."""
     if handoff.status in UNFINISHED_HANDOFF:
         return
+    await tell_if_flagged(store, settings, handoff.agent_id, bot)
     if await store.kv_get(handoff_key(handoff.id)) is None:
         return
     told = handoff_key(handoff.id) + ":told"
@@ -135,6 +144,8 @@ async def handoff_finished(
         text = f"Done: {task}\n\n{result}"
     else:
         text = f"Not done ({handoff.status.replace('_', ' ')}): {task}"
+    if handoff.status in RATEABLE:
+        text += rate_hint(handoff.id)
     unsent = await _unsent(store)
     if await notify(settings, text, bot):
         if handoff.id in unsent:
@@ -144,6 +155,18 @@ async def handoff_finished(
     await store.kv_delete(told)
     if handoff.id not in unsent:
         await store.kv_set(UNSENT_KEY, json.dumps([*unsent, handoff.id][-UNSENT_LIMIT:]))
+
+
+async def tell_if_flagged(
+    store: Store, settings: Settings, agent_id: str, bot: Telegram | None = None
+) -> None:
+    """Tell the owner, once per run, that an agent has had several poor outcomes in a row."""
+    agent = await store.agent(agent_id)
+    if agent is None or agent.revoked_at is not None:
+        return
+    notice = await flag_notice(store, agent_id, agent.name, utcnow())
+    if notice is not None:
+        await notify(settings, notice, bot)
 
 
 async def send_unsent(store: Store, settings: Settings, bot: Telegram | None = None) -> None:
@@ -283,9 +306,26 @@ async def _command(orchestrator: Orchestrator, bot: Telegram, chat_id: int, text
         agent = await store.agent(handoff.agent_id)
         who = agent.name if agent else "an agent"
         await bot.send_message(chat_id, f"Handed to {who}. I'll message you when it's done.")
+    elif name == "/rate":
+        await _rate(orchestrator, bot, chat_id, rest)
     else:
         return False
     return True
+
+
+async def _rate(orchestrator: Orchestrator, bot: Telegram, chat_id: int, rest: str) -> None:
+    parts = rest.split(maxsplit=2)
+    if len(parts) < 2 or parts[1].lower() not in ("good", "poor"):
+        await bot.send_message(chat_id, "Send /rate <handoff id> good or /rate <handoff id> poor.")
+        return
+    note = parts[2].strip()[:500] if len(parts) > 2 else None
+    store = orchestrator.store
+    rated = await store.rate_handoff(parts[0], parts[1].lower(), note or None)
+    if rated is None:
+        await bot.send_message(chat_id, "No finished handoff has that id.")
+        return
+    await bot.send_message(chat_id, f"Rated {parts[1].lower()}. Thanks.")
+    await tell_if_flagged(store, orchestrator.settings, rated.agent_id, bot)
 
 
 async def _incoming_text(

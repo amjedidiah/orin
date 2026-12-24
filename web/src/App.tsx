@@ -5,6 +5,7 @@ import {
   Unauthorized,
   answerHandoff,
   cancelHandoff,
+  rateHandoff,
   decideHandoff,
   createSession,
   endSession,
@@ -36,7 +37,7 @@ import { MemoryPanel } from './components/MemoryPanel'
 import { Offline } from './components/Offline'
 import { OperatorKey } from './components/OperatorKey'
 import type { ReplayLine } from './replay'
-import type { Target, Turn } from './types'
+import type { HandoffRating, Target, Turn } from './types'
 
 const EXAMPLES = [
   'Write a launch announcement for my side project, with a headline and three key features.',
@@ -204,6 +205,20 @@ function App() {
       }
       // Usually the agent finished or another change won; the next poll shows which.
       setAnnouncement("Couldn't cancel: the agent may already have finished it.")
+    }
+  }
+
+  async function rate(id: string, rating: HandoffRating) {
+    try {
+      const detail = await rateHandoff(id, rating)
+      setTurns((all) => applyHandoff(all, detail))
+      setAnnouncement(`Rated ${rating}.`)
+    } catch (error) {
+      if (error instanceof Unauthorized) {
+        setLock('locked')
+        return
+      }
+      setAnnouncement("Couldn't save the rating. Try again.")
     }
   }
 
@@ -463,6 +478,7 @@ function App() {
                 replay ? undefined : (id, approve, note) => decide(id, approve, note)
               }
               onAnswerHandoff={replay ? undefined : answer}
+              onRateHandoff={replay ? undefined : (id, rating) => rate(id, rating)}
             />
           ))}
         </div>

@@ -8,6 +8,7 @@ import {
   addCardAgent,
   changeAgent,
   clearCredential,
+  fetchActivity,
   fetchAgents,
   keepCard,
   previewCard,
@@ -15,8 +16,15 @@ import {
   revokeAgent,
   setCredential,
 } from '../api'
-import { otherHost, splitList, strengthChoices, trustLine } from '../agents'
-import type { Agent, AgentCard, AgentChange, CardSignature, ShareKey } from '../types'
+import { otherHost, recordLine, splitList, strengthChoices, trustLine } from '../agents'
+import type {
+  ActivityItem,
+  Agent,
+  AgentCard,
+  AgentChange,
+  CardSignature,
+  ShareKey,
+} from '../types'
 
 type Props = {
   onClose: () => void
@@ -207,6 +215,7 @@ export function AgentsPanel({ onClose, onLocked, returnFocus }: Props) {
                       agent={agent}
                       busy={busyId === agent.id}
                       onChange={(work, done) => change(work, done, agent.id)}
+                      onLocked={onLocked}
                     />
                   ))}
                 </ul>
@@ -434,6 +443,80 @@ function AddFromCard({
   )
 }
 
+type ActivityLoad =
+  | { state: 'loading'; items: ActivityItem[] }
+  | { state: 'ready'; items: ActivityItem[]; next: number | null }
+  | { state: 'error'; items: ActivityItem[]; next: number | null }
+
+function Activity({ agent, onLocked }: { agent: Agent; onLocked: () => void }) {
+  const [load, setLoad] = useState<ActivityLoad>({ state: 'loading', items: [] })
+
+  const fetchPage = useCallback(
+    async (items: ActivityItem[], before: number | null): Promise<ActivityLoad | null> => {
+      try {
+        const page = await fetchActivity(agent.id, before)
+        return { state: 'ready', items: [...items, ...page.items], next: page.next }
+      } catch (error) {
+        if (error instanceof Unauthorized) {
+          onLocked()
+          return null
+        }
+        return { state: 'error', items, next: before }
+      }
+    },
+    [agent.id, onLocked],
+  )
+
+  useEffect(() => {
+    let live = true
+    void fetchPage([], null).then((next) => {
+      if (live && next) setLoad(next)
+    })
+    return () => {
+      live = false
+    }
+  }, [fetchPage])
+
+  async function more(items: ActivityItem[], before: number | null) {
+    setLoad({ state: 'loading', items })
+    const next = await fetchPage(items, before)
+    if (next) setLoad(next)
+  }
+
+  const next = load.state === 'loading' ? null : load.next
+  return (
+    <section className="agent-activity" aria-label={`${agent.name}'s activity`} aria-busy={load.state === 'loading'}>
+      {load.items.length > 0 && (
+        <ul>
+          {load.items.map((item) => (
+            <li key={item.cursor} className="fact-meta">
+              <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString()}</time>{' '}
+              {item.text}
+            </li>
+          ))}
+        </ul>
+      )}
+      {load.state === 'loading' && <p className="fact-meta">Loading activity…</p>}
+      {load.state === 'ready' && load.items.length === 0 && (
+        <p className="fact-meta">No activity in its history yet.</p>
+      )}
+      {load.state === 'error' && (
+        <p className="fact-meta" role="alert">
+          Couldn't load its activity.{' '}
+          <button type="button" className="text-button" onClick={() => void more(load.items, load.next)}>
+            Try again
+          </button>
+        </p>
+      )}
+      {load.state === 'ready' && next !== null && (
+        <button type="button" className="text-button" onClick={() => void more(load.items, next)}>
+          Show older activity
+        </button>
+      )}
+    </section>
+  )
+}
+
 function Credential({
   agent,
   busy,
@@ -506,12 +589,15 @@ function AgentRow({
   agent,
   busy,
   onChange,
+  onLocked,
 }: {
   agent: Agent
   busy: boolean
   onChange: (work: () => Promise<Agent>, done: string) => Promise<boolean>
+  onLocked: () => void
 }) {
   const [editing, setEditing] = useState(false)
+  const [showActivity, setShowActivity] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [trustBoth, setTrustBoth] = useState(false)
   const pending = agent.card_change
@@ -544,6 +630,12 @@ function AgentRow({
       </p>
       <p className="fact-meta">Strengths: {agent.strengths.join(', ') || 'none set'}</p>
       <p className="fact-meta">{trustLine(agent)}</p>
+      <p className="fact-meta">{recordLine(agent)}</p>
+      {agent.flag && (
+        <p className="agent-flag" role="note">
+          Flagged: {agent.flag}
+        </p>
+      )}
       {agent.kind === 'a2a' && (
         <>
           <p className="fact-meta">
@@ -641,6 +733,15 @@ function AgentRow({
             )}
             <button
               type="button"
+              className="text-button"
+              aria-expanded={showActivity}
+              aria-label={`${showActivity ? 'Hide' : 'Show'} ${agent.name}'s activity`}
+              onClick={() => setShowActivity((open) => !open)}
+            >
+              {showActivity ? 'Hide activity' : 'Activity'}
+            </button>
+            <button
+              type="button"
               className="text-button danger"
               aria-label={`Revoke ${agent.name}`}
               disabled={busy}
@@ -651,6 +752,7 @@ function AgentRow({
           </>
         )}
       </div>
+      {showActivity && <Activity agent={agent} onLocked={onLocked} />}
     </li>
   )
 }

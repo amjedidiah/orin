@@ -9,7 +9,9 @@ import type {
   ChatEvent,
   Fact,
   FactKind,
+  ActivityPage,
   HandoffDetail,
+  HandoffRating,
   Held,
   Job,
   JobRun,
@@ -93,6 +95,22 @@ export async function cancelHandoff(id: string): Promise<HandoffDetail> {
     headers: JSON_HEADERS,
   })
   return response.json()
+}
+
+/** The owner's good or poor for an agent's finished work. */
+export async function rateHandoff(id: string, rating: HandoffRating): Promise<HandoffDetail> {
+  const response = await request(`/handoffs/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ action: 'rate', rating }),
+    headers: JSON_HEADERS,
+  })
+  return response.json()
+}
+
+/** An agent's activity, newest first; pass the last page's `next` for older items. */
+export async function fetchActivity(id: string, before?: number | null): Promise<ActivityPage> {
+  const query = before ? `?before=${before}&limit=20` : '?limit=20'
+  return (await request(`/agents/${encodeURIComponent(id)}/activity${query}`)).json()
 }
 
 /** The owner's answer to the question an outside agent is waiting on. */

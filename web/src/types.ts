@@ -2,7 +2,8 @@ export type Target = {
   id: string
   name: string
   output: 'text' | 'image' | 'agent'
-  cost: 'paid' | 'free' | 'subscription'
+  /** Agents: the owner's own run on their subscription; outside agents are run by others. */
+  cost: 'paid' | 'free' | 'subscription' | 'outside'
   strengths: string[]
   available: boolean
   reason: string | null
@@ -229,4 +230,71 @@ export type ApplicationDraft = { cv: string; cover_letter: string }
 export type ApplicationDetail = Application & {
   posting: string
   draft: ApplicationDraft | null
+}
+
+export type AgentSkill = { name: string; description: string; tags: string[] }
+
+export type CardSignature = 'valid' | 'invalid' | 'unsigned'
+
+/** An outside agent's A2A Agent Card as Orin read it. Every word in it is its publisher's. */
+export type AgentCard = {
+  url: string
+  name: string
+  description: string
+  version: string
+  provider: string | null
+  endpoint: string | null
+  binding: string | null
+  skills: AgentSkill[]
+  security: string[]
+  push: boolean
+  signed: CardSignature
+  signature_note: string | null
+  warnings: string[]
+  sha256: string
+  checked_at: string
+}
+
+/** GET /api/agents: an agent connected to Orin (mcp) or one Orin calls over A2A (a2a). */
+export type Agent = {
+  id: string
+  name: string
+  scopes: string[]
+  subscribed: boolean
+  revoked: boolean
+  last_seen_at: string | null
+  limited_until: string | null
+  limited_reason: string | null
+  available: boolean
+  reason: string | null
+  role: string | null
+  kind: 'mcp' | 'a2a'
+  strengths: string[]
+  style: string | null
+  created_at: string
+  card_url: string | null
+  endpoint: string | null
+  provider: string | null
+  description: string | null
+  card_signed: CardSignature | null
+  card_checked_at: string | null
+  skills: AgentSkill[]
+  /** A re-read card that differs from the accepted one; nothing changes until accepted. */
+  card_change: { card: AgentCard; changes: string[] } | null
+}
+
+export type NewCardAgent = {
+  name: string
+  card_url: string
+  strengths: string[]
+  allow_other_host: boolean
+  style?: string
+}
+
+/** What the owner changes on an agent; leave a field out to keep it. */
+export type AgentChange = {
+  name?: string
+  strengths?: string[]
+  style?: string
+  role?: string | null
 }

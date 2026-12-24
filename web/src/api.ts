@@ -1,4 +1,7 @@
 import type {
+  Agent,
+  AgentCard,
+  AgentChange,
   Application,
   ApplicationDetail,
   ApplicationDraft,
@@ -10,6 +13,7 @@ import type {
   Job,
   JobRun,
   Memory,
+  NewCardAgent,
   NewJob,
   StoredConversation,
   Target,
@@ -323,4 +327,49 @@ export async function markApplication(
 
 export async function deleteApplication(id: string): Promise<void> {
   await request(`/applications/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function fetchAgents(): Promise<Agent[]> {
+  return (await request('/agents')).json()
+}
+
+/** Read an outside agent's card and what to look at in it; nothing is saved. */
+export async function previewCard(url: string): Promise<AgentCard> {
+  const init = { method: 'POST', body: JSON.stringify({ url }), headers: JSON_HEADERS }
+  return (await request('/agents/cards/preview', init, true)).json()
+}
+
+export async function addCardAgent(agent: NewCardAgent): Promise<Agent> {
+  const init = { method: 'POST', body: JSON.stringify(agent), headers: JSON_HEADERS }
+  const created = (await (await request('/agents', init, true)).json()) as { agent: Agent }
+  return created.agent
+}
+
+export async function changeAgent(id: string, change: AgentChange): Promise<Agent> {
+  const init = { method: 'PATCH', body: JSON.stringify(change), headers: JSON_HEADERS }
+  return (await request(`/agents/${encodeURIComponent(id)}`, init, true)).json()
+}
+
+/** Read the agent's card again; a changed card waits for the owner's yes. */
+export async function refreshCard(id: string): Promise<Agent> {
+  const path = `/agents/${encodeURIComponent(id)}/card/refresh`
+  return (await request(path, { method: 'POST' }, true)).json()
+}
+
+/** Accept the re-read card the owner reviewed (`sha256`). */
+export async function acceptCard(id: string, sha256: string, allowOtherHost: boolean): Promise<Agent> {
+  const body = JSON.stringify({ sha256, allow_other_host: allowOtherHost })
+  const init = { method: 'POST', body, headers: JSON_HEADERS }
+  return (await request(`/agents/${encodeURIComponent(id)}/card/accept`, init, true)).json()
+}
+
+/** Keep the accepted card and drop the re-read one. */
+export async function keepCard(id: string): Promise<Agent> {
+  const path = `/agents/${encodeURIComponent(id)}/card/pending`
+  return (await request(path, { method: 'DELETE' }, true)).json()
+}
+
+export async function revokeAgent(id: string): Promise<Agent> {
+  const response = await request(`/agents/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  return ((await response.json()) as { agent: Agent }).agent
 }

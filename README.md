@@ -44,6 +44,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Job preferences, and openings from official job board APIs            | 5     | Done    |
 | Scheduled job search with scored openings and drafts to review        | 5     | Done    |
 | Muse and dots read the CV over MCP (designed for, not yet tested)     | 5     | Planned |
+| Outside agents added from their A2A Agent Card, with an Agents panel  | 6     | Done    |
 
 ## Run it locally
 
@@ -84,6 +85,21 @@ uv run python scripts/agent.py revoke YOUR_AGENT_ID
 To connect, configure a Streamable HTTP MCP server in your client. Use `http://127.0.0.1:8000/mcp` locally or append `/mcp` to your deployed HTTPS URL. Configure the `Authorization: Bearer <token>` header with the token printed by `add`. Keep the token in your client's private configuration.
 
 A read-only agent can search memory and read recent conversations. With `--write`, it can also save notes, log conversations and take handoffs. The router reads an agent's strengths when it decides which tasks to hand it.
+
+### Add an outside agent from its Agent Card
+
+An outside agent is one someone else runs. Instead of connecting to Orin, it publishes an A2A Agent Card, usually at `/.well-known/agent-card.json`, that says where to reach it. Add one from the **Agents** button on the board, or:
+
+```sh
+orin agents add-card https://agent.example                 # through your Orin, after a preview
+uv run python scripts/agent.py add-card https://agent.example --name Atlas   # backend/, straight to the database
+```
+
+Orin reads the card over HTTPS, only from a host on a public address, at most 64 KB, and follows redirects only within the same host. Before anything is saved it shows you the card: its endpoint, publisher, skills and sign-in schemes, whether it is signed and whether the signature checks out against the keys its `jku` names, and warnings worth a look, such as an endpoint on another host than the card (which needs your explicit yes), characters that don't show, names that mix alphabets, a very long description or missing fields. A valid signature only proves the card wasn't changed since its publisher signed it, not that the publisher is trustworthy.
+
+A card is written by its publisher, so Orin never follows it and never passes it to the router. You pick the agent's strengths from the card's skill names and tags, or write your own, and only those reach the router, as with your own agents. A style note you write shows on the board and is never sent anywhere. **Check card again** reads the card once more; when it changed, the board shows what changed, and the card, endpoint and strengths you accepted stay until you accept the new one. Remove an outside agent with **Revoke**.
+
+Orin can't hand work to an outside agent yet, so it shows as unavailable on the board until handing work out over A2A lands. The API routes are `POST /api/agents/cards/preview`, `POST /api/agents` with `card_url`, `PATCH /api/agents/{id}`, `POST /api/agents/{id}/card/refresh` and `/card/accept`, and `DELETE /api/agents/{id}/card/pending`.
 
 ### Give agents roles
 

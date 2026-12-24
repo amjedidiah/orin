@@ -23,6 +23,7 @@ import {
   turnFromHistory,
   unfinishedHandoffIds,
 } from './board'
+import { AgentsPanel } from './components/AgentsPanel'
 import { ApplicationsPanel } from './components/ApplicationsPanel'
 import { CallSlip } from './components/CallSlip'
 import { Composer } from './components/Composer'
@@ -73,6 +74,8 @@ function App() {
   const [jobsOpen, setJobsOpen] = useState(false)
   const [applicationsOpen, setApplicationsOpen] = useState(false)
   const applicationsButtonRef = useRef<HTMLButtonElement>(null)
+  const [agentsOpen, setAgentsOpen] = useState(false)
+  const agentsButtonRef = useRef<HTMLButtonElement>(null)
   const line = useRef<Line>(LIVE_LINE)
 
   const boardRef = useRef<HTMLDivElement>(null)
@@ -267,6 +270,15 @@ function App() {
     setJobsOpen(false)
     setLock('locked')
   }, [])
+  const closeAgents = useCallback(() => {
+    setAgentsOpen(false)
+    // Agents added, edited or revoked show up as jacks.
+    line.current.fetchTargets().then(setTargets, () => undefined)
+  }, [])
+  const agentsLocked = useCallback(() => {
+    setAgentsOpen(false)
+    setLock('locked')
+  }, [])
   const closeApplications = useCallback(() => setApplicationsOpen(false), [])
   const applicationsLocked = useCallback(() => {
     setApplicationsOpen(false)
@@ -343,10 +355,11 @@ function App() {
   const socket = patched ? (sockets[patched] ?? null) : null
   const patchKey = lastTurn ? `${lastTurn.key}:${patched}` : ''
 
-  // Any lock closes the memory and applications panels, so they don't reopen by themselves
+  // Any lock closes the memory, applications and agents panels, so they don't reopen by themselves
   // after the next unlock.
   if (lock !== 'open' && memoryOpen) setMemoryOpen(false)
   if (lock !== 'open' && applicationsOpen) setApplicationsOpen(false)
+  if (lock !== 'open' && agentsOpen) setAgentsOpen(false)
 
   if (unreachable) {
     return (
@@ -383,6 +396,8 @@ function App() {
         onJobs={replay ? undefined : () => setJobsOpen(true)}
         onApplications={replay ? undefined : () => setApplicationsOpen(true)}
         applicationsRef={applicationsButtonRef}
+        onAgents={replay ? undefined : () => setAgentsOpen(true)}
+        agentsRef={agentsButtonRef}
       />
 
       <main className="exchange">
@@ -444,6 +459,9 @@ function App() {
           onLocked={applicationsLocked}
           returnFocus={applicationsButtonRef}
         />
+      )}
+      {agentsOpen && (
+        <AgentsPanel onClose={closeAgents} onLocked={agentsLocked} returnFocus={agentsButtonRef} />
       )}
       <Cord boardRef={boardRef} logRef={logRef} socket={socket} plug={plug} patchKey={patchKey} />
       <output className="visually-hidden" aria-live="polite">

@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from orin.db import (
+    A2A_AGENT,
     ACTIVE_HANDOFF,
     AWAITING_APPROVAL,
     OVER_BUDGET,
@@ -57,9 +58,15 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+# Why an A2A agent can't take work yet: Orin doesn't send handoffs over A2A (see #65).
+NO_A2A_SENDING = "an outside agent reached over A2A; Orin can't hand it work yet"
+
+
 def agent_status(agent: Agent, at: datetime) -> AgentStatus:
     if agent.revoked_at is not None:
         return AgentStatus(False, "revoked")
+    if agent.kind == A2A_AGENT:
+        return AgentStatus(False, NO_A2A_SENDING)
     if not agent.subscribed:
         return AgentStatus(False, "not subscribed")
     if WRITE_SCOPE not in agent.scopes:

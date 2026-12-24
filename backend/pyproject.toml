@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "a2a-sdk[signing]>=1.4.1",
     "aiosqlite>=0.22.1",
     "asyncpg>=0.32.0",
     "av>=14",
@@ -44,6 +45,8 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# a2a-sdk warns about its own legacy tracing on import; Orin doesn't use tracing.
+filterwarnings = ["ignore:Legacy A2A tracing is deprecated:DeprecationWarning"]
 
 [tool.ruff]
 line-length = 100

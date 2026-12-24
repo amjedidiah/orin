@@ -1,4 +1,4 @@
-import { BookOpen, Briefcase, CalendarClock, Lock } from 'lucide-react'
+import { BookOpen, Bot, Briefcase, CalendarClock, Lock } from 'lucide-react'
 import { type Ref, useEffect, useRef } from 'react'
 import type { Target } from '../types'
 
@@ -17,6 +17,9 @@ type Props = {
   /** Opens the job search's CV and applications. Absent where there are none to show. */
   onApplications?: () => void
   applicationsRef?: Ref<HTMLButtonElement>
+  /** Opens the agents: the owner's own and the outside ones. Absent where there are none. */
+  onAgents?: () => void
+  agentsRef?: Ref<HTMLButtonElement>
 }
 
 export function JackField({
@@ -30,6 +33,8 @@ export function JackField({
   onJobs,
   onApplications,
   applicationsRef,
+  onAgents,
+  agentsRef,
 }: Props) {
   const fieldRef = useRef<HTMLElement>(null)
 
@@ -62,7 +67,9 @@ export function JackField({
                 <span className="jack-name">{target.name}</span>
                 <span className="jack-meta">
                   {target.output === 'agent'
-                    ? 'Agent · your subscription'
+                    ? target.cost === 'outside'
+                      ? 'Agent · outside'
+                      : 'Agent · your subscription'
                     : target.cost === 'free'
                       ? 'Free · open weights'
                       : 'Paid'}
@@ -114,6 +121,18 @@ export function JackField({
         >
           <Briefcase aria-hidden="true" size={15} />
           <span className="lock-board-label">Applications</span>
+        </button>
+      )}
+      {onAgents && (
+        <button
+          type="button"
+          ref={agentsRef}
+          className="lock-board memory-button"
+          aria-label="Agents"
+          onClick={onAgents}
+        >
+          <Bot aria-hidden="true" size={15} />
+          <span className="lock-board-label">Agents</span>
         </button>
       )}
       {onLock && (

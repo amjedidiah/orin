@@ -183,6 +183,79 @@ def _pick_strengths(card: dict) -> list[str]:
     return list(dict.fromkeys(picked))
 
 
+def _change(agent_id: str, changes: dict, done: str) -> None:
+    ui = _ui()
+    with ui.client_for(config_file.load()) as client:
+        try:
+            agent = client.change_agent(agent_id, changes)
+        except OrinError as error:
+            raise ui.fail(str(error)) from error
+    ui.err.print(done.format(name=agent["name"]), markup=False)
+    shared = ", ".join(agent.get("sharing") or []) or "nothing"
+    cap = agent.get("monthly_cap_usd")
+    limits = [
+        f"{agent['rate_per_minute']} calls a minute" if agent.get("rate_per_minute") else None,
+        f"${cap:.2f} a month" if cap is not None else None,
+        f"token until {agent['expires_at']}" if agent.get("expires_at") else None,
+    ]
+    ui.out.print(f"{agent['name']} ({agent['id']}): {agent['trust']}", markup=False)
+    if agent["trust"] == "outside":
+        ui.out.print(f"Shared with it: {shared}", markup=False)
+    ui.out.print(f"Limits: {', '.join(x for x in limits if x) or 'none'}", markup=False)
+
+
+@agents_app.command("trust")
+def set_trust(
+    agent_id: Annotated[str, typer.Argument(help="The agent's id")],
+    level: Annotated[str, typer.Argument(help="own (trusted like you) or outside")],
+) -> None:
+    """Trust an agent like yourself (own), or hold its writes and limit it (outside)."""
+    if level not in ("own", "outside"):
+        raise _ui().fail("Trust is `own` or `outside`.")
+    _change(agent_id, {"trust": level}, f"{{name}} is now {level}.")
+
+
+@agents_app.command("share")
+def share(
+    agent_id: Annotated[str, typer.Argument(help="The agent's id")],
+    memory: Annotated[bool, typer.Option(help="Remembered facts, also with handoffs")] = False,
+    profile: Annotated[bool, typer.Option(help="Your profile")] = False,
+    conversations: Annotated[bool, typer.Option(help="Recent conversations")] = False,
+    vault: Annotated[bool, typer.Option(help="Synced notes from your folders")] = False,
+) -> None:
+    """Set what an outside agent may read; whatever isn't named stays unshared."""
+    picked = {"memory": memory, "profile": profile, "conversations": conversations, "vault": vault}
+    sharing = [name for name, on in picked.items() if on]
+    _change(agent_id, {"sharing": sharing}, "Changed what {name} may read.")
+
+
+@agents_app.command("limits")
+def limits(
+    agent_id: Annotated[str, typer.Argument(help="The agent's id")],
+    per_minute: Annotated[int | None, typer.Option(help="Calls a minute it may make")] = None,
+    monthly_cap: Annotated[
+        float | None, typer.Option(help="US dollars it may spend a month, as it reports them")
+    ] = None,
+    expires_in_days: Annotated[
+        int | None, typer.Option(help="Renew its token for this many days")
+    ] = None,
+    no_rate_limit: Annotated[bool, typer.Option(help="Remove the call limit")] = False,
+    no_cap: Annotated[bool, typer.Option(help="Remove the spending cap")] = False,
+    no_expiry: Annotated[bool, typer.Option(help="Let its token never run out")] = False,
+) -> None:
+    """Set an agent's call rate, monthly spending cap and token lifetime."""
+    changes: dict = {}
+    if per_minute is not None or no_rate_limit:
+        changes["rate_per_minute"] = None if no_rate_limit else per_minute
+    if monthly_cap is not None or no_cap:
+        changes["monthly_cap_usd"] = None if no_cap else monthly_cap
+    if expires_in_days is not None or no_expiry:
+        changes["expires_in_days"] = None if no_expiry else expires_in_days
+    if not changes:
+        raise _ui().fail("Name a limit to change, e.g. --per-minute 20 or --monthly-cap 5.")
+    _change(agent_id, changes, "Changed {name}'s limits.")
+
+
 @agents_app.command("list")
 def list_connected() -> None:
     """The agents this machine connected, and the Orin each one works for."""

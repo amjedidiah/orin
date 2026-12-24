@@ -135,11 +135,26 @@ export type Fact = {
   /** `health` keeps the fact from every model and agent unless `shared` is true. */
   category: 'health' | null
   shared: boolean
+  /** An outside agent's note, kept from models and agents until the owner accepts it. */
+  held?: boolean
 }
+
+/** A conversation an outside agent logged, or its handoff result, waiting for review. */
+export type HeldConversation = {
+  id: string
+  source: string
+  prompt: string
+  response: string
+  created_at: string
+}
+
+export type Held = { facts: Fact[]; conversations: HeldConversation[]; count: number }
 
 export type Memory = {
   profile: Record<string, string>
   facts: Fact[]
+  /** Notes and conversations from outside agents waiting for the owner's review. */
+  held_count?: number
 }
 
 /** The last time a scheduled job ran. */
@@ -281,7 +296,16 @@ export type Agent = {
   skills: AgentSkill[]
   /** A re-read card that differs from the accepted one; nothing changes until accepted. */
   card_change: { card: AgentCard; changes: string[] } | null
+  /** `own`: trusted like the owner. `outside`: writes held, reads only what is shared. */
+  trust: 'own' | 'outside'
+  sharing: ShareKey[]
+  expires_at: string | null
+  rate_per_minute: number | null
+  monthly_cap_usd: number | null
+  spent_this_month: number
 }
+
+export type ShareKey = 'memory' | 'profile' | 'conversations' | 'vault'
 
 export type NewCardAgent = {
   name: string
@@ -297,4 +321,10 @@ export type AgentChange = {
   strengths?: string[]
   style?: string
   role?: string | null
+  trust?: 'own' | 'outside'
+  sharing?: ShareKey[]
+  rate_per_minute?: number | null
+  monthly_cap_usd?: number | null
+  /** Renew the token for this many days; null for one that never runs out. */
+  expires_in_days?: number | null
 }

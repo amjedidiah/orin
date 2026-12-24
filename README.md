@@ -45,6 +45,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Scheduled job search with scored openings and drafts to review        | 5     | Done    |
 | Muse and dots read the CV over MCP (designed for, not yet tested)     | 5     | Planned |
 | Outside agents added from their A2A Agent Card, with an Agents panel  | 6     | Done    |
+| Trust levels: held writes, sharing rules, expiring tokens, agent limits | 6   | Done    |
 
 ## Run it locally
 
@@ -100,6 +101,19 @@ Orin reads the card over HTTPS, only from a host on a public address, at most 64
 A card is written by its publisher, so Orin never follows it and never passes it to the router. You pick the agent's strengths from the card's skill names and tags, or write your own, and only those reach the router, as with your own agents. A style note you write shows on the board and is never sent anywhere. **Check card again** reads the card once more; when it changed, the board shows what changed, and the card, endpoint and strengths you accepted stay until you accept the new one. Remove an outside agent with **Revoke**.
 
 Orin can't hand work to an outside agent yet, so it shows as unavailable on the board until handing work out over A2A lands. The API routes are `POST /api/agents/cards/preview`, `POST /api/agents` with `card_url`, `PATCH /api/agents/{id}`, `POST /api/agents/{id}/card/refresh` and `/card/accept`, and `DELETE /api/agents/{id}/card/pending`.
+
+### Trust levels and limits
+
+Every agent is either your **own** (Claude Code, Codex, Cursor: trusted like you, exactly as before) or **outside** (run by someone else, whether it connects over MCP or Orin calls it over A2A). An agent added from a card is always outside. Make an MCP agent outside when you add it (`scripts/agent.py add NAME --write --outside`, or `"trust": "outside"` in `POST /api/agents`) or later (`orin agents trust ID outside`, the Agents panel, or `PATCH /api/agents/{id}`).
+
+An outside agent works behind a boundary both ways:
+
+- **What it writes waits for you.** Its `remember` notes, logged conversations and handoff results are kept from every model, agent, search and embeddings provider until you accept them in the Memory panel (a **Held for review** list, counted on the Memory button) or with `orin memory held`, `orin memory accept ID` and `orin memory reject ID`. Rejecting a note deletes it; rejecting a conversation keeps it in your own history, away from models and agents for good. You see a handoff's result on the board at once either way. Its progress notes aren't passed to the next agent if the work moves on.
+- **It reads only what you share.** Nothing by default. `orin agents share ID --memory --profile --conversations --vault` (or the panel) turns on remembered facts (when it reads memory and with its handoffs), your profile, recent conversations and synced notes. Outside agents never get the `ops` or `career` tools, whatever their role.
+- **Its token expires** after 30 days unless you pick another lifetime, and an expired token is refused like a revoked one, with its unfinished work moved on. Renew it with `orin agents limits ID --expires-in-days 30`. Your own agents' tokens can expire too, if you set it.
+- **It has limits.** 30 calls a minute and a $10 monthly spending cap to start, changed with `orin agents limits ID --per-minute N --monthly-cap N`. Going over the rate gets a clear tool error. Going over the cap marks the agent limited until the month ends, so its unfinished work moves on, and the board and Telegram say why. Spending is what agents report with each step (`cost_usd`), not a vendor's bill.
+
+Models now see who wrote each remembered fact (you, or the agent's name), so an agent's note never passes for yours.
 
 ### Give agents roles
 

@@ -1,4 +1,4 @@
-import type { AgentCard } from './types'
+import type { Agent, AgentCard } from './types'
 
 /** The card's skill names, then their tags, once each: what the owner picks strengths from. */
 export function strengthChoices(card: AgentCard): string[] {
@@ -18,4 +18,19 @@ export function otherHost(card: AgentCard): boolean {
   } catch {
     return false
   }
+}
+
+/** An agent's trust, what it may read and its limits, in one line. */
+export function trustLine(agent: Agent): string {
+  const parts = [agent.trust === 'outside' ? 'Outside' : 'Your own, trusted like you']
+  if (agent.trust === 'outside') {
+    parts.push(agent.sharing.length ? `reads your ${agent.sharing.join(', ')}` : 'reads nothing of yours')
+  }
+  if (agent.rate_per_minute) parts.push(`${agent.rate_per_minute} calls a minute`)
+  if (agent.monthly_cap_usd !== null) {
+    const spent = agent.spent_this_month.toFixed(2)
+    parts.push(`$${spent} of $${agent.monthly_cap_usd.toFixed(2)} spent this month`)
+  }
+  if (agent.expires_at) parts.push(`token until ${new Date(agent.expires_at).toLocaleDateString()}`)
+  return parts.join(' · ')
 }

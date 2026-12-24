@@ -7,6 +7,7 @@ import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
+from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import unquote
 
@@ -26,7 +27,18 @@ from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
 from orin.crypto import Cipher, Unreadable
-from orin.db import A2A_AGENT, MCP_AGENT, Agent, Fact, Handoff, Store, make_store
+from orin.db import (
+    A2A_AGENT,
+    MCP_AGENT,
+    OUTSIDE_TRUST,
+    OWN_TRUST,
+    SHARE_KEYS,
+    Agent,
+    Fact,
+    Handoff,
+    Store,
+    make_store,
+)
 from orin.documents import MAX_BYTES as MAX_DOCUMENT_BYTES
 from orin.gateway import HealthStatus, ModelGateway
 from orin.handoffs import (
@@ -93,6 +105,7 @@ from orin.security import (
 )
 from orin.semantic import chunk_text, embedder_from_settings
 from orin.telegram import bot_for, expire_and_tell, handle_update, handoff_finished, notify
+from orin.trust import MAX_TOKEN_DAYS, expiry, month_window, outside_defaults
 from orin.vault import MAX_FILE_BYTES, denied, is_text_name, valid_vault_path
 from orin.voice import MAX_AUDIO_BYTES, NotConfigured, VoiceError, transcribe
 
@@ -510,6 +523,14 @@ class AgentOut(BaseModel):
     card_checked_at: str | None = None
     skills: list[SkillOut] = []
     card_change: CardChangeOut | None = None
+    # "own" (trusted like the owner) or "outside" (see orin.trust).
+    trust: str = OWN_TRUST
+    sharing: list[str] = []
+    expires_at: str | None = None
+    rate_per_minute: int | None = None
+    monthly_cap_usd: float | None = None
+    # What the agent reported spending on its steps this calendar month (UTC).
+    spent_this_month: float = 0.0
 
 
 def card_out(preview: agent_cards.CardPreview) -> CardOut:
@@ -532,7 +553,8 @@ async def pending_card(
 
 
 async def agent_out(store: Store, agent: Agent) -> AgentOut:
-    status = agent_status(agent, utcnow())
+    at = utcnow()
+    status = agent_status(agent, at)
     summary = agent_cards.stored_summary(agent.card)
     change = await pending_card(store, agent.id) if agent.kind == A2A_AGENT else None
     return AgentOut(
@@ -559,6 +581,12 @@ async def agent_out(store: Store, agent: Agent) -> AgentOut:
         card_checked_at=agent.card_checked_at,
         skills=[SkillOut(**asdict(skill)) for skill in summary.skills] if summary else [],
         card_change=CardChangeOut(card=card_out(change[0]), changes=change[1]) if change else None,
+        trust=agent.trust,
+        sharing=agent.sharing,
+        expires_at=agent.expires_at,
+        rate_per_minute=agent.rate_per_minute,
+        monthly_cap_usd=agent.monthly_cap_usd,
+        spent_this_month=await store.agent_spend(agent.id, month_window(at)[0].isoformat()),
     )
 
 
@@ -614,6 +642,11 @@ Strengths = Annotated[list[Strength], Field(max_length=20)]
 RoleName = Annotated[str, StringConstraints(pattern=ROLE_NAME.pattern)]
 Style = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
 CardURL = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+Trust = Literal["own", "outside"]
+ShareKey = Literal["memory", "profile", "conversations", "vault"]
+TokenDays = Annotated[int, Field(ge=1, le=MAX_TOKEN_DAYS)]
+CallsPerMinute = Annotated[int, Field(ge=1, le=600)]
+MonthlyCap = Annotated[float, Field(ge=0, le=10000)]
 
 
 class NewAgent(BaseModel):
@@ -627,6 +660,11 @@ class NewAgent(BaseModel):
     # An endpoint on another host than the card needs the owner's explicit yes.
     allow_other_host: bool = False
     style: Style | None = None
+    # An outside agent connecting over MCP: its writes are held, it reads only what the owner
+    # shares, and its token runs out (after 30 days unless `expires_in_days` says otherwise).
+    # A card's agent is always outside.
+    trust: Trust = "own"
+    expires_in_days: TokenDays | None = None
 
 
 class CreatedAgent(BaseModel):
@@ -704,8 +742,13 @@ async def create_agent(body: NewAgent, orchestrator: OrchestratorDep) -> Created
         )
     if body.role is not None:
         await store.set_agent_role(agent.id, body.role)
-    if body.style:
-        await store.update_agent(agent.id, {"style": body.style})
+    changes: dict[str, Any] = {"style": body.style} if body.style else {}
+    at = utcnow()
+    if body.card_url is not None or body.trust == OUTSIDE_TRUST:
+        changes |= outside_defaults(at, token=body.card_url is None)
+    if body.expires_in_days is not None and body.card_url is None:
+        changes["expires_at"] = expiry(body.expires_in_days, at)
+    await store.update_agent(agent.id, changes)
     created = await agent_out(store, await agent_or_404(store, agent.id))
     return CreatedAgent(agent=created, token=token)
 
@@ -719,6 +762,14 @@ class AgentChange(BaseModel):
     style: Style | None = None
     # null gives the agent any work.
     role: RoleName | None = None
+    trust: Trust | None = None
+    # What an outside agent may read; the whole list, replacing the last.
+    sharing: Annotated[list[ShareKey], Field(max_length=len(SHARE_KEYS))] | None = None
+    # null removes the limit (an outside agent keeps one: refused).
+    rate_per_minute: CallsPerMinute | None = None
+    monthly_cap_usd: MonthlyCap | None = None
+    # A token valid this many days from now; null for one that never runs out (own agents).
+    expires_in_days: TokenDays | None = None
 
 
 @owner_only.patch("/agents/{agent_id}")
@@ -738,8 +789,42 @@ async def change_agent(agent_id: str, body: AgentChange, orchestrator: Orchestra
         changes["name"] = body.name
     if "style" in sent:
         changes["style"] = body.style or None
+    changes |= trust_changes(agent, body, sent, utcnow())
     await store.update_agent(agent_id, changes)
     return await agent_out(store, await agent_or_404(store, agent_id))
+
+
+def trust_changes(agent: Agent, body: AgentChange, sent: set[str], at: datetime) -> dict[str, Any]:
+    """The trust, sharing, limits and expiry the owner set, checked against the agent's kind:
+    a card's agent stays outside, and an outside agent with a token keeps it expiring."""
+    trust = body.trust if "trust" in sent and body.trust is not None else agent.trust
+    if agent.kind == A2A_AGENT and trust != OUTSIDE_TRUST:
+        raise HTTPException(status_code=422, detail="An agent reached over A2A is always outside.")
+    changes: dict[str, Any] = {}
+    if trust != agent.trust:
+        changes["trust"] = trust
+        if trust == OUTSIDE_TRUST:
+            # Becoming outside starts from nothing shared and the default limits.
+            defaults = outside_defaults(at, token=agent.kind == MCP_AGENT)
+            changes |= {k: v for k, v in defaults.items() if k != "expires_at"}
+            if agent.kind == MCP_AGENT and agent.expires_at is None:
+                changes["expires_at"] = defaults["expires_at"]
+    if "sharing" in sent and body.sharing is not None:
+        changes["sharing"] = list(dict.fromkeys(body.sharing))
+    if "rate_per_minute" in sent:
+        changes["rate_per_minute"] = body.rate_per_minute
+    if "monthly_cap_usd" in sent:
+        changes["monthly_cap_usd"] = body.monthly_cap_usd
+    if "expires_in_days" in sent:
+        if body.expires_in_days is not None:
+            changes["expires_at"] = expiry(body.expires_in_days, at)
+        elif trust == OUTSIDE_TRUST and agent.kind == MCP_AGENT:
+            raise HTTPException(status_code=422, detail="An outside agent's token must expire.")
+        else:
+            changes["expires_at"] = None
+    if trust == OUTSIDE_TRUST and changes.get("rate_per_minute", 0) is None:
+        raise HTTPException(status_code=422, detail="An outside agent keeps a call rate limit.")
+    return changes
 
 
 async def a2a_agent(store: Store, agent_id: str) -> Agent:
@@ -979,6 +1064,8 @@ class FactOut(BaseModel):
     # "health" keeps a fact from every model and agent unless `shared` is true.
     category: Literal["health"] | None = None
     shared: bool = False
+    # An outside agent's note, kept from every model and agent until the owner accepts it.
+    held: bool = False
 
 
 class MemoryOut(BaseModel):
@@ -986,6 +1073,26 @@ class MemoryOut(BaseModel):
     facts: list[FactOut]
     # Pass as `after` for the next page of facts; None once every fact has been sent.
     next: str | None = None
+    # Notes and conversations from outside agents waiting for the owner's review.
+    held_count: int = 0
+
+
+class HeldConversationOut(BaseModel):
+    id: str
+    source: str
+    prompt: str
+    response: str
+    created_at: str
+
+
+class HeldOut(BaseModel):
+    facts: list[FactOut]
+    conversations: list[HeldConversationOut]
+    count: int
+
+
+class HeldCount(BaseModel):
+    count: int
 
 
 class FactRequest(BaseModel):
@@ -1031,6 +1138,7 @@ async def memory_page(store: Store, limit: int, after: str | None) -> MemoryOut:
         profile=await store.profile(),
         facts=[fact_out(f) for f in page],
         next=page_token(page[-1]) if len(facts) > limit else None,
+        held_count=await store.held_count(),
     )
 
 
@@ -1074,6 +1182,59 @@ async def set_fact_privacy(
 async def forget_fact(fact_id: str, orchestrator: OrchestratorDep) -> Response:
     if not await orchestrator.store.delete_fact(fact_id, OWNER_SOURCE):
         raise HTTPException(status_code=404, detail="no such fact")
+    return Response(status_code=204)
+
+
+HELD_LIMIT = 200
+
+
+@owner_only.get("/memory/held")
+async def held(orchestrator: OrchestratorDep) -> HeldOut:
+    """What outside agents wrote and the owner hasn't reviewed: kept from models and agents."""
+    store = orchestrator.store
+    return HeldOut(
+        facts=[fact_out(f) for f in await store.live_facts(HELD_LIMIT, held=True)],
+        conversations=[
+            HeldConversationOut(
+                id=c.id,
+                source=c.source,
+                prompt=c.prompt,
+                response=c.response,
+                created_at=c.created_at,
+            )
+            for c in await store.held_conversations(HELD_LIMIT)
+        ],
+        count=await store.held_count(),
+    )
+
+
+@owner_only.get("/memory/held/count")
+async def held_count(orchestrator: OrchestratorDep) -> HeldCount:
+    return HeldCount(count=await orchestrator.store.held_count())
+
+
+@owner_only.post("/memory/facts/{fact_id}/accept")
+async def accept_fact(fact_id: str, orchestrator: OrchestratorDep) -> FactOut:
+    """Share an outside agent's note with models and agents. Rejecting is deleting it."""
+    accepted = await orchestrator.store.accept_fact(fact_id)
+    if accepted is None:
+        raise HTTPException(status_code=409, detail="That note isn't waiting for review.")
+    return fact_out(accepted)
+
+
+@owner_only.post("/memory/conversations/{conversation_id}/accept", status_code=204)
+async def accept_conversation(conversation_id: str, orchestrator: OrchestratorDep) -> Response:
+    """Share an outside agent's conversation, or result, with models and agents."""
+    if await orchestrator.store.accept_conversation(conversation_id) is None:
+        raise HTTPException(status_code=409, detail="That conversation isn't waiting for review.")
+    return Response(status_code=204)
+
+
+@owner_only.post("/memory/conversations/{conversation_id}/reject", status_code=204)
+async def reject_conversation(conversation_id: str, orchestrator: OrchestratorDep) -> Response:
+    """Keep it from models and agents for good; it stays in the owner's own history."""
+    if not await orchestrator.store.keep_conversation_private(conversation_id):
+        raise HTTPException(status_code=409, detail="That conversation isn't waiting for review.")
     return Response(status_code=204)
 
 

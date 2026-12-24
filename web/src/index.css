@@ -1466,3 +1466,16 @@ details[open] > summary .summary-chevron {
 .card-warnings {
   color: var(--error);
 }
+
+/* How many items wait behind a board button, such as outside agents' notes to review. */
+.button-count {
+  min-width: 1.25rem;
+  padding: 0 0.3rem;
+  border-radius: 999px;
+  background: var(--action);
+  color: var(--action-ink);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+  text-align: center;
+}

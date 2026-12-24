@@ -13,8 +13,8 @@ import {
   refreshCard,
   revokeAgent,
 } from '../api'
-import { otherHost, splitList, strengthChoices } from '../agents'
-import type { Agent, AgentCard, AgentChange, CardSignature } from '../types'
+import { otherHost, splitList, strengthChoices, trustLine } from '../agents'
+import type { Agent, AgentCard, AgentChange, CardSignature, ShareKey } from '../types'
 
 type Props = {
   onClose: () => void
@@ -37,6 +37,13 @@ const SIGNATURE: Record<CardSignature, string> = {
   invalid: 'Badly signed',
   unsigned: 'Not signed',
 }
+
+const SHARES: { key: ShareKey; label: string }[] = [
+  { key: 'memory', label: 'Remembered facts, also with its tasks' },
+  { key: 'profile', label: 'Your profile' },
+  { key: 'conversations', label: 'Recent conversations' },
+  { key: 'vault', label: 'Synced notes from your folders' },
+]
 
 function seen(agent: Agent): string {
   if (agent.kind === 'a2a') {
@@ -466,6 +473,7 @@ function AgentRow({
         {agent.available ? 'Available' : `Unavailable: ${agent.reason}`} · {seen(agent)}
       </p>
       <p className="fact-meta">Strengths: {agent.strengths.join(', ') || 'none set'}</p>
+      <p className="fact-meta">{trustLine(agent)}</p>
       {agent.kind === 'a2a' && (
         <>
           <p className="fact-meta">
@@ -591,7 +599,13 @@ function EditAgent({
   const [strengths, setStrengths] = useState(agent.strengths.join(', '))
   const [style, setStyle] = useState(agent.style ?? '')
   const [role, setRole] = useState(agent.role ?? '')
+  const [trust, setTrust] = useState(agent.trust)
+  const [sharing, setSharing] = useState<ShareKey[]>(agent.sharing)
+  const [rate, setRate] = useState(agent.rate_per_minute?.toString() ?? '')
+  const [cap, setCap] = useState(agent.monthly_cap_usd?.toString() ?? '')
+  const [renew, setRenew] = useState('')
   const prefix = `agent-${agent.id}`
+  const outside = trust === 'outside'
 
   return (
     <form
@@ -600,12 +614,18 @@ function EditAgent({
       onSubmit={(event) => {
         event.preventDefault()
         if (!name.trim()) return
-        void onSave({
+        const changes: AgentChange = {
           name: name.trim(),
           strengths: splitList(strengths),
           style: style.trim(),
           role: role.trim() || null,
-        })
+          trust,
+          rate_per_minute: rate.trim() ? Number(rate) : null,
+          monthly_cap_usd: cap.trim() ? Number(cap) : null,
+        }
+        if (outside) changes.sharing = sharing
+        if (renew.trim()) changes.expires_in_days = Number(renew)
+        void onSave(changes)
       }}
     >
       <label htmlFor={`${prefix}-name`} className="field-label">
@@ -644,6 +664,83 @@ function EditAgent({
         value={role}
         onChange={(e) => setRole(e.target.value)}
       />
+      <label htmlFor={`${prefix}-trust`} className="field-label">
+        Trust
+      </label>
+      <select
+        id={`${prefix}-trust`}
+        value={trust}
+        disabled={agent.kind === 'a2a'}
+        aria-describedby={`${prefix}-trust-help`}
+        onChange={(e) => setTrust(e.target.value as Agent['trust'])}
+      >
+        <option value="own">Your own: trusted like you</option>
+        <option value="outside">Outside: its writes wait for you</option>
+      </select>
+      <p id={`${prefix}-trust-help`} className="fact-meta">
+        {agent.kind === 'a2a'
+          ? 'An agent reached over A2A is always outside.'
+          : 'An outside agent reads only what you share, never gets ops or career tools, and its token expires.'}
+      </p>
+      {outside && (
+        <fieldset className="kind-choices">
+          <legend className="field-label">It may read</legend>
+          {SHARES.map((share) => (
+            <label key={share.key} className="kind-choice">
+              <input
+                type="checkbox"
+                checked={sharing.includes(share.key)}
+                onChange={(e) =>
+                  setSharing((all) =>
+                    e.target.checked ? [...all, share.key] : all.filter((k) => k !== share.key),
+                  )
+                }
+              />
+              {share.label}
+            </label>
+          ))}
+        </fieldset>
+      )}
+      <label htmlFor={`${prefix}-rate`} className="field-label">
+        Calls a minute{outside ? '' : ' (blank for no limit)'}
+      </label>
+      <input
+        id={`${prefix}-rate`}
+        type="number"
+        min={1}
+        max={600}
+        required={outside}
+        value={rate}
+        onChange={(e) => setRate(e.target.value)}
+      />
+      <label htmlFor={`${prefix}-cap`} className="field-label">
+        Monthly spending cap in US dollars, as it reports them (blank for none)
+      </label>
+      <input
+        id={`${prefix}-cap`}
+        type="number"
+        min={0}
+        max={10000}
+        step="0.01"
+        value={cap}
+        onChange={(e) => setCap(e.target.value)}
+      />
+      {agent.kind === 'mcp' && (
+        <>
+          <label htmlFor={`${prefix}-renew`} className="field-label">
+            Renew its token for this many days (blank keeps{' '}
+            {agent.expires_at ? new Date(agent.expires_at).toLocaleDateString() : 'no expiry'})
+          </label>
+          <input
+            id={`${prefix}-renew`}
+            type="number"
+            min={1}
+            max={365}
+            value={renew}
+            onChange={(e) => setRenew(e.target.value)}
+          />
+        </>
+      )}
       <div className="memory-actions">
         <button type="submit" className="text-button primary" disabled={busy || !name.trim()}>
           Save

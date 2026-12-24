@@ -8,6 +8,7 @@ import {
   createSession,
   endSession,
   fetchHandoff,
+  fetchHeldCount,
   fetchHistory,
   fetchSessionRequired,
   fetchTargets,
@@ -70,6 +71,8 @@ function App() {
   const [unlocking, setUnlocking] = useState(false)
   const [sessionRequired, setSessionRequired] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
+  // Notes and conversations from outside agents waiting for the owner's review.
+  const [held, setHeld] = useState(0)
   const memoryButtonRef = useRef<HTMLButtonElement>(null)
   const [jobsOpen, setJobsOpen] = useState(false)
   const [applicationsOpen, setApplicationsOpen] = useState(false)
@@ -100,6 +103,8 @@ function App() {
       ])
       setTargets(nextTargets)
       setTurns(history.reverse().map(turnFromHistory))
+      // Agents and their memory are the owner's alone: none in a replay or the public demo.
+      if (line.current === LIVE_LINE) fetchHeldCount().then(setHeld, () => setHeld(0))
       setSessionRequired(required)
       setLock('open')
       setLoadError(null)
@@ -393,6 +398,7 @@ function App() {
         lockDisabled={busy}
         onMemory={replay ? undefined : () => setMemoryOpen(true)}
         memoryRef={memoryButtonRef}
+        memoryHeld={held}
         onJobs={replay ? undefined : () => setJobsOpen(true)}
         onApplications={replay ? undefined : () => setApplicationsOpen(true)}
         applicationsRef={applicationsButtonRef}
@@ -450,7 +456,12 @@ function App() {
       </main>
 
       {memoryOpen && (
-        <MemoryPanel onClose={closeMemory} onLocked={memoryLocked} returnFocus={memoryButtonRef} />
+        <MemoryPanel
+          onClose={closeMemory}
+          onLocked={memoryLocked}
+          returnFocus={memoryButtonRef}
+          onHeldCount={setHeld}
+        />
       )}
       {jobsOpen && <JobsPanel onClose={closeJobs} onLocked={jobsLocked} />}
       {applicationsOpen && (

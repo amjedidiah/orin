@@ -11,7 +11,7 @@ import httpx
 from orin.chat import Orchestrator, Reply, gather_reply
 from orin.config import Settings
 from orin.db import UNFINISHED_HANDOFF, Handoff, Store
-from orin.handoffs import NoAgent, expire_overdue, hand_off
+from orin.handoffs import NoAgent, expire_overdue, hand_off, release_expired
 from orin.voice import NotConfigured, VoiceError, speak, speech_configured, transcribe
 
 logger = logging.getLogger(__name__)
@@ -176,7 +176,9 @@ async def approval_needed(
 
 
 async def expire_and_tell(store: Store, settings: Settings) -> None:
-    """Move on or take back handoffs past their deadline, and tell the owner of any that ended."""
+    """Move on or take back handoffs past their deadline, and tell the owner of any that ended.
+    Work held by an agent whose token expired moves on too."""
+    await release_expired(store)
     for handoff in await expire_overdue(store):
         await handoff_finished(store, settings, handoff)
 

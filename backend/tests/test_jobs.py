@@ -10,7 +10,7 @@ from conftest import FakeGateway, route_json
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 
-from orin import telegram
+from orin import jobs, telegram
 from orin.chat import Orchestrator
 from orin.jobs import (
     JOBS_KEY,
@@ -28,6 +28,7 @@ from orin.jobs import (
     update_job,
 )
 from orin.main import app
+from orin.reminders import add_reminder
 from orin.telegram import Telegram, handoff_finished, handoff_key
 
 SECRET = "synthetic-cron-secret"
@@ -237,6 +238,59 @@ async def test_a_job_for_a_missing_agent_records_why(orchestrator: Orchestrator)
 
 
 @pytest.fixture
+def broken_job(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make the job with id "broken" raise inside run_job, as a database error would."""
+    real_run_job = jobs.run_job
+
+    async def run_job(orchestrator: Orchestrator, job: Job, slot: datetime):
+        if job.id == "broken":
+            raise RuntimeError("synthetic database error")
+        return await real_run_job(orchestrator, job, slot)
+
+    monkeypatch.setattr(jobs, "run_job", run_job)
+    return "broken"
+
+
+async def test_one_failing_job_doesnt_stop_the_others(orchestrator: Orchestrator, broken_job: str):
+    await save_jobs(orchestrator.store, [job(id="first"), job(id=broken_job), job(id="last")])
+
+    runs = await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
+
+    assert [(r.job_id, r.ok) for r in runs] == [
+        ("first", True),
+        (broken_job, False),
+        ("last", True),
+    ]
+    failed = await last_run(orchestrator.store, broken_job)
+    assert failed is not None and failed == runs[1]
+    assert failed.slot == at("2026-12-16T09:00").isoformat()
+    assert failed.summary == "Run failed (RuntimeError). The details are in the server log."
+    assert "synthetic database error" not in failed.summary
+    # Its slot stays claimed: the failure is recorded, not retried on the next call.
+    assert await run_due_jobs(orchestrator, at("2026-12-16T09:06")) == []
+
+
+async def test_a_failed_run_is_kept_even_if_recording_it_fails(
+    orchestrator: Orchestrator, broken_job: str, monkeypatch: pytest.MonkeyPatch
+):
+    await save_jobs(orchestrator.store, [job(id=broken_job), job(id="next")])
+    store = orchestrator.store
+    real_set = store.kv_set
+
+    async def kv_set(key: str, value: str) -> None:
+        if key == jobs.last_run_key(broken_job):
+            raise RuntimeError("synthetic database error")
+        await real_set(key, value)
+
+    monkeypatch.setattr(store, "kv_set", kv_set)
+
+    runs = await run_due_jobs(orchestrator, at("2026-12-16T09:05"))
+
+    assert [(r.job_id, r.ok) for r in runs] == [(broken_job, False), ("next", True)]
+    assert await last_run(store, broken_job) is None
+
+
+@pytest.fixture
 def sent(orchestrator: Orchestrator, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     texts: list[str] = []
 
@@ -365,6 +419,31 @@ async def test_the_cron_route_runs_due_jobs(
 
     assert first.json() == {"ran": 1, "reminded": 0}
     assert len(gateway.route_prompts) == 1
+
+
+async def test_the_cron_route_sends_reminders_after_a_failing_job(
+    client: AsyncClient, orchestrator: Orchestrator, broken_job: str
+):
+    orchestrator.settings.cron_secret = SecretStr(SECRET)
+    created = datetime.now(UTC) - timedelta(days=2)
+    every_minute = [
+        job("* * * * *", id=broken_job, created_at=created.isoformat()),
+        job("* * * * *", id="after", created_at=created.isoformat()),
+    ]
+    await save_jobs(orchestrator.store, every_minute)
+    now = datetime.now(UTC)
+    await add_reminder(
+        orchestrator.store,
+        "call the bank",
+        now - timedelta(minutes=1),
+        now=now - timedelta(hours=1),
+    )
+
+    response = await client.post("/api/cron/jobs", headers={"authorization": f"Bearer {SECRET}"})
+
+    assert response.json() == {"ran": 2, "reminded": 1}
+    failed = await last_run(orchestrator.store, broken_job)
+    assert failed is not None and not failed.ok
 
 
 async def test_the_public_demo_has_no_jobs(client: AsyncClient, orchestrator: Orchestrator):

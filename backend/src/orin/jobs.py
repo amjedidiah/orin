@@ -6,6 +6,7 @@ twice, because each run first claims `job:<id>:run:<slot>` in the store.
 """
 
 import json
+import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -18,6 +19,8 @@ from orin.db import Store
 from orin.handoffs import NoAgent, hand_off, utcnow
 from orin.router import AGENT_PREFIX
 from orin.telegram import handoff_key, notify
+
+logger = logging.getLogger(__name__)
 
 JOBS_KEY = "jobs"
 MAX_JOBS = 50
@@ -340,5 +343,30 @@ async def run_due_jobs(orchestrator: Orchestrator, at: datetime | None = None) -
             break
         if not await store.kv_claim(f"job:{job.id}:run:{slot.isoformat()}", at.isoformat()):
             continue
-        runs.append(await run_job(orchestrator, job, slot))
+        try:
+            run = await run_job(orchestrator, job, slot)
+        except Exception as error:
+            # One failing job mustn't stop the rest of the batch (or the reminders the cron
+            # route sends after it). Its slot is already claimed, so record why it failed.
+            logger.exception("scheduled job %s failed for slot %s", job.id, slot.isoformat())
+            run = await _record_failure(store, job, slot, error)
+        runs.append(run)
     return runs
+
+
+async def _record_failure(store: Store, job: Job, slot: datetime, error: Exception) -> Run:
+    """Keep a failed run as the job's last run. The error's text stays in the server log: it
+    can carry details (queries, hosts) that don't belong in the summary the owner sees."""
+    run = Run(
+        job_id=job.id,
+        slot=slot.isoformat(),
+        ran_at=utcnow().isoformat(),
+        ok=False,
+        summary=f"Run failed ({type(error).__name__}). The details are in the server log.",
+    )
+    try:
+        await store.kv_set(last_run_key(job.id), json.dumps(asdict(run)))
+    except Exception:
+        # The store itself may be what failed; the batch still goes on.
+        logger.exception("could not record the failed run of scheduled job %s", job.id)
+    return run

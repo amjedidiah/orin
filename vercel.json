@@ -35,6 +35,7 @@
   "rewrites": [
     { "source": "/api/(.*)", "destination": { "service": "api" } },
     { "source": "/mcp", "destination": { "service": "api" } },
+    { "source": "/.well-known/agent-card.json", "destination": { "service": "api" } },
     { "source": "/(.*)", "destination": { "service": "web" } }
   ]
 }

@@ -156,6 +156,44 @@ class Orchestrator:
         )
         yield {"type": "done", "conversation_id": conversation_id, "number": number}
 
+    async def ask(self, message: str, caller: str, cost_usd: float = 0.0) -> str:
+        """Answer an outside agent's question (see `orin.a2a_server`) with the router and text
+        models only: no agents, no tools, no memory, no profile and no history, so nothing of
+        the owner's can reach the answer. The answer is redacted, and the exchange is saved
+        with the caller as its source, held from every model and agent like its other writes."""
+        redactor = self.settings.redactor
+        outgoing, redactions = redactor.redact(message)
+        models = [m for m in self.availability.available_ids() if MODELS[m].output == "text"]
+        decision = await route(self.gateway, outgoing, "", models)
+        results: list[StepResult] = []
+        previous = ""
+        for index, step in enumerate(decision.steps):
+            result = StepResult(target=step.target)
+            results.append(result)
+            if step.target not in MODELS or MODELS[step.target].output != "text":
+                result.error = "only text models answer outside agents"
+                break
+            async for _event in self._run_step(index, step, previous, "", result):
+                pass
+            if result.error:
+                break
+            previous = result.output
+        answered = [r.output for r in results if not r.error and r.output]
+        answer = redactor.text("\n\n".join(answered)) or "Orin couldn't answer that just now."
+        conversation_id = uuid.uuid4().hex
+        await self.store.save_conversation(
+            conversation_id,
+            prompt=message,
+            response=answer,
+            route={**decision.model_dump(), "redactions": redactions, "asked_by": caller},
+            steps=[r.record() for r in results],
+            source=caller,
+            held=True,
+        )
+        if answered and cost_usd:
+            await self.store.charge_conversation(conversation_id, cost_usd)
+        return answer
+
     async def _agent_options(self) -> list[AgentOption | RoleOption]:
         """Free agents without a role, and each role that a free agent can take: its own free
         agents, else the free generalists, who then run it under the role's limits. An agent

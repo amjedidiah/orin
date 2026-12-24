@@ -88,6 +88,12 @@ class Settings(BaseSettings):
     # development and is ignored on Vercel (which sets VERCEL=1).
     vercel: bool = False
     orin_public_demo: bool = False
+    # Orin as an A2A agent other agents can ask questions (see orin.a2a_server): off unless set,
+    # and never in the public demo. The card's description is the owner's; each answer counts
+    # ORIN_A2A_ASK_COST_USD against the asking agent's monthly cap.
+    orin_a2a_server: bool = False
+    orin_a2a_description: str = ""
+    orin_a2a_ask_cost_usd: float = 0.01
     orin_local_open: bool = False
     # Postgres (e.g. Neon on Vercel). Unset: a local SQLite file under ORIN_DATA_DIR.
     database_url: SecretStr | None = None

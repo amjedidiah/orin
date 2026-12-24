@@ -710,3 +710,15 @@ async def test_ratings_moves_and_activity_events(store: PostgresStore):
     assert [e.type for e in page] == ["mcp_call", "conversation", "handoff_moved"]
     assert [e.type for e in older] == ["handoff_created", "handoff_created"]
     assert [h.id for h in mine] == ["h1"]
+
+
+async def test_an_answer_to_an_outside_agent_counts_against_its_cap(store: PostgresStore):
+    await store.create_agent("atlas", "Atlas", "h1", ["read", "write"], [])
+    await store.create_handoff("h1", "atlas", "task", "fits", [])
+    await store.add_handoff_progress("atlas", "h1", "step", cost_usd=0.25)
+    await store.save_conversation("c1", "What is TCP?", "A protocol", {}, [], "atlas", held=True)
+    await store.charge_conversation("c1", 0.01)
+    await store.kv_set("a2a-task:atlas:t1", '{"id": "t1"}')
+
+    assert round(await store.agent_spend("atlas", "2000-01-01"), 2) == 0.26
+    assert await store.kv_get("a2a-task:atlas:t1") == '{"id": "t1"}'

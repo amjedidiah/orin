@@ -28,6 +28,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+from orin import a2a_server as a2a_server_module
 from orin import agent_cards, applications, calendar, cv, gmail, google, google_docs, remote
 from orin.availability import Availability
 from orin.calendar import CalendarError
@@ -2181,6 +2182,24 @@ async def image(name: str, request: Request, orchestrator: OrchestratorDep) -> R
     if request.headers.get("if-none-match") == headers["ETag"]:
         return Response(status_code=304, headers=headers)
     return Response(data, media_type="image/png", headers=headers)
+
+
+@public.post("/a2a")
+async def a2a_server(request: Request, orchestrator: OrchestratorDep) -> Response:
+    """Orin as an A2A agent (see orin.a2a_server): JSON-RPC from outside agents the owner
+    added. Off (404) unless ORIN_A2A_SERVER is set, and in the public demo."""
+    if not a2a_server_module.enabled(orchestrator.settings):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return await a2a_server_module.handle(orchestrator, request)
+
+
+@app.get(a2a_server_module.CARD_PATH, include_in_schema=False)
+async def agent_card(orchestrator: OrchestratorDep) -> JSONResponse:
+    """Orin's Agent Card, when the A2A server is on."""
+    if not a2a_server_module.enabled(orchestrator.settings):
+        raise HTTPException(status_code=404, detail="Not Found")
+    card = a2a_server_module.card_json(orchestrator.settings)
+    return JSONResponse(card, headers={"Cache-Control": "public, max-age=300"})
 
 
 app.include_router(public)

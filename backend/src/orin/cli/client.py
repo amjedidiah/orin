@@ -136,6 +136,22 @@ class OrinClient:
         """Connect an agent. The answer holds its token, shown this once."""
         return self._request("POST", "/api/agents", json={"name": name, "role": role})
 
+    def preview_card(self, url: str) -> dict[str, Any]:
+        """An outside agent's A2A Agent Card, read and checked by Orin; nothing is saved."""
+        return self._request("POST", "/api/agents/cards/preview", json={"url": url})
+
+    def add_card_agent(
+        self, url: str, name: str, strengths: list[str], allow_other_host: bool
+    ) -> dict[str, Any]:
+        """Add an outside agent from its card, with the strengths the owner picked."""
+        body = {
+            "name": name,
+            "card_url": url,
+            "strengths": strengths,
+            "allow_other_host": allow_other_host,
+        }
+        return self._request("POST", "/api/agents", json=body)
+
     def revoke_agent(self, agent_id: str) -> dict[str, Any]:
         return self._request("DELETE", f"/api/agents/{agent_id}")
 

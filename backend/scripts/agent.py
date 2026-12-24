@@ -4,6 +4,7 @@ roles that decide which agent takes which work, under which limits.
 Run from `backend/`:
 
     uv run python scripts/agent.py add "Muse Code" --write
+    uv run python scripts/agent.py add-card https://agent.example --name Atlas
     uv run python scripts/agent.py list
     uv run python scripts/agent.py revoke muse-code-1a2b
     uv run python scripts/agent.py define-role coding --description "Changes code" \
@@ -23,10 +24,12 @@ import asyncio
 import json
 import re
 import secrets
+from datetime import UTC, datetime
 
+from orin import agent_cards, card_text
 from orin.config import get_settings
 from orin.crypto import Cipher
-from orin.db import PostgresStore, make_store
+from orin.db import PostgresStore, Store, make_store
 from orin.guardrails import claude_settings, codex_config
 from orin.handoffs import release_agent
 from orin.mcp_server import READ_SCOPE, WRITE_SCOPE, hash_token, new_token
@@ -44,6 +47,40 @@ def agent_id(name: str) -> str:
     return f"{slug[:32]}-{secrets.token_hex(2)}"
 
 
+def pick_strengths(card: dict) -> list[str]:
+    """Ask which of the card's skills and tags the router should read, or the owner's words."""
+    choices = card_text.strength_choices(card)
+    for number, choice in enumerate(choices, start=1):
+        print(f"  {number}. {choice}")
+    answer = input("Strengths (numbers or your own words, comma separated; blank for none): ")
+    picked = []
+    for item in (part.strip() for part in answer.split(",")):
+        if item.isdigit() and 1 <= int(item) <= len(choices):
+            picked.append(choices[int(item) - 1])
+        elif item:
+            picked.append(item)
+    return list(dict.fromkeys(picked))
+
+
+async def add_from_card(store: Store, args: argparse.Namespace) -> None:
+    preview = await agent_cards.read_card(args.url, datetime.now(UTC).isoformat())
+    card = preview.out()
+    print("\n".join(card_text.preview_lines(card)))
+    agent_cards.check_endpoint(preview, args.allow_other_host)
+    strengths = args.strength
+    if strengths is None:
+        strengths = await asyncio.to_thread(pick_strengths, card)
+    name = (args.name or preview.summary.name).strip()[:80] or "Outside agent"
+    question = f"Add {name} as an outside agent? [y/N] "
+    if not args.yes and (await asyncio.to_thread(input, question)).lower() != "y":
+        print("not added")
+        return
+    agent = await agent_cards.add_agent(
+        store, preview, agent_id(name), name, strengths, args.allow_other_host
+    )
+    print(f"agent: {agent.id} (outside, reached over A2A at {agent.endpoint})")
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Manage the agents connected to Orin.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -51,6 +88,18 @@ async def main() -> None:
     add.add_argument("name")
     add.add_argument("--write", action="store_true", help="allow writes (default: read-only)")
     add.add_argument("--strength", action="append", default=[], help="repeatable")
+    add_card = commands.add_parser(
+        "add-card", help="add an outside agent from its A2A Agent Card, after a preview"
+    )
+    add_card.add_argument("url", help="the card's address, or the agent's (well-known card)")
+    add_card.add_argument("--name", help="what to call it (default: the card's name)")
+    add_card.add_argument(
+        "--strength", action="append", help="what it's good at; asks when left out (repeatable)"
+    )
+    add_card.add_argument(
+        "--allow-other-host", action="store_true", help="accept an endpoint on another host"
+    )
+    add_card.add_argument("--yes", action="store_true", help="add it without asking")
     commands.add_parser("list", help="list agents")
     strengths = commands.add_parser(
         "strengths", help="set what an agent is good at (the router reads it)"
@@ -118,6 +167,11 @@ async def main() -> None:
             )
             print(f"agent: {agent.id} ({' '.join(agent.scopes)})")
             print(f"token (shown once, store it in your agent's config): {token}")
+        elif args.command == "add-card":
+            try:
+                await add_from_card(store, args)
+            except agent_cards.CardError as error:
+                raise SystemExit(f"couldn't use that card: {error}") from error
         elif args.command == "list":
             for agent in await store.list_agents():
                 state = "revoked" if agent.revoked_at else " ".join(agent.scopes)

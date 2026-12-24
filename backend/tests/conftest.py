@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from a2a_fakes import web  # noqa: F401  (a fixture for every test module)
 
 from orin.availability import Availability
 from orin.chat import Orchestrator

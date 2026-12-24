@@ -12,7 +12,7 @@ import uuid
 import asyncpg
 import pytest
 
-from orin.db import PostgresStore
+from orin.db import A2A_AGENT, CardRecord, PostgresStore
 from orin.memory import memory_context
 
 DSN = os.environ.get("TEST_DATABASE_URL")
@@ -521,3 +521,34 @@ async def test_an_agents_handoffs_by_status(store: PostgresStore):
 
     assert [h.id for h in held] == ["h3"]
     assert [h.id for h in both] == ["h1", "h3"]
+
+
+async def test_outside_agents_keep_their_card_and_owner_edits(store: PostgresStore):
+    card = CardRecord(
+        card_url="https://atlas.example/.well-known/agent-card.json",
+        endpoint="https://atlas.example/a2a",
+        provider="Example Labs",
+        description="Finds papers.",
+        card='{"name": "Atlas Research"}',
+        card_sha256="a" * 64,
+        card_checked_at="2026-12-24T10:00:00+00:00",
+        card_signed="unsigned",
+    )
+    own = await store.create_agent("codex-1", "Codex", "h1", ["read", "write"], [])
+    outside = await store.create_agent(
+        "atlas-1", "Atlas", "a2a:x", ["read", "write"], ["papers"], kind=A2A_AGENT, card=card
+    )
+
+    assert own.kind == "mcp"
+    assert own.card is None
+    assert outside.kind == A2A_AGENT
+    assert outside.endpoint == card.endpoint
+    assert outside.card_signed == "unsigned"
+    assert await store.update_agent("atlas-1", {"name": "Atlas R.", "style": "Terse."})
+    assert await store.update_agent("atlas-1", {})
+    assert not await store.update_agent("nobody", {"style": "x"})
+    with pytest.raises(ValueError, match="token_hash"):
+        await store.update_agent("atlas-1", {"token_hash": "x"})
+    changed = await store.agent("atlas-1")
+    assert changed is not None
+    assert (changed.name, changed.style, changed.strengths) == ("Atlas R.", "Terse.", ["papers"])

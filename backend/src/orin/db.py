@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -51,6 +51,20 @@ ADDED_COLUMNS = (
     ("handoffs", "outcome", "TEXT"),
     # The plan an agent sent for the owner's approval, and the decision (JSON).
     ("handoffs", "approval", "TEXT"),
+    # How Orin reaches an agent: "mcp" (it connects with its token) or "a2a" (Orin calls the
+    # endpoint its Agent Card names). An A2A agent keeps the card the owner accepted, as JSON,
+    # with where it came from, when it was last read and whether its signature checked out.
+    ("agents", "kind", "TEXT NOT NULL DEFAULT 'mcp'"),
+    ("agents", "card_url", "TEXT"),
+    ("agents", "endpoint", "TEXT"),
+    ("agents", "provider", "TEXT"),
+    ("agents", "description", "TEXT"),
+    ("agents", "card", "TEXT"),
+    ("agents", "card_sha256", "TEXT"),
+    ("agents", "card_checked_at", "TEXT"),
+    ("agents", "card_signed", "TEXT"),
+    # The owner's note on how the agent works, shown on the board; the router never reads it.
+    ("agents", "style", "TEXT"),
     # Which of the row's text columns are sealed (a bit per column in SEALED_COLUMNS order).
     *(
         (table, "sealed", "INTEGER NOT NULL DEFAULT 0")
@@ -377,6 +391,54 @@ class Agent:
     pending_cursor: int | None = None
     pending_at: str | None = None
     role: str | None = None
+    kind: str = "mcp"
+    card_url: str | None = None
+    endpoint: str | None = None
+    provider: str | None = None
+    description: str | None = None
+    # The accepted Agent Card as JSON; its text is the publisher's, never the owner's.
+    card: str | None = None
+    card_sha256: str | None = None
+    card_checked_at: str | None = None
+    # "valid", "invalid" or "unsigned", as of the last check.
+    card_signed: str | None = None
+    style: str | None = None
+
+
+# How Orin reaches an agent: it connects to Orin's MCP hub, or Orin calls it over A2A.
+MCP_AGENT = "mcp"
+A2A_AGENT = "a2a"
+
+
+@dataclass(frozen=True)
+class CardRecord:
+    """An Agent Card the owner accepted, as stored on its agent."""
+
+    card_url: str
+    endpoint: str
+    provider: str | None
+    description: str | None
+    card: str
+    card_sha256: str
+    card_checked_at: str
+    card_signed: str
+
+
+# The agent columns `update_agent` may change; values are written as given.
+AGENT_FIELDS = frozenset(
+    {
+        "name",
+        "style",
+        "card_url",
+        "endpoint",
+        "provider",
+        "description",
+        "card",
+        "card_sha256",
+        "card_checked_at",
+        "card_signed",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -482,7 +544,29 @@ def _agent(row: Any) -> Agent:
         pending_cursor=row["pending_cursor"],
         pending_at=row["pending_at"],
         role=row["role"],
+        kind=row["kind"],
+        card_url=row["card_url"],
+        endpoint=row["endpoint"],
+        provider=row["provider"],
+        description=row["description"],
+        card=row["card"],
+        card_sha256=row["card_sha256"],
+        card_checked_at=row["card_checked_at"],
+        card_signed=row["card_signed"],
+        style=row["style"],
     )
+
+
+def _card_fields(card: CardRecord | None) -> dict[str, Any]:
+    """A card's columns, in a fixed order, for an INSERT."""
+    return asdict(card) if card is not None else {}
+
+
+def _agent_changes(changes: dict[str, Any]) -> dict[str, Any]:
+    unknown = set(changes) - AGENT_FIELDS
+    if unknown:
+        raise ValueError(f"not an agent field Orin changes: {', '.join(sorted(unknown))}")
+    return dict(changes)
 
 
 @dataclass(frozen=True)
@@ -815,8 +899,17 @@ class Store(Protocol):
         ...
 
     async def create_agent(
-        self, agent_id: str, name: str, token_hash: str, scopes: list[str], strengths: list[str]
-    ) -> Agent: ...
+        self,
+        agent_id: str,
+        name: str,
+        token_hash: str,
+        scopes: list[str],
+        strengths: list[str],
+        kind: str = MCP_AGENT,
+        card: CardRecord | None = None,
+    ) -> Agent:
+        """A new agent; an A2A agent comes with the card the owner accepted."""
+        ...
 
     async def agent(self, agent_id: str) -> Agent | None: ...
 
@@ -834,6 +927,11 @@ class Store(Protocol):
 
     async def set_agent_role(self, agent_id: str, role: str | None) -> bool:
         """The kind of work the agent takes (None: any); False if unknown."""
+        ...
+
+    async def update_agent(self, agent_id: str, changes: dict[str, Any]) -> bool:
+        """Set the agent's columns in `changes` (only those in AGENT_FIELDS); False if
+        unknown."""
         ...
 
     async def touch_agent(
@@ -1347,13 +1445,32 @@ class SQLiteStore:
             await db.commit()
 
     async def create_agent(
-        self, agent_id: str, name: str, token_hash: str, scopes: list[str], strengths: list[str]
+        self,
+        agent_id: str,
+        name: str,
+        token_hash: str,
+        scopes: list[str],
+        strengths: list[str],
+        kind: str = MCP_AGENT,
+        card: CardRecord | None = None,
     ) -> Agent:
+        fields = _card_fields(card)
+        columns = ", ".join(fields)
         async with self._connect() as db:
             await db.execute(
-                "INSERT INTO agents (id, name, token_hash, scopes, strengths, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (agent_id, name, token_hash, " ".join(scopes), json.dumps(strengths), now()),
+                "INSERT INTO agents (id, name, token_hash, scopes, strengths, created_at, kind"
+                f"{', ' if fields else ''}{columns})"
+                f" VALUES ({placeholders(7 + len(fields))})",
+                (
+                    agent_id,
+                    name,
+                    token_hash,
+                    " ".join(scopes),
+                    json.dumps(strengths),
+                    now(),
+                    kind,
+                    *fields.values(),
+                ),
             )
             await db.commit()
         agent = await self.agent(agent_id)
@@ -1384,6 +1501,18 @@ class SQLiteStore:
     async def set_agent_role(self, agent_id: str, role: str | None) -> bool:
         async with self._connect() as db:
             cursor = await db.execute("UPDATE agents SET role = ? WHERE id = ?", (role, agent_id))
+            await db.commit()
+        return cursor.rowcount == 1
+
+    async def update_agent(self, agent_id: str, changes: dict[str, Any]) -> bool:
+        columns = _agent_changes(changes)
+        if not columns:
+            return await self.agent(agent_id) is not None
+        sets = ", ".join(f"{column} = ?" for column in columns)
+        async with self._connect() as db:
+            cursor = await db.execute(
+                f"UPDATE agents SET {sets} WHERE id = ?", (*columns.values(), agent_id)
+            )
             await db.commit()
         return cursor.rowcount == 1
 
@@ -2485,18 +2614,30 @@ class PostgresStore:
         )
 
     async def create_agent(
-        self, agent_id: str, name: str, token_hash: str, scopes: list[str], strengths: list[str]
+        self,
+        agent_id: str,
+        name: str,
+        token_hash: str,
+        scopes: list[str],
+        strengths: list[str],
+        kind: str = MCP_AGENT,
+        card: CardRecord | None = None,
     ) -> Agent:
+        fields = _card_fields(card)
+        columns = "".join(f", {column}" for column in fields)
+        values = ", ".join(f"${n}" for n in range(1, 8 + len(fields)))
         pool = await self._get_pool()
         row = await pool.fetchrow(
-            "INSERT INTO agents (id, name, token_hash, scopes, strengths, created_at)"
-            " VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+            "INSERT INTO agents (id, name, token_hash, scopes, strengths, created_at, kind"
+            f"{columns}) VALUES ({values}) RETURNING *",
             agent_id,
             name,
             token_hash,
             " ".join(scopes),
             json.dumps(strengths),
             now(),
+            kind,
+            *fields.values(),
         )
         return _agent(row)
 
@@ -2524,6 +2665,19 @@ class PostgresStore:
     async def set_agent_role(self, agent_id: str, role: str | None) -> bool:
         pool = await self._get_pool()
         status = await pool.execute("UPDATE agents SET role = $1 WHERE id = $2", role, agent_id)
+        return status == "UPDATE 1"
+
+    async def update_agent(self, agent_id: str, changes: dict[str, Any]) -> bool:
+        columns = _agent_changes(changes)
+        if not columns:
+            return await self.agent(agent_id) is not None
+        sets = ", ".join(f"{column} = ${n}" for n, column in enumerate(columns, start=1))
+        pool = await self._get_pool()
+        status = await pool.execute(
+            f"UPDATE agents SET {sets} WHERE id = ${len(columns) + 1}",
+            *columns.values(),
+            agent_id,
+        )
         return status == "UPDATE 1"
 
     async def revoke_agent(self, agent_id: str) -> bool:

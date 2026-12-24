@@ -11,6 +11,7 @@ from typing import Annotated
 import typer
 from rich.table import Table
 
+from orin import card_text
 from orin.cli import config as config_file
 from orin.cli import connections, discovery, service
 from orin.cli.client import OrinError
@@ -123,6 +124,63 @@ def scan_agents(config: Config, role: str | None, workdir: Path | None, yes: boo
             stored = config_file.read_file(config_file.config_path())
             config_file.save(replace(stored, local_model_url=models.url, local_model=model))
             ui.err.print(f"Saved {model} as the local model for `orin ask`.")
+
+
+@agents_app.command("add-card")
+def add_card(
+    url: Annotated[str, typer.Argument(help="The card's address, or the agent's address")],
+    name: Annotated[str | None, typer.Option(help="What to call it (default: the card's)")] = None,
+    strength: Annotated[
+        list[str] | None,
+        typer.Option(help="What it's good at, for the router (repeatable); asks when left out"),
+    ] = None,
+    allow_other_host: Annotated[
+        bool, typer.Option(help="Accept an endpoint on another host than the card")
+    ] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Add it without asking")] = False,
+) -> None:
+    """Add an outside agent that Orin calls over A2A, from its Agent Card, after a preview."""
+    ui = _ui()
+    with ui.client_for(config_file.load()) as client:
+        try:
+            card = client.preview_card(url)
+        except OrinError as error:
+            raise ui.fail(str(error)) from error
+        for line in card_text.preview_lines(card):
+            ui.out.print(line, markup=False)
+        if card["endpoint"] is None:
+            raise ui.fail("Orin can't call this agent: its card names no endpoint it can use.")
+        picked = strength if strength is not None else _pick_strengths(card)
+        label = (name or card["name"]).strip()[:80] or "Outside agent"
+        if not yes and not typer.confirm(f"Add {label} as an outside agent?", default=False):
+            ui.err.print("Not added.")
+            return
+        try:
+            created = client.add_card_agent(card["url"], label, picked, allow_other_host)
+        except OrinError as error:
+            raise ui.fail(str(error)) from error
+    agent = created["agent"]
+    ui.err.print(f"Added {agent['name']} ({agent['id']}), reached over A2A at {agent['endpoint']}.")
+
+
+def _pick_strengths(card: dict) -> list[str]:
+    """Ask which of the card's skills and tags the router should read, or the owner's words."""
+    ui = _ui()
+    choices = card_text.strength_choices(card)
+    for number, choice in enumerate(choices, start=1):
+        ui.err.print(f"  {number}. {choice}", markup=False)
+    answer = typer.prompt(
+        "Strengths (numbers or your own words, comma separated; blank for none)",
+        default="",
+        show_default=False,
+    )
+    picked = []
+    for item in (part.strip() for part in answer.split(",")):
+        if item.isdigit() and 1 <= int(item) <= len(choices):
+            picked.append(choices[int(item) - 1])
+        elif item:
+            picked.append(item)
+    return list(dict.fromkeys(picked))
 
 
 @agents_app.command("list")

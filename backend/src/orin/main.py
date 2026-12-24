@@ -20,13 +20,13 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from orin import applications, calendar, cv, gmail, google, google_docs
+from orin import agent_cards, applications, calendar, cv, gmail, google, google_docs
 from orin.availability import Availability
 from orin.calendar import CalendarError
 from orin.chat import Orchestrator, gather_reply
 from orin.config import Settings, get_settings
 from orin.crypto import Cipher, Unreadable
-from orin.db import Agent, Fact, Handoff, Store, make_store
+from orin.db import A2A_AGENT, MCP_AGENT, Agent, Fact, Handoff, Store, make_store
 from orin.documents import MAX_BYTES as MAX_DOCUMENT_BYTES
 from orin.gateway import HealthStatus, ModelGateway
 from orin.handoffs import (
@@ -421,7 +421,8 @@ async def agent_targets(orchestrator: Orchestrator) -> list[TargetStatus]:
                 id=f"{AGENT_PREFIX}{agent.id}",
                 name=agent.name,
                 output="agent",
-                cost="subscription",
+                # Outside agents are run by someone else; the owner's own run on their plans.
+                cost="outside" if agent.kind == A2A_AGENT else "subscription",
                 strengths=agent.strengths,
                 available=status.available,
                 reason=status.reason,
@@ -451,6 +452,39 @@ async def targets(orchestrator: OrchestratorDep) -> list[TargetStatus]:
     return result + await agent_targets(orchestrator)
 
 
+class SkillOut(BaseModel):
+    name: str
+    description: str
+    tags: list[str]
+
+
+class CardOut(BaseModel):
+    """An Agent Card as read, for the owner to review. All of its text is the publisher's."""
+
+    url: str
+    name: str
+    description: str
+    version: str
+    provider: str | None
+    endpoint: str | None
+    binding: str | None
+    skills: list[SkillOut]
+    security: list[str]
+    push: bool
+    signed: Literal["valid", "invalid", "unsigned"]
+    signature_note: str | None
+    warnings: list[str]
+    sha256: str
+    checked_at: str
+
+
+class CardChangeOut(BaseModel):
+    """A re-read card that differs from the accepted one; nothing changes until accepted."""
+
+    card: CardOut
+    changes: list[str]
+
+
 class AgentOut(BaseModel):
     id: str
     name: str
@@ -463,10 +497,44 @@ class AgentOut(BaseModel):
     available: bool
     reason: str | None
     role: str | None = None
+    # "mcp": connects to Orin with its token. "a2a": an outside agent Orin calls.
+    kind: str = MCP_AGENT
+    strengths: list[str] = []
+    style: str | None = None
+    created_at: str = ""
+    card_url: str | None = None
+    endpoint: str | None = None
+    provider: str | None = None
+    description: str | None = None
+    card_signed: str | None = None
+    card_checked_at: str | None = None
+    skills: list[SkillOut] = []
+    card_change: CardChangeOut | None = None
 
 
-def agent_out(agent: Agent) -> AgentOut:
+def card_out(preview: agent_cards.CardPreview) -> CardOut:
+    return CardOut(**preview.out())
+
+
+def card_change_key(agent_id: str) -> str:
+    """Where a re-read card that differs from the accepted one waits for the owner."""
+    return f"agent:{agent_id}:card"
+
+
+async def pending_card(
+    store: Store, agent_id: str
+) -> tuple[agent_cards.CardPreview, list[str]] | None:
+    raw = await store.kv_get(card_change_key(agent_id))
+    if raw is None:
+        return None
+    data = json.loads(raw)
+    return agent_cards.CardPreview.from_dict(data["card"]), data["changes"]
+
+
+async def agent_out(store: Store, agent: Agent) -> AgentOut:
     status = agent_status(agent, utcnow())
+    summary = agent_cards.stored_summary(agent.card)
+    change = await pending_card(store, agent.id) if agent.kind == A2A_AGENT else None
     return AgentOut(
         id=agent.id,
         name=agent.name,
@@ -479,6 +547,18 @@ def agent_out(agent: Agent) -> AgentOut:
         available=status.available,
         reason=status.reason,
         role=agent.role,
+        kind=agent.kind,
+        strengths=agent.strengths,
+        style=agent.style,
+        created_at=agent.created_at,
+        card_url=agent.card_url,
+        endpoint=agent.endpoint,
+        provider=agent.provider,
+        description=agent.description,
+        card_signed=agent.card_signed,
+        card_checked_at=agent.card_checked_at,
+        skills=[SkillOut(**asdict(skill)) for skill in summary.skills] if summary else [],
+        card_change=CardChangeOut(card=card_out(change[0]), changes=change[1]) if change else None,
     )
 
 
@@ -524,41 +604,203 @@ async def agent_or_404(store: Store, agent_id: str) -> Agent:
 
 @owner_only.get("/agents")
 async def agents(orchestrator: OrchestratorDep) -> list[AgentOut]:
-    return [agent_out(agent) for agent in await orchestrator.store.list_agents()]
+    store = orchestrator.store
+    return [await agent_out(store, agent) for agent in await store.list_agents()]
 
 
 AgentName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Strength = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+Strengths = Annotated[list[Strength], Field(max_length=20)]
+RoleName = Annotated[str, StringConstraints(pattern=ROLE_NAME.pattern)]
+Style = Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)]
+CardURL = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 
 class NewAgent(BaseModel):
     name: AgentName
     write: bool = True
-    strengths: Annotated[list[Strength], Field(max_length=20)] = []
-    role: Annotated[str, StringConstraints(pattern=ROLE_NAME.pattern)] | None = None
+    strengths: Strengths = []
+    role: RoleName | None = None
+    # An outside agent Orin calls over A2A, from the card at this address. Its strengths are
+    # what the owner picked from the card or wrote: nothing is copied from the card unpicked.
+    card_url: CardURL | None = None
+    # An endpoint on another host than the card needs the owner's explicit yes.
+    allow_other_host: bool = False
+    style: Style | None = None
 
 
 class CreatedAgent(BaseModel):
     agent: AgentOut
     # Shown once: only its hash is stored. Keep it in the agent's config or the OS keychain.
-    token: str
+    # None for an A2A agent, which never connects to Orin.
+    token: str | None
+
+
+class CardRequest(BaseModel):
+    url: CardURL
+
+
+def agent_id_for(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "agent"
+    return f"{slug[:32]}-{secrets.token_hex(2)}"
+
+
+def card_refused(error: agent_cards.CardError) -> HTTPException:
+    return HTTPException(status_code=422, detail=f"Couldn't use that card: {error}.")
+
+
+async def read_card(url: str) -> agent_cards.CardPreview:
+    try:
+        return await agent_cards.read_card(url, utcnow().isoformat())
+    except agent_cards.CardError as error:
+        raise card_refused(error) from error
+
+
+def usable_endpoint(preview: agent_cards.CardPreview, allow_other_host: bool) -> None:
+    try:
+        agent_cards.check_endpoint(preview, allow_other_host)
+    except agent_cards.CardError as error:
+        raise card_refused(error) from error
+
+
+@owner_only.post("/agents/cards/preview")
+async def preview_card(body: CardRequest, orchestrator: OrchestratorDep) -> CardOut:
+    """Read an outside agent's card and say what to look at; nothing is saved."""
+    return card_out(await read_card(body.url))
+
+
+async def known_role(store: Store, role: str | None) -> None:
+    if role is not None and role not in await load_roles(store):
+        raise HTTPException(status_code=422, detail=f"no role {role}; define it first")
 
 
 @owner_only.post("/agents", status_code=201)
 async def create_agent(body: NewAgent, orchestrator: OrchestratorDep) -> CreatedAgent:
-    """Connect an agent: what `scripts/agent.py add` does, for `orin agents scan`."""
+    """Connect an agent: what `scripts/agent.py add` does, for `orin agents scan`; or, with
+    `card_url`, add an outside agent that Orin calls over A2A."""
     store = orchestrator.store
-    if body.role is not None and body.role not in await load_roles(store):
-        raise HTTPException(status_code=422, detail=f"no role {body.role}; define it first")
-    token = new_token()
-    scopes = [READ_SCOPE, WRITE_SCOPE] if body.write else [READ_SCOPE]
-    slug = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-") or "agent"
-    agent = await store.create_agent(
-        f"{slug[:32]}-{secrets.token_hex(2)}", body.name, hash_token(token), scopes, body.strengths
-    )
+    await known_role(store, body.role)
+    if body.card_url is not None:
+        preview = await read_card(body.card_url)
+        try:
+            agent = await agent_cards.add_agent(
+                store,
+                preview,
+                agent_id_for(body.name),
+                body.name,
+                body.strengths,
+                body.allow_other_host,
+            )
+        except agent_cards.DuplicateCard as error:
+            raise HTTPException(status_code=409, detail=f"{error}.") from error
+        except agent_cards.CardError as error:
+            raise card_refused(error) from error
+        token = None
+    else:
+        token = new_token()
+        scopes = [READ_SCOPE, WRITE_SCOPE] if body.write else [READ_SCOPE]
+        agent = await store.create_agent(
+            agent_id_for(body.name), body.name, hash_token(token), scopes, body.strengths
+        )
     if body.role is not None:
         await store.set_agent_role(agent.id, body.role)
-    return CreatedAgent(agent=agent_out(await agent_or_404(store, agent.id)), token=token)
+    if body.style:
+        await store.update_agent(agent.id, {"style": body.style})
+    created = await agent_out(store, await agent_or_404(store, agent.id))
+    return CreatedAgent(agent=created, token=token)
+
+
+class AgentChange(BaseModel):
+    """What the owner changes on an agent; fields left out stay as they are."""
+
+    name: AgentName | None = None
+    strengths: Strengths | None = None
+    # Empty clears the note.
+    style: Style | None = None
+    # null gives the agent any work.
+    role: RoleName | None = None
+
+
+@owner_only.patch("/agents/{agent_id}")
+async def change_agent(agent_id: str, body: AgentChange, orchestrator: OrchestratorDep) -> AgentOut:
+    store = orchestrator.store
+    agent = await agent_or_404(store, agent_id)
+    if agent.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="The agent is revoked.")
+    sent = body.model_fields_set
+    if "role" in sent:
+        await known_role(store, body.role)
+        await store.set_agent_role(agent_id, body.role)
+    if "strengths" in sent and body.strengths is not None:
+        await store.update_agent_strengths(agent_id, body.strengths)
+    changes: dict[str, Any] = {}
+    if "name" in sent and body.name is not None:
+        changes["name"] = body.name
+    if "style" in sent:
+        changes["style"] = body.style or None
+    await store.update_agent(agent_id, changes)
+    return await agent_out(store, await agent_or_404(store, agent_id))
+
+
+async def a2a_agent(store: Store, agent_id: str) -> Agent:
+    agent = await agent_or_404(store, agent_id)
+    if agent.kind != A2A_AGENT:
+        raise HTTPException(status_code=409, detail="The agent has no Agent Card.")
+    if agent.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="The agent is revoked.")
+    return agent
+
+
+@owner_only.post("/agents/{agent_id}/card/refresh")
+async def refresh_card(agent_id: str, orchestrator: OrchestratorDep) -> AgentOut:
+    """Read the agent's card again. A changed card waits for the owner: until it's accepted,
+    the accepted card, strengths and endpoint stay as they are."""
+    store = orchestrator.store
+    agent = await a2a_agent(store, agent_id)
+    assert agent.card_url is not None
+    preview = await read_card(agent.card_url)
+    if preview.sha256 == agent.card_sha256 and preview.signed == agent.card_signed:
+        await store.update_agent(agent_id, {"card_checked_at": preview.checked_at})
+        await store.kv_delete(card_change_key(agent_id))
+    else:
+        found = agent_cards.changes(
+            agent_cards.stored_summary(agent.card), agent.card_signed, preview
+        )
+        await store.kv_set(
+            card_change_key(agent_id), json.dumps({"card": preview.as_dict(), "changes": found})
+        )
+    return await agent_out(store, await agent_or_404(store, agent_id))
+
+
+class CardAccept(BaseModel):
+    # The re-read card the owner reviewed: a card read again since then isn't accepted.
+    sha256: Annotated[str, StringConstraints(min_length=64, max_length=64)]
+    allow_other_host: bool = False
+
+
+@owner_only.post("/agents/{agent_id}/card/accept")
+async def accept_card(agent_id: str, body: CardAccept, orchestrator: OrchestratorDep) -> AgentOut:
+    store = orchestrator.store
+    await a2a_agent(store, agent_id)
+    change = await pending_card(store, agent_id)
+    if change is None or change[0].sha256 != body.sha256:
+        raise HTTPException(
+            status_code=409, detail="The card changed again since you reviewed it. Reload."
+        )
+    preview = change[0]
+    usable_endpoint(preview, body.allow_other_host)
+    await store.update_agent(agent_id, asdict(preview.record()))
+    await store.kv_delete(card_change_key(agent_id))
+    return await agent_out(store, await agent_or_404(store, agent_id))
+
+
+@owner_only.delete("/agents/{agent_id}/card/pending")
+async def keep_card(agent_id: str, orchestrator: OrchestratorDep) -> AgentOut:
+    """Keep the accepted card and drop the re-read one."""
+    store = orchestrator.store
+    await a2a_agent(store, agent_id)
+    await store.kv_delete(card_change_key(agent_id))
+    return await agent_out(store, await agent_or_404(store, agent_id))
 
 
 class RevokedAgent(BaseModel):
@@ -572,9 +814,10 @@ async def revoke_agent(agent_id: str, orchestrator: OrchestratorDep) -> RevokedA
     store = orchestrator.store
     await agent_or_404(store, agent_id)
     await store.revoke_agent(agent_id)
+    await store.kv_delete(card_change_key(agent_id))
     moved = await release_agent(store, agent_id)  # also on a retry: whatever is left moves
     return RevokedAgent(
-        agent=agent_out(await agent_or_404(store, agent_id)),
+        agent=await agent_out(store, await agent_or_404(store, agent_id)),
         moved=[handoff_out(h) for h in moved],
     )
 
@@ -605,7 +848,7 @@ async def limit_agent(
     if moved is None:
         raise HTTPException(status_code=404, detail="no such agent")
     return LimitResult(
-        agent=agent_out(await agent_or_404(store, agent_id)),
+        agent=await agent_out(store, await agent_or_404(store, agent_id)),
         moved=[handoff_out(h) for h in moved],
     )
 
@@ -616,7 +859,7 @@ async def unlimit_agent(agent_id: str, orchestrator: OrchestratorDep) -> AgentOu
     store = orchestrator.store
     if not await clear_limit(store, agent_id):
         raise HTTPException(status_code=404, detail="no such agent")
-    return agent_out(await agent_or_404(store, agent_id))
+    return await agent_out(store, await agent_or_404(store, agent_id))
 
 
 HandoffStatus = Literal[

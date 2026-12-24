@@ -1431,3 +1431,38 @@ details[open] > summary .summary-chevron {
 .copy-status {
   font-size: 0.8rem;
 }
+
+/* An outside agent's card under review: its words are the publisher's, so it sits apart. */
+.card-review,
+.card-change {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0.5rem 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--slip-rule);
+  border-radius: 4px;
+}
+
+.card-review .fact-text,
+.card-review .fact-meta {
+  margin: 0;
+}
+
+.card-description {
+  margin: 0.25rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.9rem;
+}
+
+.card-skills,
+.card-warnings,
+.card-change ul {
+  margin: 0.25rem 0;
+  padding-left: 1.25rem;
+  font-size: 0.9rem;
+}
+
+.card-warnings {
+  color: var(--error);
+}

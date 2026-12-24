@@ -123,6 +123,12 @@ async def fill_work(store: Store) -> None:
     await store.kv_set("applications", SECRET_APPLICATIONS)
     await store.kv_set("application:a1:draft", SECRET_CV)
     await store.kv_set("telegram:voice:1", "on")
+    # The owner's rating note, an outside agent's question (#65) and an A2A answer (#67).
+    await store.rate_handoff("h1", "poor", "synthetic rating note")
+    await store.create_handoff("h2", "a1", "synthetic task two", "synthetic reason", [])
+    remote = {"agent_id": "a1", "assignment": 1, "question": "synthetic question"}
+    await store.start_remote("h2", "a1", 1, "t1", "c1", remote)
+    await store.kv_set("a2a-task:a1:t1", '{"answer": "synthetic A2A answer"}')
 
 
 async def test_with_a_key_the_database_holds_no_plain_text(open_store: Open):

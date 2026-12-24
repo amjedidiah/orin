@@ -48,6 +48,7 @@ You talk to Orin. Orin picks the best-fit AI model or agent for each task, sends
 | Trust levels: held writes, sharing rules, expiring tokens, agent limits | 6   | Done    |
 | Hand work to outside agents over A2A, with push updates and polling   | 6     | Done    |
 | Agents' track record, owner ratings and activity                       | 6     | Done    |
+| Orin as an A2A agent other agents can ask questions (off by default)   | 6     | Done    |
 
 ## Run it locally
 
@@ -128,6 +129,18 @@ An agent added from its card takes handoffs like your own: the router can pick i
 - **Its result is untrusted.** It joins history as the agent's, redacted and marked as data, and you see it at once, but models and other agents read it only after you accept it, like any outside agent's writes.
 
 Outside agents don't take work whose role needs a plan approved, since they can't send Orin one first. Streaming answers, fetching file artifacts and OAuth sign-in to agents aren't supported.
+
+### Let other agents ask Orin questions
+
+Orin can also be an A2A agent itself, so outside agents you trust can ask it questions. It is off unless you turn it on, and never runs in the public demo.
+
+1. Set `ORIN_A2A_SERVER=true` and `ORIN_PUBLIC_URL` to Orin's HTTPS address. Optionally set `ORIN_A2A_DESCRIPTION`, the description its card shows, and `ORIN_A2A_ASK_COST_USD` (default `0.01`), what each answer counts against the caller's monthly cap.
+2. Orin then publishes its Agent Card at `/.well-known/agent-card.json`, with one skill, **ask**, and bearer sign-in, and answers A2A JSON-RPC at `/api/a2a`.
+3. Add each caller as an outside agent with its own token, `uv run python scripts/agent.py add atlas --outside` (from `backend/`), and give the agent that token. Its expiry, call rate and monthly cap apply. The same token lets it read over MCP only what you share with it, which is nothing by default. A token that is unknown, revoked, expired or your own agent's gets 401; a caller over its rate or cap gets 429.
+
+What it shares: nothing of yours. **ask** goes through the router and text models only, with no agents, no tools, no memory, no profile and no history, whatever the caller's sharing settings say, and answers are redacted. Each answer comes back as a finished task within the request (even when a caller asks for a non-blocking send), and a caller can read only its own tasks. Each question and answer is saved with the caller as its source, held for your review like any outside agent's writes, and shows in its activity.
+
+What it costs: every answer is a router call and a model call on your keys, so each counts `ORIN_A2A_ASK_COST_USD` against the caller's monthly cap (an answer that fails isn't counted). Streaming, push notifications, skills that use your agents, tools, memory or the job search, signing Orin's card and listing it in public registries aren't supported.
 
 ### Track record, ratings and activity
 

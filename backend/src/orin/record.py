@@ -271,6 +271,8 @@ def _describe(agent_id: str, event: LoggedEvent) -> str | None:
     if kind in ("note", "held_note") and mine:
         return "Saved a note, held for review" if kind == "held_note" else "Saved a note"
     if kind in ("conversation", "held_conversation") and mine:
+        if (payload.get("route") or {}).get("asked_by") == agent_id:
+            return "Asked Orin a question over A2A"
         if (payload.get("route") or {}).get("routed_by") == "handoff":
             return "Finished a handoff" + (", held for review" if kind != "conversation" else "")
         return "Logged a conversation"

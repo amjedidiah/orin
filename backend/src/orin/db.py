@@ -93,6 +93,8 @@ ADDED_COLUMNS = (
     ("handoffs", "rating", "TEXT"),
     ("handoffs", "rating_note", "TEXT"),
     ("handoffs", "rated_at", "TEXT"),
+    # What answering an outside agent's question over A2A cost, counted against its monthly cap.
+    ("conversations", "cost_usd", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
     # Which of the row's text columns are sealed (a bit per column in SEALED_COLUMNS order).
     *(
         (table, "sealed", "INTEGER NOT NULL DEFAULT 0")
@@ -885,7 +887,7 @@ FEED_LOCK = 0x6F72696E  # "orin"
 PRIVATE_KV_KEYS = ("jobs", "reminders", "cv", "cv:proposal", "applications")
 PRIVATE_KV_WHERE = (
     "(key IN ('jobs', 'reminders', 'cv', 'cv:proposal', 'applications')"
-    " OR key LIKE 'job:%:last' OR key LIKE 'application:%')"
+    " OR key LIKE 'job:%:last' OR key LIKE 'application:%' OR key LIKE 'a2a-task:%')"
 )
 
 
@@ -894,6 +896,7 @@ def private_kv(key: str) -> bool:
         key in PRIVATE_KV_KEYS
         or (key.startswith("job:") and key.endswith(":last"))
         or key.startswith("application:")
+        or key.startswith("a2a-task:")
     )
 
 
@@ -1368,7 +1371,12 @@ class Store(Protocol):
         ...
 
     async def agent_spend(self, agent_id: str, since: str) -> float:
-        """What the agent reported spending on its handoffs' steps since `since` (ISO)."""
+        """What the agent spent since `since` (ISO): what it reported for its handoffs' steps,
+        plus what Orin's answers to its A2A questions cost."""
+        ...
+
+    async def charge_conversation(self, conversation_id: str, cost_usd: float) -> None:
+        """Record what producing a saved conversation cost (an A2A answer to an outside agent)."""
         ...
 
     async def handoff_result(self, handoff_id: str) -> str | None:
@@ -2563,11 +2571,19 @@ class SQLiteStore:
 
     async def agent_spend(self, agent_id: str, since: str) -> float:
         rows = await self._fetch(
-            "SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM handoff_progress"
-            " WHERE agent_id = ? AND created_at >= ?",
-            (agent_id, since),
+            "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM handoff_progress"
+            " WHERE agent_id = ? AND created_at >= ?) + (SELECT COALESCE(SUM(cost_usd), 0)"
+            " FROM conversations WHERE source = ? AND created_at >= ?) AS spent",
+            (agent_id, since, agent_id, since),
         )
         return float(rows[0]["spent"])
+
+    async def charge_conversation(self, conversation_id: str, cost_usd: float) -> None:
+        async with self._connect() as db:
+            await db.execute(
+                "UPDATE conversations SET cost_usd = ? WHERE id = ?", (cost_usd, conversation_id)
+            )
+            await db.commit()
 
     async def handoff_result(self, handoff_id: str) -> str | None:
         rows = await self._fetch(
@@ -4155,12 +4171,19 @@ class PostgresStore:
     async def agent_spend(self, agent_id: str, since: str) -> float:
         pool = await self._get_pool()
         spent = await pool.fetchval(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM handoff_progress"
-            " WHERE agent_id = $1 AND created_at >= $2",
+            "SELECT (SELECT COALESCE(SUM(cost_usd), 0) FROM handoff_progress"
+            " WHERE agent_id = $1 AND created_at >= $2) + (SELECT COALESCE(SUM(cost_usd), 0)"
+            " FROM conversations WHERE source = $1 AND created_at >= $2)",
             agent_id,
             since,
         )
         return float(spent)
+
+    async def charge_conversation(self, conversation_id: str, cost_usd: float) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            "UPDATE conversations SET cost_usd = $1 WHERE id = $2", cost_usd, conversation_id
+        )
 
     async def handoff_result(self, handoff_id: str) -> str | None:
         pool = await self._get_pool()
